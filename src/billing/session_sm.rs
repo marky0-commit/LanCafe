@@ -39,11 +39,11 @@ impl StationState {
             Self::PendingApproval => "?",
             Self::Idle => "●",
             Self::ActivePrepaid => "▶",
-            Self::ActiveOpenTime => "◷",
+            Self::ActiveOpenTime => "◆",
             Self::ActiveMember => "★",
             Self::Paused => "❚❚",
             Self::CheckoutPending => "₱",
-            Self::Maintenance => "⚒",
+            Self::Maintenance => "▲",
         }
     }
 

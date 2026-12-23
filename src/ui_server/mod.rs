@@ -11,8 +11,8 @@ use crate::db::Database;
 use crate::net::server::{LanServer, PendingCheckout};
 use crate::security::LockExecutionMode;
 use crate::ui_server::setup_wizard::{SetupWizardApp, WizardOutcome};
-use crate::ui_server::theme::{apply_font_scale, apply_theme, UiTheme};
-use egui::{Align, Context, Key, Layout, RichText, ScrollArea};
+use crate::ui_server::theme::{apply_font_scale, apply_theme, install_windows_system_fonts, Palette, UiTheme};
+use egui::{Align, Context, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,8 @@ pub enum ServerTab {
     Vouchers,
     Rates,
     AppsCatalog,
-    ShiftsLedger,
+    Shift,
+    Reports,
     Settings,
 }
 
@@ -69,6 +70,8 @@ pub struct ServerConsoleApp {
     pub shift_float_pesos: i64,
     pub shift_counted_pesos: i64,
     pub settings_draft: GlobalPolicies,
+    pub last_header_left_rect: Rect,
+    pub last_header_right_rect: Rect,
 }
 
 impl ServerConsoleApp {
@@ -124,6 +127,8 @@ impl ServerConsoleApp {
             shift_float_pesos: 500,
             shift_counted_pesos: 500,
             settings_draft: pol,
+            last_header_left_rect: Rect::NOTHING,
+            last_header_right_rect: Rect::NOTHING,
         }
     }
 
@@ -137,11 +142,87 @@ impl ServerConsoleApp {
             .db
             .set_setting("ui_font_scale_pct", &self.font_scale_pct.to_string());
     }
-}
 
-impl eframe::App for ServerConsoleApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_secs(1));
+    fn render_right_controls(&mut self, ctx: &Context, right_ui: &mut egui::Ui, p: Palette) {
+        right_ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+        right_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+
+        // 1. Authoritative Digital Clock (atomic allocation so right_to_left never wraps)
+        let now = chrono::Local::now();
+        let (clk_rect, clk_resp) =
+            right_ui.allocate_exact_size(egui::vec2(96.0, 32.0), egui::Sense::hover());
+        let clk_painter = right_ui.painter().with_clip_rect(clk_rect);
+        clk_painter.text(
+            egui::pos2(clk_rect.max.x, clk_rect.min.y + 1.0),
+            egui::Align2::RIGHT_TOP,
+            now.format("%H:%M:%S").to_string(),
+            egui::FontId::monospace(14.5),
+            p.text_primary,
+        );
+        clk_painter.text(
+            egui::pos2(clk_rect.max.x, clk_rect.max.y - 1.0),
+            egui::Align2::RIGHT_BOTTOM,
+            now.format("%a %d %b").to_string(),
+            egui::FontId::proportional(10.5),
+            p.text_muted,
+        );
+        clk_resp.on_hover_text("Authoritative Server clock synced to all Clients");
+
+        right_ui.separator();
+
+        // 2. Theme Selector Dropdown
+        let prev_theme = self.theme;
+        let combo = egui::ComboBox::from_id_salt("header_theme_selector")
+            .selected_text(self.theme.label())
+            .width(118.0)
+            .show_ui(right_ui, |ui| {
+                for t in [UiTheme::SlateDark, UiTheme::CleanLight, UiTheme::HighContrast] {
+                    ui.selectable_value(&mut self.theme, t, t.label());
+                }
+            });
+        combo
+            .response
+            .on_hover_text("Select color theme: Slate Dark, Clean Light, or High-Contrast");
+        if self.theme != prev_theme {
+            let _ = self
+                .server
+                .state
+                .lock()
+                .db
+                .set_setting("ui_theme", self.theme.key());
+        }
+
+        right_ui.separator();
+
+        // 3. Compact Font Scale Controls (A- / 100% / A+)
+        if right_ui
+            .add(egui::Button::new("A+").min_size(egui::vec2(28.0, 26.0)))
+            .on_hover_text("Increase interface zoom (Ctrl+=)")
+            .clicked()
+        {
+            self.set_scale(ctx, self.font_scale_pct + 10);
+        }
+        if right_ui
+            .add(
+                egui::Button::new(format!("{}%", self.font_scale_pct))
+                    .frame(false)
+                    .min_size(egui::vec2(42.0, 26.0)),
+            )
+            .on_hover_text("Current zoom scale — click or press Ctrl+0 to reset to 100%")
+            .clicked()
+        {
+            self.set_scale(ctx, 100);
+        }
+        if right_ui
+            .add(egui::Button::new("A-").min_size(egui::vec2(28.0, 26.0)))
+            .on_hover_text("Decrease interface zoom (Ctrl+-)")
+            .clicked()
+        {
+            self.set_scale(ctx, self.font_scale_pct.saturating_sub(10));
+        }
+    }
+
+    pub fn render_ui(&mut self, ctx: &Context) {
         ctx.style_mut(|s| s.interaction.tooltip_delay = 0.12);
 
         // Keyboard font scaling shortcuts (Ctrl+=, Ctrl+-, Ctrl+0)
@@ -156,10 +237,8 @@ impl eframe::App for ServerConsoleApp {
         apply_theme(ctx, self.theme);
         apply_font_scale(ctx, self.font_scale_pct);
         let p = self.theme.palette();
-        let avail_w = ctx.screen_rect().width();
-        let compact_header = avail_w < 1080.0;
 
-        // Zone 1: Responsive Auto-Sizing Top Ribbon (zero overlap at any width/DPI/zoom)
+        // Zone 1: Partitioned Zero-Overlap Flex Top Navigation Bar
         egui::TopBottomPanel::top("top_ribbon")
             .frame(
                 egui::Frame::none()
@@ -174,65 +253,111 @@ impl eframe::App for ServerConsoleApp {
                     (ServerTab::Vouchers, "Vouchers", "Generate and manage 6-character prepaid codes"),
                     (ServerTab::Rates, "Rates & Promos", "Configure pricing per peso and fixed promo bundles"),
                     (ServerTab::AppsCatalog, "Apps", "Manage games & apps pushed to the Client launcher"),
-                    (ServerTab::ShiftsLedger, "Shifts & Ledger", "Open/close cashier shifts, Z-Reading, and CSV export"),
+                    (ServerTab::Shift, "Shift", "Open/close cashier shifts and view live Z-Reading breakdown"),
+                    (ServerTab::Reports, "Reports", "View ledger transactions and export CSV reports"),
                     (ServerTab::Settings, "Settings", "Live toggleable Client OS restrictions and cafe defaults"),
                 ];
 
-                let render_controls = |app: &mut ServerConsoleApp, ui: &mut egui::Ui| {
-                    let now = chrono::Local::now();
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(now.format("%H:%M:%S").to_string()).monospace().size(16.0).strong())
-                            .on_hover_text("Authoritative Server clock synced to all Clients");
-                        ui.label(RichText::new(now.format("%a %d %b").to_string()).size(10.5).color(p.text_muted));
-                    });
-                    ui.separator();
-                    if ui
-                        .button(app.theme.label())
-                        .on_hover_text("Switch theme: Slate Dark / Clean Light / High-Contrast")
-                        .clicked()
-                    {
-                        app.theme = app.theme.cycle();
-                        let _ = app.server.state.lock().db.set_setting("ui_theme", app.theme.key());
-                    }
-                    if ui.button("A+").on_hover_text("Increase interface zoom (Ctrl+=)").clicked() {
-                        app.set_scale(ctx, app.font_scale_pct + 10);
-                    }
-                    ui.label(format!("{}%", app.font_scale_pct))
-                        .on_hover_text("Current zoom scale (press Ctrl+0 to reset to 100%)");
-                    if ui.button("A-").on_hover_text("Decrease interface zoom (Ctrl+-)").clicked() {
-                        app.set_scale(ctx, app.font_scale_pct.saturating_sub(10));
-                    }
-                };
+                let total_w = ui.available_width().max(320.0);
+                let single_row = total_w >= 1160.0;
 
-                if compact_header {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
-                            .on_hover_text("LanCafe v1.1 Server Console");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_controls(self, ui);
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (tab, label, tip) in tabs {
-                            if ui.selectable_label(self.active_tab == tab, label).on_hover_text(tip).clicked() {
-                                self.active_tab = tab;
+                if single_row {
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(total_w, 34.0), egui::Sense::hover());
+
+                    let mut right_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(row_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    self.render_right_controls(ctx, &mut right_ui, p);
+                    let right_used = right_ui.min_rect();
+
+                    let left_max_x = (right_used.min.x - 16.0).max(row_rect.min.x + 120.0);
+                    let left_rect = Rect::from_min_max(
+                        row_rect.min,
+                        egui::pos2(left_max_x, row_rect.max.y),
+                    );
+                    let mut left_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(left_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    left_ui.set_clip_rect(left_rect);
+                    left_ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    left_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+
+                    left_ui
+                        .label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
+                        .on_hover_text("LanCafe v1.1 Server Console");
+                    left_ui.separator();
+
+                    ScrollArea::horizontal()
+                        .id_salt("nav_tabs_scroll")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(&mut left_ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                            for (tab, label, tip) in tabs {
+                                if ui
+                                    .selectable_label(self.active_tab == tab, label)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.active_tab = tab;
+                                }
                             }
-                        }
-                    });
+                        });
+
+                    self.last_header_left_rect = left_ui.min_rect().intersect(left_rect);
+                    self.last_header_right_rect = right_used;
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
-                            .on_hover_text("LanCafe v1.1 Server Console");
-                        ui.separator();
+                    // Two-row responsive header for narrow windows or high zoom (125%-175%)
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(total_w, 32.0), egui::Sense::hover());
+
+                    let mut right_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(row_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    self.render_right_controls(ctx, &mut right_ui, p);
+                    let right_used = right_ui.min_rect();
+
+                    let left_max_x = (right_used.min.x - 12.0).max(row_rect.min.x + 80.0);
+                    let left_rect = Rect::from_min_max(
+                        row_rect.min,
+                        egui::pos2(left_max_x, row_rect.max.y),
+                    );
+                    let mut left_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(left_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    left_ui.set_clip_rect(left_rect);
+                    left_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                    left_ui
+                        .label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
+                        .on_hover_text("LanCafe v1.1 Server Console");
+
+                    self.last_header_left_rect = left_ui.min_rect().intersect(left_rect);
+                    self.last_header_right_rect = right_used;
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                         for (tab, label, tip) in tabs {
-                            if ui.selectable_label(self.active_tab == tab, label).on_hover_text(tip).clicked() {
+                            if ui
+                                .selectable_label(self.active_tab == tab, label)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
                                 self.active_tab = tab;
                             }
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            render_controls(self, ui);
-                        });
                     });
                 }
             });
@@ -274,11 +399,12 @@ impl eframe::App for ServerConsoleApp {
                 });
             });
 
-        // Zone 4a: Bottom Docked Event Log & Client Chat
+        // Zone 4a: Bottom Docked Event Log & Client Chat (clamped relative to viewport height)
+        let log_max_h = (ctx.screen_rect().height() * 0.28).clamp(96.0, 230.0);
         egui::TopBottomPanel::bottom("log_panel")
             .resizable(true)
-            .default_height(132.0)
-            .height_range(90.0..=260.0)
+            .default_height(120.0)
+            .height_range(88.0..=log_max_h)
             .show(ctx, |ui| {
                 let unread = self.server.state.lock().db.unread_chat_count();
                 ui.horizontal_wrapped(|ui| {
@@ -334,7 +460,8 @@ impl eframe::App for ServerConsoleApp {
                         .list_recent_chat(self.selected_terminal_id.as_deref(), 40)
                         .unwrap_or_default();
                     ui.vertical(|ui| {
-                        ScrollArea::vertical().max_height(68.0).stick_to_bottom(true).show(ui, |ui| {
+                        let chat_scroll_h = (ui.available_height() - 34.0).max(32.0);
+                        ScrollArea::vertical().max_height(chat_scroll_h).stick_to_bottom(true).show(ui, |ui| {
                             for c in chats {
                                 let col = if c.sender_role == "client" { p.member } else { p.prepaid };
                                 ui.label(RichText::new(format!("{}: {}", c.sender_name, c.body)).color(col).size(12.0));
@@ -375,24 +502,32 @@ impl eframe::App for ServerConsoleApp {
                 .default_width(292.0)
                 .width_range(268.0..=380.0)
                 .show(ctx, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| {
+                    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         views_inspector::render_left_inspector(self, ui);
                     });
                 });
         }
 
-        // Zone 3: Center Workspace
+        // Zone 3: Center Workspace (fills remaining flex space)
         egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
             ServerTab::Stations => views_grid::render_stations_workspace(self, ui),
             ServerTab::Members => views_modals::render_members_tab(self, ui),
             ServerTab::Vouchers => views_modals::render_vouchers_tab(self, ui),
             ServerTab::Rates => views_modals::render_rates_tab(self, ui),
             ServerTab::AppsCatalog => views_modals::render_apps_catalog_tab(self, ui),
-            ServerTab::ShiftsLedger => views_modals::render_shifts_ledger_tab(self, ui),
+            ServerTab::Shift => views_modals::render_shift_tab(self, ui),
+            ServerTab::Reports => views_modals::render_reports_tab(self, ui),
             ServerTab::Settings => views_modals::render_settings_tab(self, ui),
         });
 
         views_modals::render_modals(self, ctx);
+    }
+}
+
+impl eframe::App for ServerConsoleApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_secs(1));
+        self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -406,7 +541,8 @@ pub fn run_setup_wizard(paths: DataPaths, exec_mode: LockExecutionMode) -> Wizar
     let out_c = outcome_cell.clone();
     let paths_c = paths.clone();
 
-    let res = run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |_cc| {
+    let res = run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |cc| {
+        install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(SetupWizardWrapper {
             inner: SetupWizardApp::new(paths_c.clone(), exec_mode),
             outcome_out: out_c.clone(),
@@ -443,9 +579,134 @@ pub fn run_server_gui(cfg: AppConfig, paths: DataPaths) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    run_with_renderer_fallback("LanCafe Server Console", [1280.0, 780.0], move |_cc| {
+    run_with_renderer_fallback("LanCafe Server Console", [1280.0, 780.0], move |cc| {
+        install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(ServerConsoleApp::new(server.clone())))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::billing::session_sm::{ActiveSessionView, StationRuntime};
+    use crate::config::{new_uuid_v4, now_utc_ms};
+
+    #[test]
+    fn server_ui_zero_overlap_across_resolutions_and_tabs() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("ui_layout_{}", new_uuid_v4()));
+        let paths = DataPaths::from_root(dir.clone());
+        paths.ensure_dirs().unwrap();
+        let db = Database::open(&paths.db_file).unwrap();
+        let server = LanServer::start(db, paths, "127.0.0.1", 0, 0, "LayoutTestCafe".into()).unwrap();
+
+        let tid = "hw-test-pc-01".to_string();
+        {
+            let mut st = server.state.lock();
+            st.stations.insert(
+                tid.clone(),
+                StationRuntime {
+                    id: tid.clone(),
+                    display_name: "DESKTOP-WIN11-PC01".into(),
+                    mac_address: "AA:BB:CC:DD:EE:01".into(),
+                    last_ip: "192.168.1.50".into(),
+                    os_build: 22631,
+                    approved: true,
+                    connected: true,
+                    in_maintenance: false,
+                    last_seen_utc_ms: now_utc_ms(),
+                    idle_since_utc_ms: now_utc_ms(),
+                    ram_mb: 16,
+                    unread_chat: 2,
+                    idle_shutdown_sent: false,
+                    session: Some(ActiveSessionView {
+                        id: "sess-1".into(),
+                        mode: "prepaid".into(),
+                        user_id: None,
+                        tariff_id: Some(1),
+                        rate_seconds_per_peso: 360,
+                        min_open_pesos: 1,
+                        allocated_seconds: 3600,
+                        elapsed_seconds: 600,
+                        billed_centavos: 1000,
+                        display_label: "Guest".into(),
+                        started_utc_ms: now_utc_ms() - 600_000,
+                        paused: false,
+                        warned_5m: false,
+                        warned_1m: false,
+                        recovered_from_crash: false,
+                    }),
+                },
+            );
+        }
+
+        let mut app = ServerConsoleApp::new(server.clone());
+        app.selected_terminal_id = Some(tid.clone());
+        app.show_transfer_modal = true;
+        app.active_checkout = Some(PendingCheckout {
+            terminal_id: tid,
+            terminal_name: "DESKTOP-WIN11-PC01".into(),
+            session_id: "sess-1".into(),
+            elapsed_seconds: 3660,
+            rate_seconds_per_peso: 360,
+            min_open_pesos: 1,
+            amount_centavos: 1100,
+            can_void_grace: true,
+        });
+
+        let ctx = Context::default();
+        install_windows_system_fonts(&ctx);
+
+        let viewports = [
+            (1366.0_f32, 768.0_f32),
+            (1600.0_f32, 900.0_f32),
+            (1920.0_f32, 1080.0_f32),
+            (960.0_f32, 640.0_f32),
+        ];
+        let scales = [100u32, 135u32];
+        let all_tabs = [
+            ServerTab::Stations,
+            ServerTab::Members,
+            ServerTab::Vouchers,
+            ServerTab::Rates,
+            ServerTab::AppsCatalog,
+            ServerTab::Shift,
+            ServerTab::Reports,
+            ServerTab::Settings,
+        ];
+
+        for (w, h) in viewports {
+            for scale in scales {
+                app.font_scale_pct = scale;
+                for tab in all_tabs {
+                    app.active_tab = tab;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw, |c| {
+                        app.render_ui(c);
+                    });
+                    let left = app.last_header_left_rect;
+                    let right = app.last_header_right_rect;
+                    assert!(
+                        left != Rect::NOTHING && right != Rect::NOTHING,
+                        "Header rects missing at {w}x{h} scale={scale}% tab={tab:?}"
+                    );
+                    assert!(
+                        !left.intersects(right) && left.max.x <= right.min.x + 0.01,
+                        "Header overlap at {w}x{h} scale={scale}% tab={tab:?}: left={left:?}, right={right:?}"
+                    );
+                }
+            }
+        }
+
+        drop(app);
+        server.stop();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn run_with_renderer_fallback(

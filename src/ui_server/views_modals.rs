@@ -62,7 +62,7 @@ pub fn render_members_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     });
     ui.add_space(8.0);
 
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
         egui::Grid::new("members_tbl").striped(true).spacing([20.0, 8.0]).show(ui, |ui| {
             for h in ["Username", "Balance", "Status", "Actions"] {
                 ui.label(RichText::new(h).strong().color(p.text_muted));
@@ -143,7 +143,7 @@ pub fn render_vouchers_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     ui.add_space(10.0);
 
     let list = db.list_vouchers(None).unwrap_or_default();
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
         egui::Grid::new("vouchers_tbl").striped(true).spacing([20.0, 8.0]).show(ui, |ui| {
             for h in ["Code", "Duration", "Price", "Status", "Action"] {
                 ui.label(RichText::new(h).strong().color(p.text_muted));
@@ -190,7 +190,7 @@ pub fn render_rates_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
         }
     }
 
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
@@ -291,7 +291,8 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
             }
         });
         ui.label("EXE Path:");
-        ui.add(egui::TextEdit::singleline(&mut app.new_app_path).desired_width(260.0))
+        let exe_w = (ui.available_width() - 120.0).clamp(140.0, 340.0);
+        ui.add(egui::TextEdit::singleline(&mut app.new_app_path).desired_width(exe_w))
             .on_hover_text("Full path on the Client PC (works even on hidden D:/E: game drives)");
         if ui
             .button("+ Add App")
@@ -311,7 +312,7 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for a in db.list_app_catalog(false).unwrap_or_default() {
             egui::Frame::none()
                 .fill(p.bg_card)
@@ -320,32 +321,119 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                         ui.label(RichText::new(format!("[{}]", a.category)).color(p.accent).strong());
                         ui.label(RichText::new(&a.name).strong());
-                        ui.label(RichText::new(&a.exe_path).color(p.text_muted));
                         if ui.button("Remove").on_hover_text("Delete entry and sync updated catalog to Clients").clicked() {
                             let _ = db.delete_app_catalog_entry(a.id);
                             app.server.broadcast_policies();
                         }
                     });
+                    ui.label(RichText::new(&a.exe_path).size(11.5).color(p.text_muted));
                 });
             ui.add_space(4.0);
         }
     });
 }
 
-pub fn render_shifts_ledger_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
+pub fn render_shift_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
-    let (db, exports_dir, cashier_id, cashier_name) = {
+    let (db, cashier_id, cashier_name) = {
         let st = app.server.state.lock();
-        (
-            st.db.clone(),
-            st.paths.exports_dir.clone(),
-            st.active_cashier_id,
-            st.active_cashier_name.clone(),
-        )
+        (st.db.clone(), st.active_cashier_id, st.active_cashier_name.clone())
     };
-    ui.heading("Cashier Shifts, Z-Reading & Ledger");
+    ui.heading("Cashier Shift & Z-Reading");
+    ui.separator();
+
+    let open_shift = db.current_open_shift().ok().flatten();
+    let z = db.compute_z_reading(open_shift.as_ref().map(|s| s.id)).unwrap_or_default();
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(p.border_width, p.border))
+            .rounding(8.0)
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(sh) = &open_shift {
+                        ui.label(RichText::new(format!("Shift #{} OPEN ({})", sh.id, sh.cashier_name)).strong().color(p.prepaid));
+                        ui.separator();
+                        ui.label("Counted Drawer ₱:");
+                        ui.add(egui::DragValue::new(&mut app.shift_counted_pesos).range(0..=500_000))
+                            .on_hover_text("Actual cash counted in drawer at shift handover");
+                        if ui
+                            .button("Close Shift (Z-Read)")
+                            .on_hover_text("Finalize shift summary and compare counted vs expected drawer cash")
+                            .clicked()
+                        {
+                            match db.close_shift(sh.id, app.shift_counted_pesos * 100, "End of shift") {
+                                Ok(res) => {
+                                    app.toast_info = Some(format!(
+                                        "Shift closed. Expected: {} | Counted: ₱{}",
+                                        format_pesos(res.expected_drawer_centavos),
+                                        app.shift_counted_pesos
+                                    ));
+                                }
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            }
+                        }
+                    } else {
+                        ui.label("Opening Float ₱:");
+                        ui.add(egui::DragValue::new(&mut app.shift_float_pesos).range(0..=100_000))
+                            .on_hover_text("Starting change cash placed in the drawer");
+                        if ui
+                            .button("Open Cashier Shift")
+                            .on_hover_text("Begin tracking transactions under a new cashier shift")
+                            .clicked()
+                        {
+                            let _ = db.open_shift(cashier_id, &cashier_name, app.shift_float_pesos * 100);
+                            app.toast_info = Some("Cashier shift opened.".into());
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+        ui.label(RichText::new("Live Z-Reading Breakdown").strong().size(15.0));
+        ui.add_space(8.0);
+
+        let metrics = [
+            ("Opening Float", format_pesos(z.opening_float_centavos), p.text_primary),
+            ("Prepaid Sales", format_pesos(z.prepaid_centavos), p.prepaid),
+            ("Promo Bundles", format_pesos(z.promo_centavos), p.accent),
+            ("Open Time", format_pesos(z.open_time_centavos), p.open_time),
+            ("Member Top-Ups", format_pesos(z.member_topup_centavos), p.member),
+            ("Vouchers Issued", format_pesos(z.voucher_issue_centavos), p.paused),
+            ("Expected Drawer", format_pesos(z.expected_drawer_centavos), p.prepaid),
+        ];
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            for (label, value, color) in metrics {
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(p.border_width, p.border))
+                    .rounding(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(156.0);
+                        ui.label(RichText::new(label).size(11.5).color(p.text_muted));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(value).size(19.0).strong().color(color));
+                    });
+            }
+        });
+    });
+}
+
+pub fn render_reports_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
+    let p = app.theme.palette();
+    let (db, exports_dir) = {
+        let st = app.server.state.lock();
+        (st.db.clone(), st.paths.exports_dir.clone())
+    };
+    ui.heading("Reports & Ledger");
     ui.separator();
 
     let open_shift = db.current_open_shift().ok().flatten();
@@ -358,41 +446,17 @@ pub fn render_shifts_ledger_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
         .inner_margin(12.0)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if let Some(sh) = &open_shift {
-                    ui.label(RichText::new(format!("Shift #{} OPEN ({})", sh.id, sh.cashier_name)).strong().color(p.prepaid));
-                    ui.separator();
-                    ui.label("Counted Drawer ₱:");
-                    ui.add(egui::DragValue::new(&mut app.shift_counted_pesos).range(0..=500_000))
-                        .on_hover_text("Actual cash counted in drawer at shift handover");
-                    if ui
-                        .button("Close Shift (Z-Read)")
-                        .on_hover_text("Finalize shift summary and compare counted vs expected drawer cash")
-                        .clicked()
-                    {
-                        match db.close_shift(sh.id, app.shift_counted_pesos * 100, "End of shift") {
-                            Ok(res) => {
-                                app.toast_info = Some(format!(
-                                    "Shift closed. Expected: {} | Counted: ₱{}",
-                                    format_pesos(res.expected_drawer_centavos),
-                                    app.shift_counted_pesos
-                                ));
-                            }
-                            Err(e) => app.toast_error = Some(e.to_string()),
-                        }
-                    }
-                } else {
-                    ui.label("Opening Float ₱:");
-                    ui.add(egui::DragValue::new(&mut app.shift_float_pesos).range(0..=100_000))
-                        .on_hover_text("Starting change cash placed in the drawer");
-                    if ui
-                        .button("Open Cashier Shift")
-                        .on_hover_text("Begin tracking transactions under a new cashier shift")
-                        .clicked()
-                    {
-                        let _ = db.open_shift(cashier_id, &cashier_name, app.shift_float_pesos * 100);
-                        app.toast_info = Some("Cashier shift opened.".into());
-                    }
-                }
+                ui.label(
+                    RichText::new(format!("Net Sales: {}", format_pesos(z.net_sales_centavos)))
+                        .strong()
+                        .size(16.0)
+                        .color(p.prepaid),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Expected Drawer: {}", format_pesos(z.expected_drawer_centavos)))
+                        .color(p.text_muted),
+                );
                 ui.separator();
                 if ui
                     .button("Export Ledger CSV")
@@ -405,23 +469,12 @@ pub fn render_shifts_ledger_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                 }
             });
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Float: {}  |  Prepaid: {}  |  Promos: {}  |  Open Time: {}  |  Members: {}  |  Vouchers: {}  |  Expected Drawer: {}",
-                format_pesos(z.opening_float_centavos),
-                format_pesos(z.prepaid_centavos),
-                format_pesos(z.promo_centavos),
-                format_pesos(z.open_time_centavos),
-                format_pesos(z.member_topup_centavos),
-                format_pesos(z.voucher_issue_centavos),
-                format_pesos(z.expected_drawer_centavos)
-            ));
         });
 
     ui.add_space(8.0);
     let txs = db.list_recent_ledger(200).unwrap_or_default();
-    ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("ledger_tbl").striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        egui::Grid::new("ledger_tbl").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
             for h in ["ID", "Type", "Amount", "Tendered", "Change", "Note"] {
                 ui.label(RichText::new(h).strong().color(p.text_muted));
             }
@@ -455,7 +508,7 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let mut hf = letters.contains(&'F');
     let mut hg = letters.contains(&'G');
 
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // Granular Client Restrictions Card (Live-synced on toggle!)
         egui::Frame::none()
             .fill(p.bg_card)
@@ -512,9 +565,10 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 ui.label(RichText::new("General Cafe & Session Settings").strong().size(15.0));
                 ui.add_space(8.0);
                 egui::Grid::new("settings_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                    let field_w = (ui.available_width() * 0.48).clamp(140.0, 320.0);
                     ui.label("Cafe Name:")
                         .on_hover_text("Displayed on Server console and Client Lock Screen");
-                    ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(280.0));
+                    ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(field_w));
                     ui.end_row();
 
                     ui.label("Guest Self-End Option:")
@@ -544,7 +598,8 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
                     ui.label("Process Allowlist (CSV):")
                         .on_hover_text("Comma-separated executable names spared during watchdog & session-end cleanup");
-                    ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width(360.0));
+                    let csv_w = (ui.available_width() - 24.0).clamp(160.0, 420.0);
+                    ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width(csv_w));
                     ui.end_row();
                 });
             });
@@ -599,10 +654,17 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                     ui.add(egui::DragValue::new(&mut app.tendered_pesos).range(0..=100_000))
                         .on_hover_text("Amount handed by customer to compute change");
                 });
-                ui.horizontal(|ui| {
-                    for q in [due_p, 20, 50, 100, 500] {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(format!("Exact (₱{due_p})"))
+                        .on_hover_text("Set cash tendered to the exact amount due")
+                        .clicked()
+                    {
+                        app.tendered_pesos = due_p;
+                    }
+                    for q in [20, 50, 100, 500].into_iter().filter(|&q| q != due_p) {
                         if ui
-                            .button(if q == due_p { "Exact".into() } else { format!("₱{q}") })
+                            .button(format!("₱{q}"))
                             .on_hover_text("Set cash tendered quickly")
                             .clicked()
                         {
@@ -653,24 +715,26 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                 if idle_targets.is_empty() {
                     ui.label("No idle target stations available.");
                 } else {
-                    for t in idle_targets {
-                        if ui
-                            .button(format!("Move to {} ({})", t.display_name, t.last_ip))
-                            .on_hover_text("Atomically move the active session and lock the old PC")
-                            .clicked()
-                        {
-                            if let Some(src) = &src_id {
-                                match app.server.transfer_session(src, &t.id) {
-                                    Ok(_) => {
-                                        app.selected_terminal_id = Some(t.id.clone());
-                                        app.toast_info = Some(format!("Transferred to {}.", t.display_name));
+                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for t in idle_targets {
+                            if ui
+                                .button(format!("Move to {} ({})", t.display_name, t.last_ip))
+                                .on_hover_text("Atomically move the active session and lock the old PC")
+                                .clicked()
+                            {
+                                if let Some(src) = &src_id {
+                                    match app.server.transfer_session(src, &t.id) {
+                                        Ok(_) => {
+                                            app.selected_terminal_id = Some(t.id.clone());
+                                            app.toast_info = Some(format!("Transferred to {}.", t.display_name));
+                                        }
+                                        Err(e) => app.toast_error = Some(e.to_string()),
                                     }
-                                    Err(e) => app.toast_error = Some(e.to_string()),
                                 }
+                                app.show_transfer_modal = false;
                             }
-                            app.show_transfer_modal = false;
                         }
-                    }
+                    });
                 }
                 ui.add_space(6.0);
                 if ui.button("Close").on_hover_text("Cancel transfer").clicked() {

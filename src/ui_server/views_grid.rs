@@ -5,6 +5,16 @@ use crate::security::os_detect::os_tier_label;
 use crate::ui_server::ServerConsoleApp;
 use egui::{RichText, ScrollArea, Stroke, Ui, Vec2};
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
 
@@ -71,9 +81,11 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
     // Responsive wrapped action & filter toolbar
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if let Some(sel_id) = app.selected_terminal_id.clone() {
             if ui
-                .button("⚒ Maint")
+                .button("Maint")
                 .on_hover_text("Toggle Admin Maintenance Mode (temporarily unlocks PC and restores Explorer drives)")
                 .clicked()
             {
@@ -95,7 +107,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 app.server.send_power_cmd(&sel_id, PowerAction::CloseAllApps);
             }
             if ui
-                .button("⚡ WoL")
+                .button("WoL")
                 .on_hover_text("Send Wake-on-LAN magic packet to power on this PC")
                 .clicked()
             {
@@ -104,23 +116,23 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 }
             }
             if ui
-                .button("↻ Reboot")
+                .button("Reboot")
                 .on_hover_text("Remotely reboot the selected Client PC")
                 .clicked()
             {
                 app.server.send_power_cmd(&sel_id, PowerAction::Reboot);
             }
             if ui
-                .button("⏻ Shutdown")
+                .button("Shutdown")
                 .on_hover_text("Remotely shut down the selected Client PC")
                 .clicked()
             {
                 app.server.send_power_cmd(&sel_id, PowerAction::Shutdown);
             }
+            ui.separator();
         }
-        ui.separator();
         if ui
-            .button("⏻ Shutdown All Idle")
+            .button("Shutdown All Idle")
             .on_hover_text("Shut down every currently idle PC (active customers are never interrupted)")
             .clicked()
         {
@@ -195,8 +207,8 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
         return;
     }
 
-    ScrollArea::vertical().show(ui, |ui| {
-        if app.table_view {
+    if app.table_view {
+        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("stations_tbl").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
                 for h in ["Station", "Status", "User / Label", "Timer", "Charge", "IP / OS", "RAM"] {
                     ui.label(RichText::new(h).strong().color(p.text_muted));
@@ -238,13 +250,17 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     ui.end_row();
                 }
             });
-        } else {
+        });
+    } else {
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Fluid responsive card grid: cards expand to fill available width with zero overflow
             let gap = 12.0;
             let avail = ui.available_width().max(200.0);
             let cols = (((avail + gap) / (196.0 + gap)).floor() as usize).max(1);
             let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(168.0);
             let card_h = 122.0;
+            let max_name_chars = ((card_w - 48.0) / 8.5).floor().max(10.0) as usize;
+            let max_meta_chars = ((card_w - 24.0) / 6.8).floor().max(14.0) as usize;
 
             egui::Grid::new("stations_cards").spacing([gap, gap]).show(ui, |ui| {
                 for (idx, st) in stations.iter().enumerate() {
@@ -271,7 +287,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     painter.text(
                         rect.min + Vec2::new(12.0, 14.0),
                         egui::Align2::LEFT_TOP,
-                        &st.display_name,
+                        truncate_chars(&st.display_name, max_name_chars),
                         egui::FontId::proportional(15.5),
                         p.text_primary,
                     );
@@ -299,7 +315,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         painter.text(
                             rect.min + Vec2::new(12.0, 82.0),
                             egui::Align2::LEFT_TOP,
-                            format!("{}  •  {}", sess.display_label, format_pesos(sess.current_due_centavos())),
+                            truncate_chars(&format!("{}  •  {}", sess.display_label, format_pesos(sess.current_due_centavos())), max_meta_chars),
                             egui::FontId::proportional(11.5),
                             p.text_muted,
                         );
@@ -325,7 +341,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         painter.text(
                             rect.min + Vec2::new(12.0, 86.0),
                             egui::Align2::LEFT_TOP,
-                            format!("{}  •  {}", os_tier_label(st.os_build), st.last_ip),
+                            truncate_chars(&format!("{}  •  {}", os_tier_label(st.os_build), st.last_ip), max_meta_chars),
                             egui::FontId::proportional(11.0),
                             p.text_muted,
                         );
@@ -335,8 +351,8 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         painter.text(
                             egui::pos2(rect.max.x - 12.0, rect.min.y + 14.0),
                             egui::Align2::RIGHT_TOP,
-                            format!("💬{}", st.unread_chat),
-                            egui::FontId::proportional(12.0),
+                            format!("MSG {}", st.unread_chat),
+                            egui::FontId::proportional(11.0),
                             p.open_time,
                         );
                     }
@@ -393,6 +409,6 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                 }
             });
-        }
-    });
+        });
+    }
 }

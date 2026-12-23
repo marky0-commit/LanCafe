@@ -42,12 +42,11 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         .rounding(8.0)
         .inner_margin(12.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&st.display_name).size(18.0).strong().color(p.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.colored_label(sc, format!("{} {}", state.glyph(), state.label()))
-                        .on_hover_text("Current station status");
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                ui.label(RichText::new(&st.display_name).size(17.0).strong().color(p.text_primary));
+                ui.colored_label(sc, format!("{} {}", state.glyph(), state.label()))
+                    .on_hover_text("Current station status");
             });
             ui.label(RichText::new(format!("{}  •  {} MB RAM", st.last_ip, st.ram_mb)).size(11.0).color(p.text_muted));
             if let Some(sess) = &st.session {
@@ -117,44 +116,45 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         .unwrap_or(app.inspector_prepaid);
 
     if show_quick_grid {
-        // Prominent + Add / - Subtract toggle right beside preset buttons
+        // Prominent full-width + Add / - Subtract segmented toggle above preset buttons
         let add_color = p.prepaid;
         let sub_color = p.offline;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Quick Time").size(12.0).strong().color(p.text_muted));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let sub_btn = egui::Button::new(
-                    RichText::new("− Subtract")
-                        .strong()
-                        .size(11.5)
-                        .color(if !app.time_add_mode { Color32::WHITE } else { sub_color }),
-                )
-                .fill(if !app.time_add_mode { sub_color } else { p.bg_card })
-                .stroke(Stroke::new(1.0_f32, sub_color));
-                if ui
-                    .add(sub_btn)
-                    .on_hover_text("Subtract mode: clicking any preset immediately deducts that time/amount (clamped at 0)")
-                    .clicked()
-                {
-                    app.time_add_mode = false;
-                }
+        ui.label(RichText::new("Quick Time (1-Click)").size(12.0).strong().color(p.text_muted));
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            cols[0].style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            cols[1].style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let add_btn = egui::Button::new(
+                RichText::new("+ Add")
+                    .strong()
+                    .size(12.0)
+                    .color(if app.time_add_mode { Color32::BLACK } else { add_color }),
+            )
+            .fill(if app.time_add_mode { add_color } else { p.bg_card })
+            .stroke(Stroke::new(1.0_f32, add_color));
+            if cols[0]
+                .add_sized(Vec2::new(cols[0].available_width(), 28.0), add_btn)
+                .on_hover_text("Add mode: clicking any preset immediately adds time (or starts a Prepaid session if Idle)")
+                .clicked()
+            {
+                app.time_add_mode = true;
+            }
 
-                let add_btn = egui::Button::new(
-                    RichText::new("+ Add")
-                        .strong()
-                        .size(11.5)
-                        .color(if app.time_add_mode { Color32::BLACK } else { add_color }),
-                )
-                .fill(if app.time_add_mode { add_color } else { p.bg_card })
-                .stroke(Stroke::new(1.0_f32, add_color));
-                if ui
-                    .add(add_btn)
-                    .on_hover_text("Add mode: clicking any preset immediately adds time (or starts a Prepaid session if Idle)")
-                    .clicked()
-                {
-                    app.time_add_mode = true;
-                }
-            });
+            let sub_btn = egui::Button::new(
+                RichText::new("− Subtract")
+                    .strong()
+                    .size(12.0)
+                    .color(if !app.time_add_mode { Color32::WHITE } else { sub_color }),
+            )
+            .fill(if !app.time_add_mode { sub_color } else { p.bg_card })
+            .stroke(Stroke::new(1.0_f32, sub_color));
+            if cols[1]
+                .add_sized(Vec2::new(cols[1].available_width(), 28.0), sub_btn)
+                .on_hover_text("Subtract mode: clicking any preset immediately deducts that time/amount (clamped at 0)")
+                .clicked()
+            {
+                app.time_add_mode = false;
+            }
         });
         ui.add_space(6.0);
 
@@ -207,12 +207,13 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                let half_w = ((ui.available_width() - 8.0) / 2.0).max(90.0);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let half_w = ((ui.available_width() - 8.0) / 2.0).max(60.0);
                 for (i, (pesos, _hint)) in presets.iter().enumerate() {
                     let secs = prepaid_seconds_for_pesos(*pesos, rate_s);
                     let mins = secs / 60;
                     let text = format!("{sign}₱{pesos} / {mins}m");
-                    let btn = egui::Button::new(RichText::new(text).strong().size(12.5).color(p.text_primary))
+                    let btn = egui::Button::new(RichText::new(text).strong().size(12.0).color(p.text_primary))
                         .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.8)));
                     let tip = if is_occupied {
                         format!("Click to immediately {sign}{mins} min ({sign}₱{pesos}) on {}", st.display_name)
@@ -231,15 +232,23 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         ui.add_space(6.0);
         // Custom synced [min] / [₱] + 1-click Apply
         ui.columns(2, |cols| {
+            let cw0 = cols[0].available_width();
             if cols[0]
-                .add(egui::DragValue::new(&mut app.quick_minutes).range(1..=1440).suffix(" min"))
+                .add_sized(
+                    Vec2::new(cw0, 26.0),
+                    egui::DragValue::new(&mut app.quick_minutes).range(1..=1440).suffix(" min"),
+                )
                 .on_hover_text("Custom duration in minutes (syncs automatically with Peso amount)")
                 .changed()
             {
                 app.quick_pesos = pesos_for_minutes(app.quick_minutes, rate_s);
             }
+            let cw1 = cols[1].available_width();
             if cols[1]
-                .add(egui::DragValue::new(&mut app.quick_pesos).range(1..=5000).prefix("₱"))
+                .add_sized(
+                    Vec2::new(cw1, 26.0),
+                    egui::DragValue::new(&mut app.quick_pesos).range(1..=5000).prefix("₱"),
+                )
                 .on_hover_text("Custom amount in pesos (syncs automatically with minutes)")
                 .changed()
             {

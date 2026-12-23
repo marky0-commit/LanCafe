@@ -27,15 +27,19 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
 
 ## Server Frontend: Responsive, Overlap-Free & Tooltips Everywhere
 
-- **Responsive Top Ribbon:** Auto-sizing frame switches cleanly to a two-row stacked layout on narrow windows or zoomed font scales (`< 1080px` effective width), preventing any tab/clock overlap or vertical clipping.
+- **Partitioned Zero-Overlap Flex Header (8 Tabs):**
+  - Left group: `LanCafe` brand mark + **`Stations`**, **`Members`**, **`Vouchers`**, **`Rates & Promos`**, **`Apps`**, **`Shift`**, **`Reports`**, and **`Settings`** inside a horizontally scrollable flex partition (`ScrollBarVisibility::VisibleWhenNeeded`, `TextWrapMode::Extend`, `8px` spacing).
+  - Right group: compact **`A- / 100% / A+`** font-scale controls (clicking `100%` resets zoom), **Theme selector dropdown** (`Slate Dark` / `Clean Light` / `High-Contrast`), and an atomic painted **Digital Clock** synced across Clients.
+  - On wide viewports (`≥ 1160px` effective width), both groups sit in strictly disjoint non-overlapping child rects; on narrowed windows or high zoom (`125%–175%`), the 8 navigation tabs wrap cleanly onto a second row below the brand and controls.
+- **Native Windows Typography & High-Contrast Selection:** Loads `Segoe UI`, `Segoe UI Symbol`, and `Consolas` from `%WINDIR%\Fonts` so `₱` (`U+20B1`) and standard symbols render cleanly with zero missing-glyph boxes, and uses crisp white-on-blue (or black-on-cyan in High-Contrast) selected tab text.
 - **Hover Tooltips Everywhere:** Snappy `0.12s` tooltips on every button, tab, toggle, preset, card, theme switch, font scaler, and setting across both **Server** (`egui .on_hover_text(...)`) and **Client** (native Win32 `TOOLTIPS_CLASSW`).
-- **Fluid Terminal Grid:** Cards dynamically expand to fill available width (`cols` recomputed cleanly on resize), clip text inside card bounds, show a Prepaid/Member progress bar, and display colorblind-safe status pills (`● IDLE`, `▶ PREPAID`, `◷ OPEN`, `★ MEMBER`, `❚❚ PAUSED`, `⚒ MAINT`, `× OFFLINE`).
+- **Fluid Terminal Grid:** Cards dynamically expand to fill available width (`cols` recomputed cleanly on resize), truncate & clip text inside card bounds, show a Prepaid/Member progress bar, and display colorblind-safe status pills (`● IDLE`, `▶ PREPAID`, `◆ OPEN TIME`, `★ MEMBER`, `❚❚ PAUSED`, `▲ MAINT`, `× OFFLINE`).
 - **Left Inspector — 1-Click `+ Add` / `− Subtract` Presets:**
-  - Resizable `SidePanel` wrapped in `ScrollArea::vertical()`.
-  - Prominent color-coded **`[ + Add ]` (Green)** / **`[ − Subtract ]` (Red/Amber)** toggle beside preset buttons.
-  - Clicking `15m`, `30m / ₱5`, `1h / ₱10`, `1.5h / ₱15`, `2h / ₱20`, `3h / ₱30`, `5h / ₱50`, or custom `[Apply]` **immediately starts** (when Idle in Add mode) or **immediately adds/subtracts** (when Active, clamping cleanly at `0`) with zero modal step.
-- **Settings — Granular Restriction Toggles:** Individual live-synced ON/OFF toggles with hover tooltips for **Block Task Manager**, **Block Control Panel & Windows Settings**, **Block Registry Editor & Command Prompt / PowerShell / Terminal**, and **Hide Game Drives** (+ drive letter checkboxes `C:`–`G:`).
-- **Status Bar:** Auto-wrapping footer displaying Cashier, station counts, occupancy `%`, Today's revenue, and LAN IP:Port with zero overlap.
+  - Resizable `SidePanel` wrapped in `ScrollArea::vertical().auto_shrink([false, false])`.
+  - Full-width color-coded **`[ + Add ]` (Green)** / **`[ − Subtract ]` (Red/Amber)** segmented toggle directly above the 2-column preset buttons.
+  - Clicking `₱5 / 30m`, `₱10 / 1h`, `₱15 / 1.5h`, `₱20 / 2h`, `₱30 / 3h`, `₱50 / 5h`, or custom `[Apply]` **immediately starts** (when Idle in Add mode) or **immediately adds/subtracts** (when Active, clamping cleanly at `0`) with zero modal step.
+- **Shift, Reports & Settings:** Separate `Shift` (open/close shift + responsive Z-Reading metric cards) and `Reports` (revenue header + CSV export + full-height ledger table) tabs, plus granular live-synced ON/OFF toggles in `Settings` for **Block Task Manager**, **Block Control Panel & Windows Settings**, **Block Registry Editor & Command Prompt / PowerShell / Terminal**, and **Hide Game Drives** (`C:`–`G:`).
+- **Viewport Flex Stack:** Top Ribbon → Bottom Status Bar → Resizable Event Log/Chat (`≤ 28%` viewport height, dynamic chat scroll) → Center Workspace (`flex: 1; min-height: 0`).
 
 ## Client Overlay: Minimal Fixed-Position Timer Pill & Polished Lock Screen
 

@@ -1,5 +1,7 @@
 use crate::billing::session_sm::StationState;
-use egui::{Color32, Context, Stroke, Visuals};
+use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTheme {
@@ -33,6 +35,7 @@ impl UiTheme {
         }
     }
 
+    #[allow(dead_code)]
     pub fn cycle(self) -> Self {
         match self {
             Self::SlateDark => Self::CleanLight,
@@ -137,8 +140,59 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Loads native Windows 10/11 system fonts (`Segoe UI`, `Segoe UI Symbol`, `Consolas`)
+/// so currency symbols like `₱` (`U+20B1`) and standard symbols render crisply with zero binary bloat.
+pub fn install_windows_system_fonts(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(|w| PathBuf::from(w).join("Fonts"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe_ui".to_owned());
+    }
+
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_sym".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        let insert_idx = 1.min(prop.len());
+        prop.insert(insert_idx, "segoe_sym".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("segoe_sym".to_owned());
+    }
+
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "consolas".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_theme(ctx: &Context, theme: UiTheme) {
     let p = theme.palette();
+    ctx.style_mut(|s| {
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    });
     let mut visuals = match theme {
         UiTheme::CleanLight => Visuals::light(),
         _ => Visuals::dark(),
@@ -152,9 +206,19 @@ pub fn apply_theme(ctx: &Context, theme: UiTheme) {
     visuals.widgets.inactive.bg_fill = p.bg_card;
     visuals.widgets.inactive.bg_stroke = Stroke::new(p.border_width, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.bg_fill = p.bg_card;
     visuals.widgets.hovered.bg_stroke = Stroke::new(p.border_width.max(1.5), p.accent);
-    visuals.selection.bg_fill = p.accent.linear_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.5_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    match theme {
+        UiTheme::HighContrast => {
+            visuals.selection.bg_fill = rgb(0x00, 0xE5, 0xFF);
+            visuals.selection.stroke = Stroke::new(2.0_f32, Color32::BLACK);
+        }
+        UiTheme::SlateDark | UiTheme::CleanLight => {
+            visuals.selection.bg_fill = rgb(0x25, 0x63, 0xEB);
+            visuals.selection.stroke = Stroke::new(1.5_f32, Color32::WHITE);
+        }
+    }
     visuals.window_rounding = egui::Rounding::same(8.0);
     visuals.menu_rounding = egui::Rounding::same(6.0);
     ctx.set_visuals(visuals);
