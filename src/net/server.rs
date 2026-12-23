@@ -1,0 +1,1337 @@
+use crate::billing::session_sm::{tick_station_one_second, ActiveSessionView, StationRuntime, StationState, TickEvent};
+use crate::billing::{
+    can_void_in_cancel_grace, member_accrued_deduction_centavos, member_max_playable_seconds,
+    open_time_billable_centavos,
+};
+use crate::config::{now_utc_ms, DataPaths};
+use crate::db::repo::SessionRecord;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::net::crypto::{
+    build_handshake_transcript, read_plain_frame, verify_ed25519, write_plain_frame, EphemeralDh,
+    IdentityKey,
+};
+use crate::net::discovery::spawn_discovery_responder;
+use crate::net::protocol::{
+    ClientAuthProof, ClientHello, ClientPolicyPayload, PowerAction, ServerWelcome, StopReason,
+    WireMessage,
+};
+use crate::net::PROTO_VERSION;
+use crate::service::power::send_wol_magic_packet;
+use crossbeam_channel::{unbounded, Sender};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ServerLogEntry {
+    pub ts_utc_ms: i64,
+    pub text: String,
+    pub is_alert: bool,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PendingCheckout {
+    pub terminal_id: String,
+    pub terminal_name: String,
+    pub session_id: String,
+    pub elapsed_seconds: i64,
+    pub rate_seconds_per_peso: i64,
+    pub min_open_pesos: i64,
+    pub amount_centavos: i64,
+    pub can_void_grace: bool,
+}
+
+#[allow(dead_code)]
+pub struct ServerState {
+    pub db: Database,
+    pub paths: DataPaths,
+    pub stations: HashMap<String, StationRuntime>,
+    pub tx_map: HashMap<String, Sender<WireMessage>>,
+    pub logs: Vec<ServerLogEntry>,
+    pub pending_checkouts: Vec<PendingCheckout>,
+    pub recovered_banner_count: usize,
+    pub active_cashier_id: Option<i64>,
+    pub active_cashier_name: String,
+    pub active_cashier_role: String,
+}
+
+impl ServerState {
+    fn log(&mut self, text: impl Into<String>, is_alert: bool) {
+        self.logs.push(ServerLogEntry {
+            ts_utc_ms: now_utc_ms(),
+            text: text.into(),
+            is_alert,
+        });
+        if self.logs.len() > 300 {
+            let drain = self.logs.len() - 300;
+            self.logs.drain(0..drain);
+        }
+    }
+
+    fn send_to(&self, terminal_id: &str, msg: WireMessage) {
+        if let Some(tx) = self.tx_map.get(terminal_id) {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn build_policy_payload(&self) -> ClientPolicyPayload {
+        let p = self.db.load_global_policies();
+        let t = self.db.default_tariff().ok();
+        let catalog = self.db.list_app_catalog(true).unwrap_or_default();
+        ClientPolicyPayload {
+            cafe_name: p.cafe_name,
+            hidden_drives_mask: p.hidden_drives_mask,
+            block_alt_tab_when_active: p.block_alt_tab_when_active,
+            allow_guest_self_end: p.allow_guest_self_end,
+            close_launchers_on_end: p.close_launchers_on_end,
+            disconnect_grace_seconds: p.disconnect_grace_seconds,
+            seconds_per_peso: t.as_ref().map(|x| x.seconds_per_peso).unwrap_or(360),
+            min_open_pesos: t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1),
+            app_allowlist_csv: p.app_allowlist_csv,
+            app_catalog: catalog,
+        }
+    }
+
+    fn build_session_sync(&self, st: &StationRuntime) -> WireMessage {
+        let t = self.db.default_tariff().ok();
+        let default_rate = t.as_ref().map(|x| x.seconds_per_peso).unwrap_or(360);
+        let default_min = t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1);
+        if let Some(s) = &st.session {
+            WireMessage::SessionSync {
+                session_id: Some(s.id.clone()),
+                mode: s.mode.clone(),
+                display_user: s.display_label.clone(),
+                allocated_seconds: s.allocated_seconds,
+                elapsed_seconds: s.elapsed_seconds,
+                rate_seconds_per_peso: s.rate_seconds_per_peso,
+                min_open_pesos: s.min_open_pesos,
+                paused: s.paused,
+                in_maintenance: st.in_maintenance,
+                server_utc_ms: now_utc_ms(),
+            }
+        } else {
+            WireMessage::SessionSync {
+                session_id: None,
+                mode: String::new(),
+                display_user: String::new(),
+                allocated_seconds: 0,
+                elapsed_seconds: 0,
+                rate_seconds_per_peso: default_rate,
+                min_open_pesos: default_min,
+                paused: false,
+                in_maintenance: st.in_maintenance,
+                server_utc_ms: now_utc_ms(),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct LanServer {
+    pub state: Arc<Mutex<ServerState>>,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub pubkey_fp: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl LanServer {
+    pub fn start(
+        db: Database,
+        paths: DataPaths,
+        bind_ip: &str,
+        udp_port: u16,
+        tcp_port: u16,
+        server_name: String,
+    ) -> AppResult<Self> {
+        paths.ensure_dirs()?;
+        let key_path = paths.keys_dir.join("server_ed25519.pkcs8");
+        let identity = IdentityKey::load_or_generate(&key_path)?;
+        let pubkey_fp = identity.fingerprint();
+
+        let listener = TcpListener::bind(format!("{bind_ip}:{tcp_port}"))
+            .map_err(|e| AppError::Net(format!("TCP bind {bind_ip}:{tcp_port} failed: {e}")))?;
+        let actual_tcp_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        // Load known terminals & recover any unfinished sessions from crash/brownout
+        let terminals = db.list_terminals().unwrap_or_default();
+        let recovered = db.recover_sessions_after_crash().unwrap_or_default();
+        let default_min = db.default_tariff().map(|t| t.min_open_pesos).unwrap_or(1);
+
+        let mut stations = HashMap::new();
+        let now = now_utc_ms();
+        for t in terminals {
+            stations.insert(
+                t.id.clone(),
+                StationRuntime {
+                    id: t.id,
+                    display_name: t.display_name,
+                    mac_address: t.mac_address,
+                    last_ip: t.last_ip,
+                    os_build: t.os_build,
+                    approved: t.approved,
+                    connected: false,
+                    in_maintenance: false,
+                    last_seen_utc_ms: t.last_seen_utc_ms,
+                    idle_since_utc_ms: now,
+                    ram_mb: 0,
+                    unread_chat: 0,
+                    session: None,
+                    idle_shutdown_sent: false,
+                },
+            );
+        }
+
+        let mut pending_checkouts = Vec::new();
+        let mut recovered_count = 0usize;
+        for rec in recovered {
+            if let Some(st) = stations.get_mut(&rec.terminal_id) {
+                if rec.state == "checkout_pending" {
+                    let amt = open_time_billable_centavos(
+                        rec.elapsed_seconds,
+                        rec.rate_seconds_per_peso,
+                        default_min,
+                    );
+                    let policies = db.load_global_policies();
+                    pending_checkouts.push(PendingCheckout {
+                        terminal_id: st.id.clone(),
+                        terminal_name: st.display_name.clone(),
+                        session_id: rec.id,
+                        elapsed_seconds: rec.elapsed_seconds,
+                        rate_seconds_per_peso: rec.rate_seconds_per_peso,
+                        min_open_pesos: default_min,
+                        amount_centavos: amt,
+                        can_void_grace: can_void_in_cancel_grace(
+                            rec.elapsed_seconds,
+                            policies.cancel_grace_seconds,
+                        ),
+                    });
+                } else {
+                    recovered_count += 1;
+                    st.session = Some(ActiveSessionView {
+                        id: rec.id,
+                        mode: rec.mode,
+                        user_id: rec.user_id,
+                        tariff_id: rec.tariff_id,
+                        rate_seconds_per_peso: rec.rate_seconds_per_peso,
+                        min_open_pesos: default_min,
+                        allocated_seconds: rec.allocated_seconds,
+                        elapsed_seconds: rec.elapsed_seconds,
+                        billed_centavos: rec.billed_centavos,
+                        display_label: rec.display_label,
+                        started_utc_ms: rec.started_utc_ms,
+                        paused: true,
+                        warned_5m: false,
+                        warned_1m: false,
+                        recovered_from_crash: true,
+                    });
+                }
+            }
+        }
+
+        let mut st_init = ServerState {
+            db,
+            paths,
+            stations,
+            tx_map: HashMap::new(),
+            logs: Vec::new(),
+            pending_checkouts,
+            recovered_banner_count: recovered_count,
+            active_cashier_id: None,
+            active_cashier_name: "admin".to_string(),
+            active_cashier_role: "admin".to_string(),
+        };
+        st_init.log(
+            format!("Server listening on TCP {actual_tcp_port} | UDP {udp_port} | Key {pubkey_fp}"),
+            false,
+        );
+        if recovered_count > 0 {
+            st_init.log(
+                format!("Recovered {recovered_count} paused session(s) after previous shutdown."),
+                true,
+            );
+        }
+        let state = Arc::new(Mutex::new(st_init));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let actual_udp_port = spawn_discovery_responder(
+            udp_port,
+            actual_tcp_port,
+            server_name,
+            pubkey_fp.clone(),
+            stop.clone(),
+        )
+        .unwrap_or(udp_port);
+
+        // TCP Accept loop
+        let state_accept = state.clone();
+        let stop_accept = stop.clone();
+        let id_arc = Arc::new(identity);
+        thread::Builder::new()
+            .name("lancafe-tcp-accept".into())
+            .spawn(move || {
+                while !stop_accept.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, addr)) => {
+                            let st_c = state_accept.clone();
+                            let stop_c = stop_accept.clone();
+                            let id_c = id_arc.clone();
+                            let _ = thread::Builder::new()
+                                .name("lancafe-client-conn".into())
+                                .spawn(move || {
+                                    handle_client_connection(stream, addr.ip().to_string(), st_c, id_c, stop_c);
+                                });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| AppError::Net(format!("Spawn accept thread: {e}")))?;
+
+        // 1 Hz Billing, Heartbeat timeout, 10s WAL checkpoint & Idle Auto-Shutdown ticker
+        let state_tick = state.clone();
+        let stop_tick = stop.clone();
+        thread::Builder::new()
+            .name("lancafe-billing-ticker".into())
+            .spawn(move || {
+                let mut tick_count: u64 = 0;
+                while !stop_tick.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_secs(1));
+                    if stop_tick.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tick_count += 1;
+                    run_server_tick(&state_tick, tick_count % 10 == 0);
+                }
+            })
+            .map_err(|e| AppError::Net(format!("Spawn ticker thread: {e}")))?;
+
+        Ok(Self {
+            state,
+            tcp_port: actual_tcp_port,
+            udp_port: actual_udp_port,
+            pubkey_fp,
+            stop,
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Final WAL checkpoint on clean shutdown
+        let snapshots = self.collect_checkpoint_snapshots();
+        let db = self.state.lock().db.clone();
+        let _ = db.checkpoint_sessions_batch(&snapshots);
+    }
+
+    fn collect_checkpoint_snapshots(&self) -> Vec<(String, i64, i64, String)> {
+        let st = self.state.lock();
+        st.stations
+            .values()
+            .filter_map(|s| {
+                s.session.as_ref().map(|sess| {
+                    let st_name = if sess.paused { "paused" } else { "active" }.to_string();
+                    (sess.id.clone(), sess.elapsed_seconds, sess.current_due_centavos(), st_name)
+                })
+            })
+            .collect()
+    }
+
+    // --- Cashier Operations ---
+    pub fn start_prepaid(
+        &self,
+        terminal_id: &str,
+        paid_centavos: i64,
+        allocated_seconds: i64,
+        tariff_id: Option<i64>,
+        promo_id: Option<i64>,
+        rate_s: i64,
+        label: &str,
+    ) -> AppResult<SessionRecord> {
+        let (db, cashier_id, tx_type) = {
+            let st = self.state.lock();
+            if let Some(s) = st.stations.get(terminal_id) {
+                if s.session.is_some() {
+                    return Err(AppError::Billing("Station already has an active session".into()));
+                }
+            } else {
+                return Err(AppError::Billing("Station not found".into()));
+            }
+            (st.db.clone(), st.active_cashier_id, if promo_id.is_some() { "promo_start" } else { "prepaid_start" })
+        };
+        let min_open = db.default_tariff().map(|t| t.min_open_pesos).unwrap_or(1);
+        let rec = db.create_session_with_ledger(
+            terminal_id,
+            None,
+            tariff_id,
+            promo_id,
+            "prepaid",
+            rate_s,
+            allocated_seconds,
+            paid_centavos,
+            label,
+            Some(tx_type),
+            cashier_id,
+            &format!("{} on station", if promo_id.is_some() { "Promo" } else { "Prepaid" }),
+        )?;
+
+        let mut st = self.state.lock();
+        if let Some(rt) = st.stations.get_mut(terminal_id) {
+            let name = rt.display_name.clone();
+            rt.in_maintenance = false;
+            rt.session = Some(ActiveSessionView {
+                id: rec.id.clone(),
+                mode: "prepaid".to_string(),
+                user_id: None,
+                tariff_id,
+                rate_seconds_per_peso: rate_s,
+                min_open_pesos: min_open,
+                allocated_seconds,
+                elapsed_seconds: 0,
+                billed_centavos: paid_centavos,
+                display_label: label.to_string(),
+                started_utc_ms: rec.started_utc_ms,
+                paused: false,
+                warned_5m: false,
+                warned_1m: false,
+                recovered_from_crash: false,
+            });
+            st.send_to(
+                terminal_id,
+                WireMessage::SessionStart {
+                    session_id: rec.id.clone(),
+                    mode: "prepaid".to_string(),
+                    display_user: label.to_string(),
+                    allocated_seconds,
+                    rate_seconds_per_peso: rate_s,
+                    min_open_pesos: min_open,
+                    server_utc_ms: now_utc_ms(),
+                },
+            );
+            st.log(
+                format!("{name}: Prepaid started ({} min, ₱{})", allocated_seconds / 60, paid_centavos / 100),
+                false,
+            );
+        }
+        Ok(rec)
+    }
+
+    pub fn start_open_time(&self, terminal_id: &str, tariff_id: Option<i64>, rate_s: i64, min_open_pesos: i64, label: &str) -> AppResult<SessionRecord> {
+        let (db, cashier_id) = {
+            let st = self.state.lock();
+            if let Some(s) = st.stations.get(terminal_id) {
+                if s.session.is_some() {
+                    return Err(AppError::Billing("Station already has an active session".into()));
+                }
+            } else {
+                return Err(AppError::Billing("Station not found".into()));
+            }
+            (st.db.clone(), st.active_cashier_id)
+        };
+        let rec = db.create_session_with_ledger(
+            terminal_id,
+            None,
+            tariff_id,
+            None,
+            "open_time",
+            rate_s,
+            0,
+            0,
+            label,
+            None,
+            cashier_id,
+            "Open Time start",
+        )?;
+        let mut st = self.state.lock();
+        if let Some(rt) = st.stations.get_mut(terminal_id) {
+            let name = rt.display_name.clone();
+            rt.in_maintenance = false;
+            rt.session = Some(ActiveSessionView {
+                id: rec.id.clone(),
+                mode: "open_time".to_string(),
+                user_id: None,
+                tariff_id,
+                rate_seconds_per_peso: rate_s,
+                min_open_pesos,
+                allocated_seconds: 0,
+                elapsed_seconds: 0,
+                billed_centavos: 0,
+                display_label: label.to_string(),
+                started_utc_ms: rec.started_utc_ms,
+                paused: false,
+                warned_5m: false,
+                warned_1m: false,
+                recovered_from_crash: false,
+            });
+            st.send_to(
+                terminal_id,
+                WireMessage::SessionStart {
+                    session_id: rec.id.clone(),
+                    mode: "open_time".to_string(),
+                    display_user: label.to_string(),
+                    allocated_seconds: 0,
+                    rate_seconds_per_peso: rate_s,
+                    min_open_pesos,
+                    server_utc_ms: now_utc_ms(),
+                },
+            );
+            st.log(format!("{name}: Open Time started"), false);
+        }
+        Ok(rec)
+    }
+
+    pub fn topup_active_prepaid(&self, terminal_id: &str, added_seconds: i64, paid_centavos: i64) -> AppResult<()> {
+        let (db, sid, cashier_id, new_alloc) = {
+            let mut st = self.state.lock();
+            let db = st.db.clone();
+            let cashier_id = st.active_cashier_id;
+            let rt = st.stations.get_mut(terminal_id).ok_or_else(|| AppError::Billing("Station not found".into()))?;
+            let sess = rt.session.as_mut().ok_or_else(|| AppError::Billing("No active session".into()))?;
+            if sess.mode != "prepaid" {
+                return Err(AppError::Billing("Top-up applies to Prepaid sessions only".into()));
+            }
+            sess.allocated_seconds += added_seconds;
+            sess.billed_centavos += paid_centavos;
+            if sess.remaining_seconds() > 300 {
+                sess.warned_5m = false;
+            }
+            if sess.remaining_seconds() > 60 {
+                sess.warned_1m = false;
+            }
+            (db, sess.id.clone(), cashier_id, sess.allocated_seconds)
+        };
+        db.topup_session_prepaid(&sid, added_seconds, paid_centavos, cashier_id, "Prepaid top-up")?;
+        let mut st = self.state.lock();
+        let name = st.stations.get(terminal_id).map(|r| r.display_name.clone()).unwrap_or_default();
+        st.send_to(
+            terminal_id,
+            WireMessage::SessionTopUp {
+                session_id: sid,
+                added_seconds,
+                new_allocated_seconds: new_alloc,
+            },
+        );
+        st.log(format!("{name}: Top-up +{} min (₱{})", added_seconds / 60, paid_centavos / 100), false);
+        Ok(())
+    }
+
+    pub fn toggle_pause(&self, terminal_id: &str) -> AppResult<bool> {
+        let (db, sid, elapsed, billed, paused, name) = {
+            let mut st = self.state.lock();
+            let db = st.db.clone();
+            let rt = st.stations.get_mut(terminal_id).ok_or_else(|| AppError::Billing("Station not found".into()))?;
+            let sess = rt.session.as_mut().ok_or_else(|| AppError::Billing("No active session".into()))?;
+            sess.paused = !sess.paused;
+            sess.recovered_from_crash = false;
+            (
+                db,
+                sess.id.clone(),
+                sess.elapsed_seconds,
+                sess.current_due_centavos(),
+                sess.paused,
+                rt.display_name.clone(),
+            )
+        };
+        db.set_session_state(&sid, if paused { "paused" } else { "active" }, elapsed, billed)?;
+        let mut st = self.state.lock();
+        st.send_to(
+            terminal_id,
+            WireMessage::SessionPause {
+                session_id: sid,
+                paused,
+                server_utc_ms: now_utc_ms(),
+            },
+        );
+        st.log(format!("{name}: Session {}", if paused { "paused" } else { "resumed" }), false);
+        Ok(paused)
+    }
+
+    pub fn resume_all_recovered(&self) {
+        let ids: Vec<String> = {
+            let st = self.state.lock();
+            st.stations
+                .values()
+                .filter(|r| r.session.as_ref().map(|s| s.recovered_from_crash).unwrap_or(false))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        for id in ids {
+            let _ = self.toggle_pause(&id);
+        }
+        self.state.lock().recovered_banner_count = 0;
+    }
+
+    /// One-Click PC Transfer (#2): atomically moves session from source PC to idle target PC.
+    pub fn transfer_session(&self, from_terminal_id: &str, to_terminal_id: &str) -> AppResult<()> {
+        if from_terminal_id == to_terminal_id {
+            return Err(AppError::Billing("Source and target PC must be different".into()));
+        }
+        let (db, sid, from_name, to_name, moved_sess) = {
+            let st = self.state.lock();
+            let src = st.stations.get(from_terminal_id).ok_or_else(|| AppError::Billing("Source station not found".into()))?;
+            let dst = st.stations.get(to_terminal_id).ok_or_else(|| AppError::Billing("Target station not found".into()))?;
+            if dst.session.is_some() {
+                return Err(AppError::Billing("Target station is already occupied".into()));
+            }
+            let sess = src.session.clone().ok_or_else(|| AppError::Billing("Source station has no active session".into()))?;
+            (st.db.clone(), sess.id.clone(), src.display_name.clone(), dst.display_name.clone(), sess)
+        };
+
+        db.transfer_session_terminal(&sid, from_terminal_id, to_terminal_id)?;
+
+        let mut st = self.state.lock();
+        if let Some(src) = st.stations.get_mut(from_terminal_id) {
+            src.mark_idle_now();
+        }
+        st.send_to(
+            from_terminal_id,
+            WireMessage::SessionStop {
+                session_id: sid.clone(),
+                reason: StopReason::Transferred,
+            },
+        );
+        if let Some(dst) = st.stations.get_mut(to_terminal_id) {
+            dst.in_maintenance = false;
+            dst.session = Some(moved_sess.clone());
+        }
+        let sync_opt = st.stations.get(to_terminal_id).map(|d| st.build_session_sync(d));
+        if let Some(sync) = sync_opt {
+            st.send_to(to_terminal_id, sync);
+        }
+        st.log(format!("Transferred session from {from_name} → {to_name}"), false);
+        Ok(())
+    }
+
+    pub fn stop_session(&self, terminal_id: &str, reason: StopReason) -> AppResult<Option<PendingCheckout>> {
+        let (db, rt_name, sess) = {
+            let mut st = self.state.lock();
+            let rt = st.stations.get_mut(terminal_id).ok_or_else(|| AppError::Billing("Station not found".into()))?;
+            let name = rt.display_name.clone();
+            let sess = rt.session.take().ok_or_else(|| AppError::Billing("No active session".into()))?;
+            rt.mark_idle_now();
+            (st.db.clone(), name, sess)
+        };
+
+        self.state.lock().send_to(
+            terminal_id,
+            WireMessage::SessionStop {
+                session_id: sess.id.clone(),
+                reason,
+            },
+        );
+
+        match sess.mode.as_str() {
+            "open_time" => {
+                let amount = open_time_billable_centavos(
+                    sess.elapsed_seconds,
+                    sess.rate_seconds_per_peso,
+                    sess.min_open_pesos,
+                );
+                db.set_session_state(&sess.id, "checkout_pending", sess.elapsed_seconds, amount)?;
+                let policies = db.load_global_policies();
+                let pc = PendingCheckout {
+                    terminal_id: terminal_id.to_string(),
+                    terminal_name: rt_name.clone(),
+                    session_id: sess.id,
+                    elapsed_seconds: sess.elapsed_seconds,
+                    rate_seconds_per_peso: sess.rate_seconds_per_peso,
+                    min_open_pesos: sess.min_open_pesos,
+                    amount_centavos: amount,
+                    can_void_grace: can_void_in_cancel_grace(sess.elapsed_seconds, policies.cancel_grace_seconds),
+                };
+                let mut st = self.state.lock();
+                st.pending_checkouts.push(pc.clone());
+                st.log(format!("{rt_name}: Open Time stopped — checkout due ₱{}", amount / 100), true);
+                Ok(Some(pc))
+            }
+            "member" => {
+                if let Some(uid) = sess.user_id {
+                    let deduct = member_accrued_deduction_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso);
+                    let remaining = db.deduct_member_session(&sess.id, uid, sess.elapsed_seconds, deduct, "Member session end")?;
+                    self.state.lock().log(
+                        format!("{rt_name}: Member '{}' logged out (deducted ₱{}, remaining ₱{})", sess.display_label, deduct / 100, remaining / 100),
+                        false,
+                    );
+                } else {
+                    db.set_session_state(&sess.id, "completed", sess.elapsed_seconds, sess.billed_centavos)?;
+                }
+                Ok(None)
+            }
+            _ => {
+                db.set_session_state(&sess.id, "completed", sess.elapsed_seconds, sess.billed_centavos)?;
+                self.state.lock().log(format!("{rt_name}: Prepaid session ended"), false);
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn settle_checkout(&self, session_id: &str, tendered_centavos: i64, void_reason: Option<&str>) -> AppResult<i64> {
+        let (db, cashier_id, pc) = {
+            let mut st = self.state.lock();
+            let pos = st.pending_checkouts.iter().position(|c| c.session_id == session_id)
+                .ok_or_else(|| AppError::Billing("Pending checkout not found".into()))?;
+            let pc = st.pending_checkouts.remove(pos);
+            (st.db.clone(), st.active_cashier_id, pc)
+        };
+        if let Some(reason) = void_reason {
+            db.void_session(&pc.session_id, reason, cashier_id)?;
+            self.state.lock().log(format!("{}: Open Time voided ({reason})", pc.terminal_name), true);
+            Ok(0)
+        } else {
+            let change = db.settle_open_time_session(
+                &pc.session_id,
+                pc.elapsed_seconds,
+                pc.amount_centavos,
+                tendered_centavos,
+                cashier_id,
+                &format!("Open Time {} ({}s)", pc.terminal_name, pc.elapsed_seconds),
+            )?;
+            self.state.lock().log(
+                format!("{}: Checkout settled ₱{} (change ₱{})", pc.terminal_name, pc.amount_centavos / 100, change / 100),
+                false,
+            );
+            Ok(change)
+        }
+    }
+
+    pub fn set_maintenance(&self, terminal_id: &str, enabled: bool) {
+        let mut st = self.state.lock();
+        if let Some(rt) = st.stations.get_mut(terminal_id) {
+            rt.in_maintenance = enabled;
+            let name = rt.display_name.clone();
+            st.send_to(terminal_id, WireMessage::MaintenanceSet { enabled });
+            st.log(format!("{name}: Maintenance mode {}", if enabled { "ON" } else { "OFF (re-locked)" }), false);
+        }
+    }
+
+    pub fn send_chat(&self, terminal_id: &str, body: &str) {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (db, sender) = {
+            let st = self.state.lock();
+            (st.db.clone(), st.active_cashier_name.clone())
+        };
+        let _ = db.insert_chat(terminal_id, "server", &sender, trimmed);
+        let mut st = self.state.lock();
+        st.send_to(
+            terminal_id,
+            WireMessage::ChatMsg {
+                sender: format!("Cashier ({sender})"),
+                body: trimmed.to_string(),
+                sent_utc_ms: now_utc_ms(),
+            },
+        );
+        let name = st.stations.get(terminal_id).map(|r| r.display_name.clone()).unwrap_or_default();
+        st.log(format!("Chat → {name}: {trimmed}"), false);
+    }
+
+    pub fn send_power_cmd(&self, terminal_id: &str, action: PowerAction) {
+        let mut st = self.state.lock();
+        let name = st.stations.get(terminal_id).map(|r| r.display_name.clone()).unwrap_or_default();
+        st.send_to(terminal_id, WireMessage::PowerCmd(action));
+        st.log(format!("{name}: Sent power command {:?}", action), false);
+    }
+
+    pub fn wake_station(&self, terminal_id: &str) -> AppResult<()> {
+        let mac = {
+            let st = self.state.lock();
+            st.stations
+                .get(terminal_id)
+                .map(|r| r.mac_address.clone())
+                .ok_or_else(|| AppError::Net("Station not found".into()))?
+        };
+        send_wol_magic_packet(&mac)?;
+        self.state.lock().log(format!("Sent Wake-on-LAN packet to {mac}"), false);
+        Ok(())
+    }
+
+    pub fn bulk_shutdown_idle(&self) -> usize {
+        let ids: Vec<String> = {
+            let st = self.state.lock();
+            st.stations
+                .values()
+                .filter(|r| r.state() == StationState::Idle && r.connected)
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        let count = ids.len();
+        for id in ids {
+            self.send_power_cmd(&id, PowerAction::Shutdown);
+        }
+        count
+    }
+
+    pub fn broadcast_policies(&self) {
+        let st = self.state.lock();
+        let payload = st.build_policy_payload();
+        for tx in st.tx_map.values() {
+            let _ = tx.send(WireMessage::PolicyUpdate(payload.clone()));
+        }
+    }
+
+    pub fn list_stations_snapshot(&self) -> Vec<StationRuntime> {
+        let st = self.state.lock();
+        let mut list: Vec<StationRuntime> = st.stations.values().cloned().collect();
+        list.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        list
+    }
+}
+
+fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
+    let mut all_events = Vec::new();
+    let mut offline_detected = Vec::new();
+    let mut idle_shutdown_ids = Vec::new();
+    let now = now_utc_ms();
+
+    let (idle_shutdown_min, db) = {
+        let st = state.lock();
+        (st.db.load_global_policies().idle_shutdown_minutes, st.db.clone())
+    };
+
+    {
+        let mut st = state.lock();
+        for rt in st.stations.values_mut() {
+            if rt.connected && now - rt.last_seen_utc_ms > 15_000 {
+                rt.connected = false;
+                offline_detected.push(rt.display_name.clone());
+            }
+            all_events.extend(tick_station_one_second(rt));
+
+            if idle_shutdown_min > 0
+                && rt.state() == StationState::Idle
+                && !rt.idle_shutdown_sent
+                && now - rt.idle_since_utc_ms >= idle_shutdown_min * 60_000
+            {
+                rt.idle_shutdown_sent = true;
+                idle_shutdown_ids.push(rt.id.clone());
+            }
+        }
+        for name in offline_detected {
+            st.log(format!("{name}: Offline (heartbeat timeout)"), true);
+        }
+        for ev in &all_events {
+            match ev {
+                TickEvent::Warn5Min { terminal_id, .. } => {
+                    st.send_to(terminal_id, WireMessage::LowTimeWarning { remaining_seconds: 300 });
+                }
+                TickEvent::Warn1Min { terminal_id, .. } => {
+                    st.send_to(terminal_id, WireMessage::LowTimeWarning { remaining_seconds: 60 });
+                }
+                TickEvent::Expired { .. } => {}
+            }
+        }
+    }
+
+    // Handle expirations outside lock
+    for ev in all_events {
+        if let TickEvent::Expired {
+            terminal_id,
+            session_id,
+            mode,
+            user_id,
+            elapsed_s,
+            rate_s,
+        } = ev
+        {
+            let name = {
+                let mut st = state.lock();
+                let name_opt = if let Some(rt) = st.stations.get_mut(&terminal_id) {
+                    rt.mark_idle_now();
+                    Some(rt.display_name.clone())
+                } else {
+                    None
+                };
+                if let Some(n) = name_opt {
+                    st.send_to(
+                        &terminal_id,
+                        WireMessage::SessionStop {
+                            session_id: session_id.clone(),
+                            reason: StopReason::ZeroTime,
+                        },
+                    );
+                    n
+                } else {
+                    terminal_id.clone()
+                }
+            };
+            if mode == "member" {
+                if let Some(uid) = user_id {
+                    let deduct = member_accrued_deduction_centavos(elapsed_s, rate_s);
+                    let _ = db.deduct_member_session(&session_id, uid, elapsed_s, deduct, "Member balance depleted");
+                } else {
+                    let _ = db.set_session_state(&session_id, "completed", elapsed_s, 0);
+                }
+            } else {
+                let _ = db.set_session_state(&session_id, "completed", elapsed_s, 0);
+            }
+            state.lock().log(format!("{name}: Time expired — locked & cleaned up"), true);
+        }
+    }
+
+    for id in idle_shutdown_ids {
+        let mut st = state.lock();
+        st.send_to(&id, WireMessage::PowerCmd(PowerAction::Shutdown));
+        if let Some(rt) = st.stations.get(&id) {
+            let n = rt.display_name.clone();
+            st.log(format!("{n}: Idle auto-shutdown triggered"), false);
+        }
+    }
+
+    if do_checkpoint {
+        let snapshots: Vec<(String, i64, i64, String)> = {
+            let st = state.lock();
+            st.stations
+                .values()
+                .filter_map(|rt| {
+                    rt.session.as_ref().map(|s| {
+                        let st_name = if s.paused { "paused" } else { "active" }.to_string();
+                        (s.id.clone(), s.elapsed_seconds, s.current_due_centavos(), st_name)
+                    })
+                })
+                .collect()
+        };
+        let _ = db.checkpoint_sessions_batch(&snapshots);
+    }
+}
+
+fn handle_client_connection(
+    mut stream: TcpStream,
+    peer_ip: String,
+    state: Arc<Mutex<ServerState>>,
+    server_id: Arc<IdentityKey>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // 1. Read ClientHello
+    let Ok(hello_bytes) = read_plain_frame(&mut stream) else { return };
+    let Ok(hello) = bincode::deserialize::<ClientHello>(&hello_bytes) else { return };
+    if hello.proto_ver != PROTO_VERSION {
+        return;
+    }
+
+    // 2. X25519 + Ed25519 mutual authentication
+    let Ok(dh) = EphemeralDh::new() else { return };
+    let server_x_pub = dh.pub_bytes;
+    let server_ed_pub = server_id.public_key_bytes();
+    let transcript = build_handshake_transcript(&hello.client_ed_pub, &server_ed_pub, &hello.client_x_pub, &server_x_pub);
+    let server_sig = server_id.sign(&transcript).to_vec();
+
+    let (db, cafe_name, auto_approve) = {
+        let st = state.lock();
+        let p = st.db.load_global_policies();
+        (st.db.clone(), p.cafe_name, p.auto_approve_clients)
+    };
+    let pubkey_hex = hex::encode(hello.client_ed_pub);
+    let Ok(term_rec) = db.upsert_terminal_tofu(
+        &hello.terminal_id,
+        &hello.display_name,
+        &hello.mac_address,
+        &pubkey_hex,
+        &peer_ip,
+        hello.os_build as i64,
+        auto_approve,
+    ) else {
+        let _ = db.log_audit(None, Some(&hello.terminal_id), "TOFU_PUBKEY_MISMATCH", &serde_json::json!({ "ip": peer_ip }).to_string());
+        return;
+    };
+
+    let welcome = ServerWelcome {
+        proto_ver: PROTO_VERSION,
+        server_ed_pub,
+        server_x_pub,
+        server_sig,
+        terminal_id: term_rec.id.clone(),
+        assigned_name: term_rec.display_name.clone(),
+        approved: term_rec.approved,
+        cafe_name,
+    };
+    let Ok(w_bytes) = bincode::serialize(&welcome) else { return };
+    if write_plain_frame(&mut stream, &w_bytes).is_err() {
+        return;
+    }
+
+    let Ok(proof_bytes) = read_plain_frame(&mut stream) else { return };
+    let Ok(proof) = bincode::deserialize::<ClientAuthProof>(&proof_bytes) else { return };
+    if !verify_ed25519(&hello.client_ed_pub, &transcript, &proof.client_sig) {
+        let _ = db.log_audit(None, Some(&term_rec.id), "HANDSHAKE_SIG_FAIL", "{}");
+        return;
+    }
+
+    let Ok(mut rx_cipher) = dh.derive_keys(&hello.client_x_pub, true) else { return };
+    // Create writer stream clone with separate tx cipher state? Better: single owner thread with try_read/write loop!
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+
+    let (tx, rx) = unbounded::<WireMessage>();
+    let tid = term_rec.id.clone();
+
+    {
+        let mut st = state.lock();
+        let name = {
+            let entry = st.stations.entry(tid.clone()).or_insert_with(|| StationRuntime {
+                id: tid.clone(),
+                display_name: term_rec.display_name.clone(),
+                mac_address: term_rec.mac_address.clone(),
+                last_ip: peer_ip.clone(),
+                os_build: hello.os_build as i64,
+                approved: term_rec.approved,
+                connected: true,
+                in_maintenance: false,
+                last_seen_utc_ms: now_utc_ms(),
+                idle_since_utc_ms: now_utc_ms(),
+                ram_mb: 0,
+                unread_chat: 0,
+                session: None,
+                idle_shutdown_sent: false,
+            });
+            entry.connected = true;
+            entry.last_ip = peer_ip.clone();
+            entry.os_build = hello.os_build as i64;
+            entry.last_seen_utc_ms = now_utc_ms();
+            entry.approved = term_rec.approved;
+            entry.display_name.clone()
+        };
+        let policy = st.build_policy_payload();
+        let sync = st.stations.get(&tid).map(|e| st.build_session_sync(e));
+        st.tx_map.insert(tid.clone(), tx.clone());
+        let _ = tx.send(WireMessage::PolicyUpdate(policy));
+        if let Some(s) = sync {
+            let _ = tx.send(s);
+        }
+        st.log(format!("{name}: Connected ({peer_ip})"), false);
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        // Flush outgoing queue
+        while let Ok(out_msg) = rx.try_recv() {
+            if rx_cipher.send_msg(&mut stream, &out_msg).is_err() {
+                break;
+            }
+        }
+
+        // Read incoming encrypted frame (timeout every 200ms so outgoing queue stays responsive)
+        match rx_cipher.recv_msg(&mut stream) {
+            Ok(msg) => {
+                process_client_message(&tid, msg, &state, &tx);
+            }
+            Err(AppError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(AppError::Auth(ref reason)) => {
+                let _ = db.log_audit(None, Some(&tid), "SECURITY_FRAME_DROP", &serde_json::json!({ "reason": reason }).to_string());
+                state.lock().log(format!("{tid}: Dropped spoofed/replayed frame ({reason})"), true);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut st = state.lock();
+    st.tx_map.remove(&tid);
+    if let Some(rt) = st.stations.get_mut(&tid) {
+        rt.connected = false;
+        let n = rt.display_name.clone();
+        st.log(format!("{n}: Disconnected"), true);
+    }
+}
+
+fn process_client_message(
+    tid: &str,
+    msg: WireMessage,
+    state: &Arc<Mutex<ServerState>>,
+    tx: &Sender<WireMessage>,
+) {
+    match msg {
+        WireMessage::Heartbeat { ram_mb, is_locked: _, in_maintenance } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.connected = true;
+                rt.last_seen_utc_ms = now_utc_ms();
+                rt.ram_mb = ram_mb;
+                rt.in_maintenance = in_maintenance;
+            }
+            let _ = tx.send(WireMessage::Pong { server_utc_ms: now_utc_ms() });
+        }
+        WireMessage::MemberLoginRequest { username, password } => {
+            let db = state.lock().db.clone();
+            let result = db.verify_user_login(&username, &password, Some("member"));
+            let tariff = db.default_tariff().ok();
+            let rate = tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+            let min_open = tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
+            match result {
+                Ok(Some(user)) => {
+                    let max_sec = member_max_playable_seconds(user.balance_centavos, rate);
+                    if max_sec < rate {
+                        let _ = tx.send(WireMessage::MemberLoginResponse {
+                            ok: false,
+                            message: "Insufficient balance (min ₱1 required)".into(),
+                            balance_centavos: user.balance_centavos,
+                        });
+                        return;
+                    }
+                    if let Ok(rec) = db.create_session_with_ledger(
+                        tid,
+                        Some(user.id),
+                        tariff.as_ref().map(|t| t.id),
+                        None,
+                        "member",
+                        rate,
+                        max_sec,
+                        0,
+                        &user.username,
+                        None,
+                        None,
+                        "Member self-login",
+                    ) {
+                        let mut st = state.lock();
+                        if let Some(rt) = st.stations.get_mut(tid) {
+                            let name = rt.display_name.clone();
+                            rt.in_maintenance = false;
+                            rt.session = Some(ActiveSessionView {
+                                id: rec.id.clone(),
+                                mode: "member".to_string(),
+                                user_id: Some(user.id),
+                                tariff_id: tariff.as_ref().map(|t| t.id),
+                                rate_seconds_per_peso: rate,
+                                min_open_pesos: min_open,
+                                allocated_seconds: max_sec,
+                                elapsed_seconds: 0,
+                                billed_centavos: 0,
+                                display_label: user.username.clone(),
+                                started_utc_ms: rec.started_utc_ms,
+                                paused: false,
+                                warned_5m: false,
+                                warned_1m: false,
+                                recovered_from_crash: false,
+                            });
+                            st.log(format!("{name}: Member '{}' logged in (₱{})", user.username, user.balance_centavos / 100), false);
+                        }
+                        let _ = tx.send(WireMessage::MemberLoginResponse {
+                            ok: true,
+                            message: "Welcome!".into(),
+                            balance_centavos: user.balance_centavos,
+                        });
+                        let _ = tx.send(WireMessage::SessionStart {
+                            session_id: rec.id,
+                            mode: "member".to_string(),
+                            display_user: user.username,
+                            allocated_seconds: max_sec,
+                            rate_seconds_per_peso: rate,
+                            min_open_pesos: min_open,
+                            server_utc_ms: now_utc_ms(),
+                        });
+                    }
+                }
+                _ => {
+                    let _ = tx.send(WireMessage::MemberLoginResponse {
+                        ok: false,
+                        message: "Invalid member username or password".into(),
+                        balance_centavos: 0,
+                    });
+                }
+            }
+        }
+        WireMessage::RedeemVoucherRequest { code } => {
+            let db = state.lock().db.clone();
+            let tariff = db.default_tariff().ok();
+            let rate = tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+            let min_open = tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
+            let label = format!("Voucher {}", code.trim().to_ascii_uppercase());
+            // Create pending session ID to link voucher atomically
+            let tmp_rec = match db.create_session_with_ledger(
+                tid,
+                None,
+                tariff.as_ref().map(|t| t.id),
+                None,
+                "prepaid",
+                rate,
+                1,
+                0,
+                &label,
+                None,
+                None,
+                "Voucher redeem",
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
+                        ok: false,
+                        message: e.to_string(),
+                        allocated_seconds: 0,
+                    });
+                    return;
+                }
+            };
+            match db.redeem_voucher(&code, tid, &tmp_rec.id) {
+                Ok((alloc_sec, price_c)) => {
+                    let _ = db.topup_session_prepaid(&tmp_rec.id, alloc_sec - 1, price_c, None, &label);
+                    let mut st = state.lock();
+                    if let Some(rt) = st.stations.get_mut(tid) {
+                        let name = rt.display_name.clone();
+                        rt.in_maintenance = false;
+                        rt.session = Some(ActiveSessionView {
+                            id: tmp_rec.id.clone(),
+                            mode: "prepaid".to_string(),
+                            user_id: None,
+                            tariff_id: tariff.as_ref().map(|t| t.id),
+                            rate_seconds_per_peso: rate,
+                            min_open_pesos: min_open,
+                            allocated_seconds: alloc_sec,
+                            elapsed_seconds: 0,
+                            billed_centavos: price_c,
+                            display_label: label.clone(),
+                            started_utc_ms: tmp_rec.started_utc_ms,
+                            paused: false,
+                            warned_5m: false,
+                            warned_1m: false,
+                            recovered_from_crash: false,
+                        });
+                        st.log(format!("{name}: Redeemed {label} ({} min)", alloc_sec / 60), false);
+                    }
+                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
+                        ok: true,
+                        message: format!("Unlocked {} min!", alloc_sec / 60),
+                        allocated_seconds: alloc_sec,
+                    });
+                    let _ = tx.send(WireMessage::SessionStart {
+                        session_id: tmp_rec.id,
+                        mode: "prepaid".to_string(),
+                        display_user: label,
+                        allocated_seconds: alloc_sec,
+                        rate_seconds_per_peso: rate,
+                        min_open_pesos: min_open,
+                        server_utc_ms: now_utc_ms(),
+                    });
+                }
+                Err(e) => {
+                    let _ = db.void_session(&tmp_rec.id, "Invalid voucher attempt", None);
+                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
+                        ok: false,
+                        message: e.to_string(),
+                        allocated_seconds: 0,
+                    });
+                }
+            }
+        }
+        WireMessage::MemberLogoutRequest { session_id } => {
+            let (db, info) = {
+                let mut st = state.lock();
+                let res = st.stations.get_mut(tid).and_then(|rt| {
+                    if rt.session.as_ref().map(|s| s.id == session_id && s.mode == "member").unwrap_or(false) {
+                        let s = rt.session.take()?;
+                        let name = rt.display_name.clone();
+                        rt.mark_idle_now();
+                        Some((s, name))
+                    } else {
+                        None
+                    }
+                });
+                (st.db.clone(), res)
+            };
+            if let Some((sess, name)) = info {
+                if let Some(uid) = sess.user_id {
+                    let deduct = member_accrued_deduction_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso);
+                    let _ = db.deduct_member_session(&sess.id, uid, sess.elapsed_seconds, deduct, "Member self-logout");
+                }
+                let _ = tx.send(WireMessage::SessionStop {
+                    session_id: sess.id,
+                    reason: StopReason::MemberLogout,
+                });
+                state.lock().log(format!("{name}: Member '{}' logged out", sess.display_label), false);
+            }
+        }
+        WireMessage::GuestEndRequest { session_id } => {
+            let (db, allowed, info) = {
+                let mut st = state.lock();
+                let allowed = st.db.load_global_policies().allow_guest_self_end;
+                let res = if allowed {
+                    st.stations.get_mut(tid).and_then(|rt| {
+                        if rt.session.as_ref().map(|s| s.id == session_id).unwrap_or(false) {
+                            let s = rt.session.take()?;
+                            let name = rt.display_name.clone();
+                            rt.mark_idle_now();
+                            Some((s, name))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                (st.db.clone(), allowed, res)
+            };
+            if allowed {
+                if let Some((sess, name)) = info {
+                    if sess.mode == "open_time" {
+                        let min_open = sess.min_open_pesos;
+                        let amt = open_time_billable_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso, min_open);
+                        let _ = db.set_session_state(&sess.id, "checkout_pending", sess.elapsed_seconds, amt);
+                        let grace = db.load_global_policies().cancel_grace_seconds;
+                        state.lock().pending_checkouts.push(PendingCheckout {
+                            terminal_id: tid.to_string(),
+                            terminal_name: name.clone(),
+                            session_id: sess.id.clone(),
+                            elapsed_seconds: sess.elapsed_seconds,
+                            rate_seconds_per_peso: sess.rate_seconds_per_peso,
+                            min_open_pesos: min_open,
+                            amount_centavos: amt,
+                            can_void_grace: can_void_in_cancel_grace(sess.elapsed_seconds, grace),
+                        });
+                    } else {
+                        let _ = db.set_session_state(&sess.id, "completed", sess.elapsed_seconds, sess.billed_centavos);
+                    }
+                    let _ = tx.send(WireMessage::SessionStop {
+                        session_id: sess.id,
+                        reason: StopReason::GuestEnd,
+                    });
+                    state.lock().log(format!("{name}: Guest ended session"), true);
+                }
+            }
+        }
+        WireMessage::AdminUnlockRequest { password } => {
+            let db = state.lock().db.clone();
+            let ok = db.verify_any_admin_password(&password);
+            if ok {
+                let mut st = state.lock();
+                if let Some(rt) = st.stations.get_mut(tid) {
+                    rt.in_maintenance = true;
+                    let n = rt.display_name.clone();
+                    st.log(format!("{n}: Unlocked into Admin Maintenance Mode"), true);
+                }
+                let _ = db.log_audit(None, Some(tid), "MAINTENANCE_ENTER", "{}");
+            }
+            let _ = tx.send(WireMessage::AdminUnlockResponse {
+                ok,
+                message: if ok { "Maintenance Mode enabled".into() } else { "Invalid admin password".into() },
+            });
+        }
+        WireMessage::ChatMsg { sender, body, .. } => {
+            let db = state.lock().db.clone();
+            let _ = db.insert_chat(tid, "client", &sender, &body);
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.unread_chat += 1;
+                let n = rt.display_name.clone();
+                st.log(format!("Chat ← {n}: {body}"), true);
+            }
+        }
+        _ => {}
+    }
+}

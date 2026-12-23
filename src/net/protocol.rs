@@ -1,0 +1,168 @@
+use crate::db::repo::AppCatalogEntry;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryPacket {
+    pub magic: [u8; 4],
+    pub proto_ver: u16,
+    pub kind: DiscoveryKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DiscoveryKind {
+    ClientDiscover { nonce: [u8; 8] },
+    ServerAnnounce {
+        nonce: [u8; 8],
+        server_name: String,
+        tcp_port: u16,
+        server_pubkey_fp: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub proto_ver: u16,
+    pub terminal_id: String,
+    pub display_name: String,
+    pub mac_address: String,
+    pub os_build: u32,
+    pub client_ed_pub: [u8; 32],
+    pub client_x_pub: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerWelcome {
+    pub proto_ver: u16,
+    pub server_ed_pub: [u8; 32],
+    pub server_x_pub: [u8; 32],
+    pub server_sig: Vec<u8>,
+    pub terminal_id: String,
+    pub assigned_name: String,
+    pub approved: bool,
+    pub cafe_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientAuthProof {
+    pub client_sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    ZeroTime,
+    CashierStop,
+    MemberLogout,
+    GuestEnd,
+    Transferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerAction {
+    Reboot,
+    Shutdown,
+    CloseAllApps,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientPolicyPayload {
+    pub cafe_name: String,
+    pub hidden_drives_mask: u32,
+    pub block_alt_tab_when_active: bool,
+    pub allow_guest_self_end: bool,
+    pub close_launchers_on_end: bool,
+    pub disconnect_grace_seconds: i64,
+    pub seconds_per_peso: i64,
+    pub min_open_pesos: i64,
+    pub app_allowlist_csv: String,
+    pub app_catalog: Vec<AppCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireMessage {
+    PolicyUpdate(ClientPolicyPayload),
+    SessionSync {
+        session_id: Option<String>,
+        mode: String,
+        display_user: String,
+        allocated_seconds: i64,
+        elapsed_seconds: i64,
+        rate_seconds_per_peso: i64,
+        min_open_pesos: i64,
+        paused: bool,
+        in_maintenance: bool,
+        server_utc_ms: i64,
+    },
+    SessionStart {
+        session_id: String,
+        mode: String,
+        display_user: String,
+        allocated_seconds: i64,
+        rate_seconds_per_peso: i64,
+        min_open_pesos: i64,
+        server_utc_ms: i64,
+    },
+    SessionTopUp {
+        session_id: String,
+        added_seconds: i64,
+        new_allocated_seconds: i64,
+    },
+    SessionPause {
+        session_id: String,
+        paused: bool,
+        server_utc_ms: i64,
+    },
+    SessionStop {
+        session_id: String,
+        reason: StopReason,
+    },
+    LowTimeWarning {
+        remaining_seconds: i64,
+    },
+    MemberLoginRequest {
+        username: String,
+        password: String,
+    },
+    MemberLoginResponse {
+        ok: bool,
+        message: String,
+        balance_centavos: i64,
+    },
+    MemberLogoutRequest {
+        session_id: String,
+    },
+    RedeemVoucherRequest {
+        code: String,
+    },
+    RedeemVoucherResponse {
+        ok: bool,
+        message: String,
+        allocated_seconds: i64,
+    },
+    GuestEndRequest {
+        session_id: String,
+    },
+    AdminUnlockRequest {
+        password: String,
+    },
+    AdminUnlockResponse {
+        ok: bool,
+        message: String,
+    },
+    MaintenanceSet {
+        enabled: bool,
+    },
+    ChatMsg {
+        sender: String,
+        body: String,
+        sent_utc_ms: i64,
+    },
+    PowerCmd(PowerAction),
+    Heartbeat {
+        ram_mb: u32,
+        is_locked: bool,
+        in_maintenance: bool,
+    },
+    Pong {
+        server_utc_ms: i64,
+    },
+}

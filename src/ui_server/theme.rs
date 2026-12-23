@@ -1,0 +1,166 @@
+use crate::billing::session_sm::StationState;
+use egui::{Color32, Context, Stroke, Visuals};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTheme {
+    SlateDark,
+    CleanLight,
+    HighContrast,
+}
+
+impl UiTheme {
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "clean_light" => Self::CleanLight,
+            "high_contrast" => Self::HighContrast,
+            _ => Self::SlateDark,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::SlateDark => "slate_dark",
+            Self::CleanLight => "clean_light",
+            Self::HighContrast => "high_contrast",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SlateDark => "Slate Dark",
+            Self::CleanLight => "Clean Light",
+            Self::HighContrast => "High-Contrast",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::SlateDark => Self::CleanLight,
+            Self::CleanLight => Self::HighContrast,
+            Self::HighContrast => Self::SlateDark,
+        }
+    }
+
+    pub fn palette(self) -> Palette {
+        match self {
+            Self::SlateDark => Palette {
+                bg_canvas: rgb(0x0F, 0x14, 0x1B),
+                bg_panel: rgb(0x16, 0x1D, 0x27),
+                bg_card: rgb(0x1C, 0x25, 0x32),
+                border: rgb(0x2B, 0x37, 0x48),
+                border_width: 1.0,
+                text_primary: rgb(0xEE, 0xF2, 0xF7),
+                text_muted: rgb(0x94, 0xA3, 0xB8),
+                accent: rgb(0x3B, 0x82, 0xF6),
+                idle: rgb(0x64, 0x74, 0x8B),
+                prepaid: rgb(0x22, 0xC5, 0x5E),
+                open_time: rgb(0xF5, 0x9E, 0x0B),
+                member: rgb(0x38, 0xBD, 0xF8),
+                paused: rgb(0xA8, 0x55, 0xF7),
+                offline: rgb(0xEF, 0x44, 0x44),
+                maint: rgb(0x14, 0xB8, 0xA6),
+            },
+            Self::CleanLight => Palette {
+                bg_canvas: rgb(0xF4, 0xF6, 0xF9),
+                bg_panel: rgb(0xFF, 0xFF, 0xFF),
+                bg_card: rgb(0xFF, 0xFF, 0xFF),
+                border: rgb(0xD5, 0xDC, 0xE6),
+                border_width: 1.0,
+                text_primary: rgb(0x16, 0x20, 0x2C),
+                text_muted: rgb(0x52, 0x62, 0x77),
+                accent: rgb(0x25, 0x63, 0xEB),
+                idle: rgb(0x64, 0x74, 0x8B),
+                prepaid: rgb(0x16, 0xA3, 0x4A),
+                open_time: rgb(0xD9, 0x77, 0x06),
+                member: rgb(0x02, 0x84, 0xC7),
+                paused: rgb(0x7C, 0x3A, 0xED),
+                offline: rgb(0xDC, 0x26, 0x26),
+                maint: rgb(0x0D, 0x94, 0x88),
+            },
+            Self::HighContrast => Palette {
+                bg_canvas: Color32::BLACK,
+                bg_panel: rgb(0x0A, 0x0A, 0x0A),
+                bg_card: rgb(0x14, 0x14, 0x14),
+                border: Color32::WHITE,
+                border_width: 2.0,
+                text_primary: Color32::WHITE,
+                text_muted: rgb(0xE5, 0xE7, 0xEB),
+                accent: rgb(0x00, 0xE5, 0xFF),
+                idle: rgb(0xD1, 0xD5, 0xDB),
+                prepaid: rgb(0x00, 0xFF, 0x66),
+                open_time: rgb(0xFF, 0xD4, 0x00),
+                member: rgb(0x00, 0xE5, 0xFF),
+                paused: rgb(0xFF, 0x80, 0xFF),
+                offline: rgb(0xFF, 0x3B, 0x30),
+                maint: rgb(0x00, 0xFF, 0xCC),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub bg_canvas: Color32,
+    pub bg_panel: Color32,
+    pub bg_card: Color32,
+    pub border: Color32,
+    pub border_width: f32,
+    pub text_primary: Color32,
+    pub text_muted: Color32,
+    pub accent: Color32,
+    pub idle: Color32,
+    pub prepaid: Color32,
+    pub open_time: Color32,
+    pub member: Color32,
+    pub paused: Color32,
+    pub offline: Color32,
+    pub maint: Color32,
+}
+
+impl Palette {
+    pub fn status_color(self, st: StationState) -> Color32 {
+        match st {
+            StationState::Offline => self.offline,
+            StationState::PendingApproval => self.open_time,
+            StationState::Idle => self.idle,
+            StationState::ActivePrepaid => self.prepaid,
+            StationState::ActiveOpenTime => self.open_time,
+            StationState::ActiveMember => self.member,
+            StationState::Paused => self.paused,
+            StationState::CheckoutPending => self.open_time,
+            StationState::Maintenance => self.maint,
+        }
+    }
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+pub fn apply_theme(ctx: &Context, theme: UiTheme) {
+    let p = theme.palette();
+    let mut visuals = match theme {
+        UiTheme::CleanLight => Visuals::light(),
+        _ => Visuals::dark(),
+    };
+    visuals.window_fill = p.bg_panel;
+    visuals.panel_fill = p.bg_canvas;
+    visuals.extreme_bg_color = p.bg_panel;
+    visuals.widgets.noninteractive.bg_fill = p.bg_card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(p.border_width, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.inactive.bg_fill = p.bg_card;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(p.border_width, p.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(p.border_width.max(1.5), p.accent);
+    visuals.selection.bg_fill = p.accent.linear_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.5_f32, p.accent);
+    visuals.window_rounding = egui::Rounding::same(8.0);
+    visuals.menu_rounding = egui::Rounding::same(6.0);
+    ctx.set_visuals(visuals);
+}
+
+pub fn apply_font_scale(ctx: &Context, scale_pct: u32) {
+    let clamped = scale_pct.clamp(85, 175);
+    ctx.set_zoom_factor(clamped as f32 / 100.0);
+}

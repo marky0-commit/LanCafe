@@ -1,0 +1,9 @@
+/target/
+/.build_tmp/
+/data/
+/.obsidian/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp

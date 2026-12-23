@@ -1,0 +1,117 @@
+pub mod session_sm;
+
+/// Pure integer billing math (zero floats).
+/// All currency values are in `centavos` (PHP 1 = 100 centavos) and durations in `seconds`.
+
+pub fn prepaid_seconds_for_pesos(pesos: i64, seconds_per_peso: i64) -> i64 {
+    if pesos <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    pesos.saturating_mul(seconds_per_peso)
+}
+
+#[allow(dead_code)]
+pub fn prepaid_seconds_for_centavos(centavos: i64, seconds_per_peso: i64) -> i64 {
+    if centavos <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    centavos.saturating_mul(seconds_per_peso) / 100
+}
+
+/// Computes whole-peso cost (ceiling) for a given number of minutes at `seconds_per_peso`.
+pub fn pesos_for_minutes(minutes: i64, seconds_per_peso: i64) -> i64 {
+    if minutes <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    let seconds = minutes.saturating_mul(60);
+    (seconds + seconds_per_peso - 1) / seconds_per_peso
+}
+
+/// Open Time ceiling rounding:
+/// Default PHP 1 = 6 minutes (360s):
+///   0s -> PHP 0
+///   1s..=360s -> PHP 1
+///   361s..=720s -> PHP 2
+///   3600s (60 min) -> PHP 10
+///   3660s (61 min) -> PHP 11
+pub fn open_time_billable_pesos(elapsed_seconds: i64, seconds_per_peso: i64, min_open_pesos: i64) -> i64 {
+    if elapsed_seconds <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    let raw_pesos = (elapsed_seconds + seconds_per_peso - 1) / seconds_per_peso;
+    raw_pesos.max(min_open_pesos.max(0))
+}
+
+pub fn open_time_billable_centavos(elapsed_seconds: i64, seconds_per_peso: i64, min_open_pesos: i64) -> i64 {
+    open_time_billable_pesos(elapsed_seconds, seconds_per_peso, min_open_pesos).saturating_mul(100)
+}
+
+pub fn can_void_in_cancel_grace(elapsed_seconds: i64, cancel_grace_seconds: i64) -> bool {
+    cancel_grace_seconds > 0 && elapsed_seconds <= cancel_grace_seconds
+}
+
+pub fn member_max_playable_seconds(balance_centavos: i64, seconds_per_peso: i64) -> i64 {
+    let whole_pesos = balance_centavos / 100;
+    if whole_pesos <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    whole_pesos.saturating_mul(seconds_per_peso)
+}
+
+pub fn member_accrued_deduction_centavos(elapsed_seconds: i64, seconds_per_peso: i64) -> i64 {
+    if elapsed_seconds <= 0 || seconds_per_peso <= 0 {
+        return 0;
+    }
+    let pesos = (elapsed_seconds + seconds_per_peso - 1) / seconds_per_peso;
+    pesos.saturating_mul(100)
+}
+
+pub fn format_rate_summary(seconds_per_peso: i64) -> String {
+    let mins = seconds_per_peso / 60;
+    let secs = seconds_per_peso % 60;
+    if secs == 0 {
+        format!("₱1 = {mins} min (₱10 = {} min)", mins * 10)
+    } else {
+        format!("₱1 = {mins}m {secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_rate_open_time_ceiling_rounding() {
+        // Default PHP 1 = 6 min = 360s, min PHP 1
+        assert_eq!(open_time_billable_pesos(0, 360, 1), 0);
+        assert_eq!(open_time_billable_pesos(1, 360, 1), 1);
+        assert_eq!(open_time_billable_pesos(359, 360, 1), 1);
+        assert_eq!(open_time_billable_pesos(360, 360, 1), 1);
+        assert_eq!(open_time_billable_pesos(361, 360, 1), 2);
+        assert_eq!(open_time_billable_pesos(720, 360, 1), 2);
+        assert_eq!(open_time_billable_pesos(3600, 360, 1), 10); // 60 min = PHP 10
+        assert_eq!(open_time_billable_pesos(3660, 360, 1), 11); // 61 min = PHP 11
+        assert_eq!(open_time_billable_pesos(7201, 360, 1), 21);
+    }
+
+    #[test]
+    fn min_charge_and_custom_rate() {
+        assert_eq!(open_time_billable_pesos(120, 360, 5), 5);
+        assert_eq!(open_time_billable_pesos(240, 240, 1), 1); // PHP 1 = 4 min
+        assert_eq!(open_time_billable_pesos(241, 240, 1), 2);
+        assert_eq!(open_time_billable_pesos(3600, 240, 1), 15);
+    }
+
+    #[test]
+    fn prepaid_and_member_math() {
+        assert_eq!(prepaid_seconds_for_pesos(1, 360), 360);
+        assert_eq!(prepaid_seconds_for_pesos(10, 360), 3600);
+        assert_eq!(prepaid_seconds_for_centavos(2500, 360), 9000);
+        assert_eq!(pesos_for_minutes(60, 360), 10);
+        assert_eq!(pesos_for_minutes(61, 360), 11);
+        assert_eq!(member_max_playable_seconds(1050, 360), 3600);
+        assert_eq!(member_accrued_deduction_centavos(3660, 360), 1100);
+        assert!(can_void_in_cancel_grace(30, 30));
+        assert!(!can_void_in_cancel_grace(31, 30));
+    }
+}

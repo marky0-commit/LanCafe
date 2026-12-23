@@ -1,0 +1,582 @@
+use crate::billing::format_rate_summary;
+use crate::config::AppConfig;
+use crate::net::client::{ClientSessionSnapshot, ClientUiEvent, LanClient};
+use crate::net::protocol::{ClientPolicyPayload, WireMessage};
+use crate::security::backup::PolicyBackupSnapshot;
+use crate::security::kbd_hook::SharedHookState;
+use crate::security::os_detect::detect_windows_version;
+use crate::security::policies::{apply_lockdown_policies, restore_lockdown_policies};
+use crate::security::{SecurityJournal, WinRegBackend};
+use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
+use parking_lot::Mutex;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const IDC_TAB_MEMBER: usize = 101;
+const IDC_TAB_VOUCHER: usize = 102;
+const IDC_EDIT_USER: usize = 103;
+const IDC_EDIT_PASS: usize = 104;
+const IDC_EDIT_VOUCHER: usize = 105;
+const IDC_BTN_SUBMIT: usize = 106;
+const IDC_BTN_ADMIN_OK: usize = 107;
+const IDC_BTN_ADMIN_CANCEL: usize = 108;
+const IDC_EDIT_ADMIN_PASS: usize = 109;
+const WM_TIMER_POLL: usize = 1;
+
+struct OverlayShared {
+    cafe_name: String,
+    station_name: String,
+    offline_admin_hash: String,
+    conn_label: String,
+    connected: bool,
+    rate_label: String,
+    session: ClientSessionSnapshot,
+    policy: Option<ClientPolicyPayload>,
+    voucher_mode: bool,
+    feedback_ok: bool,
+    feedback_msg: String,
+    admin_modal_open: bool,
+    primary_hwnd: HWND,
+    secondary_hwnds: Vec<HWND>,
+    btn_tab_member: HWND,
+    btn_tab_voucher: HWND,
+    edit_user: HWND,
+    edit_pass: HWND,
+    edit_voucher: HWND,
+    btn_submit: HWND,
+    edit_admin_pass: HWND,
+    btn_admin_ok: HWND,
+    btn_admin_cancel: HWND,
+    client: LanClient,
+    hook_state: Arc<SharedHookState>,
+    in_maint: Arc<AtomicBool>,
+    allowlist: Arc<Mutex<String>>,
+    backup: Option<PolicyBackupSnapshot>,
+    backup_path: PathBuf,
+    journal: SecurityJournal,
+    hud: SessionHudWindow,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_small: HFONT,
+}
+
+static mut OVERLAY_PTR: *mut OverlayShared = null_mut();
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_win32_client_loop(
+    cfg: AppConfig,
+    client: LanClient,
+    hook_state: Arc<SharedHookState>,
+    in_maint: Arc<AtomicBool>,
+    allowlist: Arc<Mutex<String>>,
+    backup: Option<PolicyBackupSnapshot>,
+    backup_path: PathBuf,
+    journal: SecurityJournal,
+) -> Result<(), String> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
+        let cls_name = wide("LanCafeGdiLockOverlay");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(rgb(0x0F, 0x14, 0x1B)),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let mut monitors: Vec<RECT> = Vec::new();
+        EnumDisplayMonitors(
+            null_mut(),
+            std::ptr::null(),
+            Some(enum_monitors_cb),
+            &mut monitors as *mut Vec<RECT> as LPARAM,
+        );
+        if monitors.is_empty() {
+            monitors.push(RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            });
+        }
+
+        let font_title = make_font(34, 700);
+        let font_body = make_font(18, 500);
+        let font_small = make_font(14, 400);
+
+        let primary_rect = monitors[0];
+        let pw = primary_rect.right - primary_rect.left;
+        let ph = primary_rect.bottom - primary_rect.top;
+
+        let primary_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls_name.as_ptr(),
+            wide("LanCafe Lock").as_ptr(),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            primary_rect.left,
+            primary_rect.top,
+            pw,
+            ph,
+            null_mut(),
+            null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+
+        let mut secondary_hwnds = Vec::new();
+        for r in monitors.iter().skip(1) {
+            let h = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls_name.as_ptr(),
+                wide("LanCafe Lock").as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                null_mut(),
+                null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if !h.is_null() {
+                secondary_hwnds.push(h);
+            }
+        }
+
+        let cx = pw / 2;
+        let cy = ph / 2;
+        let edit_cls = wide("EDIT");
+        let btn_cls = wide("BUTTON");
+
+        let btn_tab_member = CreateWindowExW(0, btn_cls.as_ptr(), wide("Member Login").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, cx - 165, cy - 10, 160, 34, primary_hwnd, IDC_TAB_MEMBER as _, hinst, std::ptr::null());
+        let btn_tab_voucher = CreateWindowExW(0, btn_cls.as_ptr(), wide("Redeem Voucher").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, cx + 5, cy - 10, 160, 34, primary_hwnd, IDC_TAB_VOUCHER as _, hinst, std::ptr::null());
+        let edit_user = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, cx - 165, cy + 42, 330, 32, primary_hwnd, IDC_EDIT_USER as _, hinst, std::ptr::null());
+        let edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, cx - 165, cy + 84, 330, 32, primary_hwnd, IDC_EDIT_PASS as _, hinst, std::ptr::null());
+        let edit_voucher = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_UPPERCASE as u32 | ES_AUTOHSCROLL as u32, cx - 165, cy + 60, 330, 36, primary_hwnd, IDC_EDIT_VOUCHER as _, hinst, std::ptr::null());
+        let btn_submit = CreateWindowExW(0, btn_cls.as_ptr(), wide("Login & Start").as_ptr(), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32, cx - 165, cy + 130, 330, 38, primary_hwnd, IDC_BTN_SUBMIT as _, hinst, std::ptr::null());
+
+        let edit_admin_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_PASSWORD as u32, cx - 150, cy + 20, 300, 32, primary_hwnd, IDC_EDIT_ADMIN_PASS as _, hinst, std::ptr::null());
+        let btn_admin_ok = CreateWindowExW(0, btn_cls.as_ptr(), wide("Unlock Maintenance").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, cx - 150, cy + 64, 155, 34, primary_hwnd, IDC_BTN_ADMIN_OK as _, hinst, std::ptr::null());
+        let btn_admin_cancel = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, cx + 15, cy + 64, 135, 34, primary_hwnd, IDC_BTN_ADMIN_CANCEL as _, hinst, std::ptr::null());
+
+        for h in [btn_tab_member, btn_tab_voucher, edit_user, edit_pass, edit_voucher, btn_submit, edit_admin_pass, btn_admin_ok, btn_admin_cancel] {
+            SendMessageW(h, WM_SETFONT, font_body as usize, 1);
+        }
+
+        let hud = SessionHudWindow::create(hinst, client.clone());
+
+        let shared = Box::new(OverlayShared {
+            cafe_name: cfg.cafe_name,
+            station_name: cfg.station_name,
+            offline_admin_hash: cfg.offline_admin_hash,
+            conn_label: "Discovering Server...".into(),
+            connected: false,
+            rate_label: "₱1 = 6 min (₱10 = 60 min)".into(),
+            session: ClientSessionSnapshot::default(),
+            policy: None,
+            voucher_mode: false,
+            feedback_ok: true,
+            feedback_msg: String::new(),
+            admin_modal_open: false,
+            primary_hwnd,
+            secondary_hwnds,
+            btn_tab_member,
+            btn_tab_voucher,
+            edit_user,
+            edit_pass,
+            edit_voucher,
+            btn_submit,
+            edit_admin_pass,
+            btn_admin_ok,
+            btn_admin_cancel,
+            client,
+            hook_state,
+            in_maint,
+            allowlist,
+            backup,
+            backup_path,
+            journal,
+            hud,
+            font_title,
+            font_body,
+            font_small,
+        });
+        OVERLAY_PTR = Box::into_raw(shared);
+
+        SetTimer(primary_hwnd, WM_TIMER_POLL, 250, None);
+        ShowWindow(primary_hwnd, SW_SHOW);
+        UpdateWindow(primary_hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if !OVERLAY_PTR.is_null() {
+            let b = Box::from_raw(OVERLAY_PTR);
+            OVERLAY_PTR = null_mut();
+            let _ = DeleteObject(b.font_title);
+            let _ = DeleteObject(b.font_body);
+            let _ = DeleteObject(b.font_small);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn make_font(px: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        px,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        wide("Segoe UI").as_ptr(),
+    )
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    _hmon: HMONITOR,
+    _hdc: HDC,
+    rect: *mut RECT,
+    lparam: LPARAM,
+) -> i32 {
+    let vec = &mut *(lparam as *mut Vec<RECT>);
+    vec.push(*rect);
+    1
+}
+
+unsafe fn get_control_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+unsafe fn sync_control_visibility(s: &mut OverlayShared) {
+    let admin = s.admin_modal_open;
+    let show = |h: HWND, vis: bool| {
+        ShowWindow(h, if vis { SW_SHOW } else { SW_HIDE });
+    };
+    show(s.btn_tab_member, !admin && !s.session.paused);
+    show(s.btn_tab_voucher, !admin && !s.session.paused);
+    show(s.edit_user, !admin && !s.voucher_mode && !s.session.paused);
+    show(s.edit_pass, !admin && !s.voucher_mode && !s.session.paused);
+    show(s.edit_voucher, !admin && s.voucher_mode && !s.session.paused);
+    show(s.btn_submit, !admin && !s.session.paused);
+    SetWindowTextW(
+        s.btn_submit,
+        wide(if s.voucher_mode { "Redeem & Start" } else { "Login & Start" }).as_ptr(),
+    );
+
+    show(s.edit_admin_pass, admin);
+    show(s.btn_admin_ok, admin);
+    show(s.btn_admin_cancel, admin);
+}
+
+unsafe fn set_overlay_visible(s: &mut OverlayShared, visible: bool) {
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    ShowWindow(s.primary_hwnd, cmd);
+    for h in &s.secondary_hwnds {
+        ShowWindow(*h, cmd);
+    }
+    if visible {
+        SetWindowPos(s.primary_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        sync_control_visibility(s);
+    }
+}
+
+unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
+    s.in_maint.store(enabled, Ordering::Relaxed);
+    s.hook_state.in_maintenance.store(enabled, Ordering::Relaxed);
+    let backend = WinRegBackend;
+    if enabled {
+        if let Some(ref snap) = s.backup {
+            let _ = restore_lockdown_policies(&backend, snap, &s.journal);
+        }
+        set_overlay_visible(s, false);
+        s.hud.hide();
+    } else {
+        let mask = s.policy.as_ref().map(|p| p.hidden_drives_mask).unwrap_or(24);
+        let tier = detect_windows_version().tier;
+        if let Ok(snap) = apply_lockdown_policies(&backend, Some(&s.backup_path), mask, tier, &s.journal) {
+            s.backup = Some(snap);
+        }
+        if !s.session.active || s.session.paused {
+            set_overlay_visible(s, true);
+        }
+    }
+}
+
+unsafe fn poll_events(s: &mut OverlayShared) {
+    if s.hook_state.admin_modal_requested.swap(false, Ordering::Relaxed) {
+        if s.in_maint.load(Ordering::Relaxed) {
+            apply_maintenance_toggle(s, false);
+        } else {
+            s.admin_modal_open = true;
+            set_overlay_visible(s, true);
+        }
+        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+    }
+
+    while let Ok(ev) = s.client.rx_ui.try_recv() {
+        match ev {
+            ClientUiEvent::ConnectionChanged { connected, server_label } => {
+                s.connected = connected;
+                s.conn_label = server_label;
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+            ClientUiEvent::PolicyUpdated(p) => {
+                s.cafe_name = p.cafe_name.clone();
+                s.rate_label = format_rate_summary(p.seconds_per_peso);
+                s.hook_state
+                    .block_alt_tab_when_active
+                    .store(p.block_alt_tab_when_active, Ordering::Relaxed);
+                *s.allowlist.lock() = p.app_allowlist_csv.clone();
+                if !s.in_maint.load(Ordering::Relaxed) {
+                    let backend = WinRegBackend;
+                    let tier = detect_windows_version().tier;
+                    let _ = apply_lockdown_policies(&backend, Some(&s.backup_path), p.hidden_drives_mask, tier, &s.journal);
+                }
+                s.policy = Some(p);
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+            ClientUiEvent::SessionChanged(snap) => {
+                let locked = !snap.active || snap.paused;
+                s.hook_state.is_locked.store(locked, Ordering::Relaxed);
+                if snap.in_maintenance != s.in_maint.load(Ordering::Relaxed) {
+                    apply_maintenance_toggle(s, snap.in_maintenance);
+                }
+                let allow_guest_end = s.policy.as_ref().map(|p| p.allow_guest_self_end).unwrap_or(false);
+                let catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
+                s.session = snap.clone();
+                if !s.in_maint.load(Ordering::Relaxed) {
+                    if locked {
+                        set_overlay_visible(s, true);
+                        s.hud.hide();
+                    } else {
+                        set_overlay_visible(s, false);
+                        s.hud.update(SessionHudState {
+                            session: snap,
+                            allow_guest_end,
+                            catalog,
+                        });
+                    }
+                }
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+            ClientUiEvent::LowTimeToast { remaining_seconds } => {
+                s.hud.show_toast(&format!(
+                    "Low Time Warning: {} remaining!",
+                    crate::config::format_duration_hms(remaining_seconds)
+                ));
+            }
+            ClientUiEvent::ChatReceived { sender, body } => {
+                s.hud.show_toast(&format!("{sender}: {body}"));
+            }
+            ClientUiEvent::AuthFeedback { ok, message } => {
+                s.feedback_ok = ok;
+                s.feedback_msg = message;
+                if ok {
+                    s.admin_modal_open = false;
+                    SetWindowTextW(s.edit_pass, wide("").as_ptr());
+                    SetWindowTextW(s.edit_voucher, wide("").as_ptr());
+                    SetWindowTextW(s.edit_admin_pass, wide("").as_ptr());
+                }
+                sync_control_visibility(s);
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+            ClientUiEvent::MaintenanceChanged(enabled) => {
+                apply_maintenance_toggle(s, enabled);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE => 0,
+        WM_TIMER => {
+            if !OVERLAY_PTR.is_null() {
+                poll_events(&mut *OVERLAY_PTR);
+            }
+            0
+        }
+        WM_COMMAND => {
+            if !OVERLAY_PTR.is_null() {
+                let s = &mut *OVERLAY_PTR;
+                let id = wparam & 0xFFFF;
+                match id {
+                    IDC_TAB_MEMBER => {
+                        s.voucher_mode = false;
+                        s.feedback_msg.clear();
+                        sync_control_visibility(s);
+                        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+                    }
+                    IDC_TAB_VOUCHER => {
+                        s.voucher_mode = true;
+                        s.feedback_msg.clear();
+                        sync_control_visibility(s);
+                        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+                    }
+                    IDC_BTN_SUBMIT => {
+                        if s.voucher_mode {
+                            let code = get_control_text(s.edit_voucher);
+                            s.client.send(WireMessage::RedeemVoucherRequest { code });
+                        } else {
+                            let username = get_control_text(s.edit_user);
+                            let password = get_control_text(s.edit_pass);
+                            s.client.send(WireMessage::MemberLoginRequest { username, password });
+                        }
+                    }
+                    IDC_BTN_ADMIN_OK => {
+                        let password = get_control_text(s.edit_admin_pass);
+                        let local_ok = !s.offline_admin_hash.is_empty()
+                            && crate::config::verify_password(&password, &s.offline_admin_hash);
+                        if local_ok {
+                            s.admin_modal_open = false;
+                            s.feedback_ok = true;
+                            s.feedback_msg.clear();
+                            SetWindowTextW(s.edit_admin_pass, wide("").as_ptr());
+                            apply_maintenance_toggle(s, true);
+                            if s.connected {
+                                s.client.send(WireMessage::AdminUnlockRequest { password });
+                            }
+                        } else if s.connected {
+                            s.client.send(WireMessage::AdminUnlockRequest { password });
+                        } else {
+                            s.feedback_ok = false;
+                            s.feedback_msg = "Server offline & password mismatch".into();
+                        }
+                        sync_control_visibility(s);
+                        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+                    }
+                    IDC_BTN_ADMIN_CANCEL => {
+                        s.admin_modal_open = false;
+                        sync_control_visibility(s);
+                        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !OVERLAY_PTR.is_null() {
+                let s = &*OVERLAY_PTR;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let mem_dc = CreateCompatibleDC(hdc);
+                let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+                let old_bmp = SelectObject(mem_dc, bmp);
+
+                let bg = CreateSolidBrush(rgb(0x0F, 0x14, 0x1B));
+                FillRect(mem_dc, &rc, bg);
+                DeleteObject(bg);
+
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                let cx = rc.right / 2;
+                let cy = rc.bottom / 2;
+
+                let card = RECT {
+                    left: cx - 210,
+                    top: cy - 165,
+                    right: cx + 210,
+                    bottom: cy + 225,
+                };
+                let card_br = CreateSolidBrush(rgb(0x16, 0x1D, 0x27));
+                FillRect(mem_dc, &card, card_br);
+                DeleteObject(card_br);
+
+                let draw_centered = |txt: &str, y: i32, font: HFONT, color: COLORREF| {
+                    SelectObject(mem_dc, font);
+                    SetTextColor(mem_dc, color);
+                    let mut tr = RECT {
+                        left: card.left + 12,
+                        top: y,
+                        right: card.right - 12,
+                        bottom: y + 44,
+                    };
+                    let w = wide(txt);
+                    DrawTextW(mem_dc, w.as_ptr(), -1, &mut tr, DT_CENTER | DT_SINGLELINE);
+                };
+
+                draw_centered(&s.cafe_name, cy - 148, s.font_title, rgb(0x3B, 0x82, 0xF6));
+                draw_centered(&s.station_name, cy - 102, s.font_title, rgb(0xEE, 0xF2, 0xF7));
+                draw_centered(
+                    &format!("{}  •  {}", s.rate_label, if s.connected { "Connected" } else { &s.conn_label }),
+                    cy - 56,
+                    s.font_small,
+                    if s.connected { rgb(0x22, 0xC5, 0x5E) } else { rgb(0xF5, 0x9E, 0x0B) },
+                );
+
+                if s.admin_modal_open {
+                    draw_centered("Admin Maintenance Unlock", cy - 22, s.font_body, rgb(0xFF, 0xD4, 0x00));
+                } else if s.session.paused {
+                    draw_centered("SESSION PAUSED — Please see Cashier", cy + 50, s.font_body, rgb(0xA8, 0x55, 0xF7));
+                }
+
+                if !s.feedback_msg.is_empty() {
+                    draw_centered(
+                        &s.feedback_msg,
+                        cy + 180,
+                        s.font_small,
+                        if s.feedback_ok { rgb(0x22, 0xC5, 0x5E) } else { rgb(0xEF, 0x44, 0x44) },
+                    );
+                }
+
+                draw_centered(
+                    "Press Ctrl+Shift+Alt+U for Admin Maintenance",
+                    rc.bottom - 38,
+                    s.font_small,
+                    rgb(0x64, 0x74, 0x8B),
+                );
+
+                BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem_dc);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
