@@ -50,6 +50,7 @@ impl PolicyBackupSnapshot {
         }
     }
 
+    #[allow(dead_code)]
     pub fn restore_all(&self, backend: &dyn RegistryBackend) -> AppResult<()> {
         for entry in &self.entries {
             match &entry.prior_value {

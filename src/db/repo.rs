@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalPolicies {
     pub cafe_name: String,
+    pub block_task_manager: bool,
+    pub block_control_panel_settings: bool,
+    pub block_regedit_shells: bool,
+    pub hide_game_drives_enabled: bool,
     pub hidden_drives_mask: u32,
     pub block_alt_tab_when_active: bool,
     pub disconnect_grace_seconds: i64,
@@ -194,6 +198,10 @@ impl Database {
     pub fn load_global_policies(&self) -> GlobalPolicies {
         GlobalPolicies {
             cafe_name: self.get_setting("cafe_name", "LanCafe"),
+            block_task_manager: self.get_setting("block_task_manager", "1") == "1",
+            block_control_panel_settings: self.get_setting("block_control_panel_settings", "1") == "1",
+            block_regedit_shells: self.get_setting("block_regedit_shells", "1") == "1",
+            hide_game_drives_enabled: self.get_setting("hide_game_drives_enabled", "1") == "1",
             hidden_drives_mask: self.get_setting("hidden_drives_mask", "24").parse().unwrap_or(24),
             block_alt_tab_when_active: self.get_setting("block_alt_tab_when_active", "0") == "1",
             disconnect_grace_seconds: self.get_setting("disconnect_grace_seconds", "60").parse().unwrap_or(60),
@@ -208,6 +216,10 @@ impl Database {
 
     pub fn save_global_policies(&self, p: &GlobalPolicies) -> AppResult<()> {
         self.set_setting("cafe_name", &p.cafe_name)?;
+        self.set_setting("block_task_manager", if p.block_task_manager { "1" } else { "0" })?;
+        self.set_setting("block_control_panel_settings", if p.block_control_panel_settings { "1" } else { "0" })?;
+        self.set_setting("block_regedit_shells", if p.block_regedit_shells { "1" } else { "0" })?;
+        self.set_setting("hide_game_drives_enabled", if p.hide_game_drives_enabled { "1" } else { "0" })?;
         self.set_setting("hidden_drives_mask", &p.hidden_drives_mask.to_string())?;
         self.set_setting("block_alt_tab_when_active", if p.block_alt_tab_when_active { "1" } else { "0" })?;
         self.set_setting("disconnect_grace_seconds", &p.disconnect_grace_seconds.max(10).to_string())?;
@@ -219,6 +231,10 @@ impl Database {
         self.set_setting("app_allowlist_csv", &p.app_allowlist_csv)?;
         self.log_audit(None, None, "POLICY_UPDATED", &serde_json::json!({
             "hidden_drives_mask": p.hidden_drives_mask,
+            "hide_game_drives_enabled": p.hide_game_drives_enabled,
+            "block_task_manager": p.block_task_manager,
+            "block_control_panel_settings": p.block_control_panel_settings,
+            "block_regedit_shells": p.block_regedit_shells,
             "block_alt_tab_when_active": p.block_alt_tab_when_active
         }).to_string())
     }
@@ -495,6 +511,7 @@ impl Database {
         hashes.iter().any(|h| verify_password(password, h))
     }
 
+    #[allow(dead_code)]
     pub fn topup_member(&self, user_id: i64, amount_centavos: i64, cashier_id: Option<i64>, note: &str) -> AppResult<i64> {
         if amount_centavos <= 0 {
             return Err(AppError::Billing("Top-up amount must be positive".into()));
@@ -559,6 +576,47 @@ impl Database {
         )
     }
 
+    pub fn adjust_member_balance(&self, user_id: i64, delta_centavos: i64, cashier_id: Option<i64>, note: &str) -> AppResult<i64> {
+        if delta_centavos == 0 {
+            let conn = self.inner.lock();
+            return Ok(conn
+                .query_opt("SELECT balance_centavos FROM users WHERE id = ?1", &[SqlParam::Int(user_id)], |r| r.get_i64(0))?
+                .unwrap_or(0));
+        }
+        let now = now_utc_ms();
+        let conn = self.inner.lock();
+        conn.with_tx(|c| {
+            let cur = c
+                .query_opt("SELECT balance_centavos FROM users WHERE id = ?1 AND role = 'member'", &[SqlParam::Int(user_id)], |r| r.get_i64(0))?
+                .ok_or_else(|| AppError::Db("Member not found".into()))?;
+            let new_bal = (cur + delta_centavos).max(0);
+            let actual_delta = new_bal - cur;
+            c.execute(
+                "UPDATE users SET balance_centavos = ?1 WHERE id = ?2",
+                &[SqlParam::Int(new_bal), SqlParam::Int(user_id)],
+            )?;
+            if actual_delta != 0 {
+                let shift_id = get_open_shift_id_locked(c);
+                let tx_type = if actual_delta > 0 { "member_topup" } else { "refund" };
+                c.execute(
+                    "INSERT INTO ledger_transactions (shift_id, user_id, cashier_id, tx_type, amount_centavos, tendered_centavos, change_centavos, note, created_utc_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+                    &[
+                        SqlParam::from(shift_id),
+                        SqlParam::Int(user_id),
+                        SqlParam::from(cashier_id),
+                        SqlParam::from(tx_type),
+                        SqlParam::Int(actual_delta),
+                        SqlParam::Int(actual_delta.max(0)),
+                        SqlParam::from(note),
+                        SqlParam::Int(now),
+                    ],
+                )?;
+            }
+            Ok(new_bal)
+        })
+    }
+
     pub fn upsert_terminal_tofu(
         &self,
         id: &str,
@@ -571,20 +629,36 @@ impl Database {
     ) -> AppResult<TerminalRecord> {
         let now = now_utc_ms();
         let conn = self.inner.lock();
+        let mac_valid = !mac.trim().is_empty() && mac != "00:00:00:00:00:00";
         conn.with_tx(|c| {
-            let existing = c.query_opt(
-                "SELECT id, approved, pubkey_hex FROM terminals WHERE id = ?1 OR pubkey_hex = ?2",
-                &[SqlParam::from(id), SqlParam::from(pubkey_hex)],
-                |r| (r.get_string(0), r.get_bool(1), r.get_string(2)),
-            )?;
-            if let Some((eid, _approved, existing_pub)) = existing {
-                if existing_pub != pubkey_hex {
-                    return Err(AppError::Auth("Terminal public key mismatch (possible spoof)".into()));
-                }
+            // Rebind existing PC by hardware ID, pubkey, or real MAC (prevents duplicate cards after Sign-Out/Sign-In or reinstall)
+            let existing = if mac_valid {
+                c.query_opt(
+                    "SELECT id FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 OR mac_address = ?3 LIMIT 1",
+                    &[SqlParam::from(id), SqlParam::from(pubkey_hex), SqlParam::from(mac)],
+                    |r| r.get_string(0),
+                )?
+            } else {
+                c.query_opt(
+                    "SELECT id FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 LIMIT 1",
+                    &[SqlParam::from(id), SqlParam::from(pubkey_hex)],
+                    |r| r.get_string(0),
+                )?
+            };
+            let target_id = if let Some(eid) = existing {
                 c.execute(
-                    "UPDATE terminals SET mac_address = ?1, last_ip = ?2, os_build = ?3, last_seen_utc_ms = ?4 WHERE id = ?5",
-                    &[SqlParam::from(mac), SqlParam::from(ip), SqlParam::Int(os_build), SqlParam::Int(now), SqlParam::from(eid.as_str())],
+                    "UPDATE terminals SET pubkey_hex = ?1, display_name = ?2, mac_address = ?3, last_ip = ?4, os_build = ?5, last_seen_utc_ms = ?6 WHERE id = ?7",
+                    &[
+                        SqlParam::from(pubkey_hex),
+                        SqlParam::from(display_name),
+                        SqlParam::from(mac),
+                        SqlParam::from(ip),
+                        SqlParam::Int(os_build),
+                        SqlParam::Int(now),
+                        SqlParam::from(eid.as_str()),
+                    ],
                 )?;
+                eid
             } else {
                 c.execute(
                     "INSERT INTO terminals (id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms) \
@@ -600,11 +674,12 @@ impl Database {
                         SqlParam::Int(now),
                     ],
                 )?;
-            }
+                id.to_string()
+            };
             c.query_opt(
                 "SELECT id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms \
-                 FROM terminals WHERE pubkey_hex = ?1",
-                &[SqlParam::from(pubkey_hex)],
+                 FROM terminals WHERE id = ?1",
+                &[SqlParam::from(target_id.as_str())],
                 |r| TerminalRecord {
                     id: r.get_string(0),
                     display_name: r.get_string(1),
@@ -764,6 +839,52 @@ impl Database {
             paused_utc_ms: None,
             ended_utc_ms: None,
             last_tick_utc_ms: now,
+        })
+    }
+
+    pub fn adjust_session_time_db(
+        &self,
+        session_id: &str,
+        new_allocated_seconds: i64,
+        new_elapsed_seconds: i64,
+        delta_centavos: i64,
+        cashier_id: Option<i64>,
+        note: &str,
+    ) -> AppResult<()> {
+        let now = now_utc_ms();
+        let conn = self.inner.lock();
+        conn.with_tx(|c| {
+            c.execute(
+                "UPDATE sessions SET allocated_seconds = ?1, elapsed_seconds = ?2, \
+                 billed_centavos = MAX(0, billed_centavos + ?3), last_tick_utc_ms = ?4 WHERE id = ?5",
+                &[
+                    SqlParam::Int(new_allocated_seconds.max(0)),
+                    SqlParam::Int(new_elapsed_seconds.max(0)),
+                    SqlParam::Int(delta_centavos),
+                    SqlParam::Int(now),
+                    SqlParam::from(session_id),
+                ],
+            )?;
+            if delta_centavos != 0 {
+                let shift_id = get_open_shift_id_locked(c);
+                let tx_type = if delta_centavos > 0 { "prepaid_topup" } else { "refund" };
+                c.execute(
+                    "INSERT INTO ledger_transactions (session_id, shift_id, cashier_id, tx_type, amount_centavos, \
+                     tendered_centavos, change_centavos, note, created_utc_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+                    &[
+                        SqlParam::from(session_id),
+                        SqlParam::from(shift_id),
+                        SqlParam::from(cashier_id),
+                        SqlParam::from(tx_type),
+                        SqlParam::Int(delta_centavos),
+                        SqlParam::Int(delta_centavos.max(0)),
+                        SqlParam::from(note),
+                        SqlParam::Int(now),
+                    ],
+                )?;
+            }
+            Ok(())
         })
     }
 

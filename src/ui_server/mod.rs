@@ -34,6 +34,7 @@ pub struct ServerConsoleApp {
     pub selected_terminal_id: Option<String>,
     pub selected_tariff_id: Option<i64>,
     pub inspector_prepaid: bool,
+    pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
     pub quick_minutes: i64,
     pub quick_pesos: i64,
     pub table_view: bool,
@@ -53,6 +54,7 @@ pub struct ServerConsoleApp {
     pub new_member_pass: String,
     pub new_member_initial_pesos: i64,
     pub member_topup_pesos: i64,
+    pub member_add_mode: bool,
     pub voucher_batch_count: i64,
     pub voucher_minutes: i64,
     pub voucher_price_pesos: i64,
@@ -88,6 +90,7 @@ impl ServerConsoleApp {
             selected_terminal_id: None,
             selected_tariff_id: def_tariff_id,
             inspector_prepaid: true,
+            time_add_mode: true,
             quick_minutes: 60,
             quick_pesos: 10,
             table_view: false,
@@ -106,6 +109,7 @@ impl ServerConsoleApp {
             new_member_pass: String::new(),
             new_member_initial_pesos: 0,
             member_topup_pesos: 20,
+            member_add_mode: true,
             voucher_batch_count: 5,
             voucher_minutes: 60,
             voucher_price_pesos: 10,
@@ -137,8 +141,8 @@ impl ServerConsoleApp {
 
 impl eframe::App for ServerConsoleApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // Reactive 1 Hz clock repaint only (keeps GPU near 0%)
         ctx.request_repaint_after(Duration::from_secs(1));
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 0.12);
 
         // Keyboard font scaling shortcuts (Ctrl+=, Ctrl+-, Ctrl+0)
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Equals)) {
@@ -152,105 +156,159 @@ impl eframe::App for ServerConsoleApp {
         apply_theme(ctx, self.theme);
         apply_font_scale(ctx, self.font_scale_pct);
         let p = self.theme.palette();
+        let avail_w = ctx.screen_rect().width();
+        let compact_header = avail_w < 1080.0;
 
-        // Zone 1: Top Command Ribbon
-        egui::TopBottomPanel::top("top_ribbon").exact_height(52.0).show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("LanCafe").size(18.0).strong().color(p.accent));
-                ui.separator();
-                for (tab, label) in [
-                    (ServerTab::Stations, "Stations"),
-                    (ServerTab::Members, "Members"),
-                    (ServerTab::Vouchers, "Vouchers"),
-                    (ServerTab::Rates, "Rates & Promos"),
-                    (ServerTab::AppsCatalog, "Apps"),
-                    (ServerTab::ShiftsLedger, "Shifts & Ledger"),
-                    (ServerTab::Settings, "Settings"),
-                ] {
-                    if ui.selectable_label(self.active_tab == tab, label).clicked() {
-                        self.active_tab = tab;
-                    }
-                }
+        // Zone 1: Responsive Auto-Sizing Top Ribbon (zero overlap at any width/DPI/zoom)
+        egui::TopBottomPanel::top("top_ribbon")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_panel)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                let tabs = [
+                    (ServerTab::Stations, "Stations", "View and control all LAN client PCs"),
+                    (ServerTab::Members, "Members", "Create member accounts and add/deduct wallet balance"),
+                    (ServerTab::Vouchers, "Vouchers", "Generate and manage 6-character prepaid codes"),
+                    (ServerTab::Rates, "Rates & Promos", "Configure pricing per peso and fixed promo bundles"),
+                    (ServerTab::AppsCatalog, "Apps", "Manage games & apps pushed to the Client launcher"),
+                    (ServerTab::ShiftsLedger, "Shifts & Ledger", "Open/close cashier shifts, Z-Reading, and CSV export"),
+                    (ServerTab::Settings, "Settings", "Live toggleable Client OS restrictions and cafe defaults"),
+                ];
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let render_controls = |app: &mut ServerConsoleApp, ui: &mut egui::Ui| {
                     let now = chrono::Local::now();
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(now.format("%H:%M:%S").to_string()).monospace().size(18.0).strong());
-                        ui.label(RichText::new(now.format("%a %d %b %Y").to_string()).size(10.5).color(p.text_muted));
+                        ui.label(RichText::new(now.format("%H:%M:%S").to_string()).monospace().size(16.0).strong())
+                            .on_hover_text("Authoritative Server clock synced to all Clients");
+                        ui.label(RichText::new(now.format("%a %d %b").to_string()).size(10.5).color(p.text_muted));
                     });
                     ui.separator();
-                    if ui.button(self.theme.label()).clicked() {
-                        self.theme = self.theme.cycle();
-                        let _ = self.server.state.lock().db.set_setting("ui_theme", self.theme.key());
+                    if ui
+                        .button(app.theme.label())
+                        .on_hover_text("Switch theme: Slate Dark / Clean Light / High-Contrast")
+                        .clicked()
+                    {
+                        app.theme = app.theme.cycle();
+                        let _ = app.server.state.lock().db.set_setting("ui_theme", app.theme.key());
                     }
+                    if ui.button("A+").on_hover_text("Increase interface zoom (Ctrl+=)").clicked() {
+                        app.set_scale(ctx, app.font_scale_pct + 10);
+                    }
+                    ui.label(format!("{}%", app.font_scale_pct))
+                        .on_hover_text("Current zoom scale (press Ctrl+0 to reset to 100%)");
+                    if ui.button("A-").on_hover_text("Decrease interface zoom (Ctrl+-)").clicked() {
+                        app.set_scale(ctx, app.font_scale_pct.saturating_sub(10));
+                    }
+                };
+
+                if compact_header {
                     ui.horizontal(|ui| {
-                        if ui.button("A+").clicked() {
-                            self.set_scale(ctx, self.font_scale_pct + 10);
-                        }
-                        ui.label(format!("{}%", self.font_scale_pct));
-                        if ui.button("A-").clicked() {
-                            self.set_scale(ctx, self.font_scale_pct.saturating_sub(10));
+                        ui.label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
+                            .on_hover_text("LanCafe v1.1 Server Console");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_controls(self, ui);
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (tab, label, tip) in tabs {
+                            if ui.selectable_label(self.active_tab == tab, label).on_hover_text(tip).clicked() {
+                                self.active_tab = tab;
+                            }
                         }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
+                            .on_hover_text("LanCafe v1.1 Server Console");
+                        ui.separator();
+                        for (tab, label, tip) in tabs {
+                            if ui.selectable_label(self.active_tab == tab, label).on_hover_text(tip).clicked() {
+                                self.active_tab = tab;
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_controls(self, ui);
+                        });
+                    });
+                }
             });
-        });
 
-        // Zone 4b: Bottom Status Bar
-        egui::TopBottomPanel::bottom("status_bar").exact_height(26.0).show(ctx, |ui| {
-            let stations = self.server.list_stations_snapshot();
-            let total = stations.len();
-            let idle = stations.iter().filter(|s| s.state() == StationState::Idle).count();
-            let active = stations.iter().filter(|s| s.state().is_active()).count();
-            let offline = stations.iter().filter(|s| s.state() == StationState::Offline).count();
-            let occ = if total == 0 { 0 } else { (active * 100) / total };
-            let (cashier, today_sales) = {
-                let st = self.server.state.lock();
-                let z = st.db.compute_z_reading(None).unwrap_or_default();
-                (st.active_cashier_name.clone(), z.net_sales_centavos)
-            };
-            ui.horizontal_centered(|ui| {
-                ui.label(format!("Cashier: {cashier}"));
-                ui.separator();
-                ui.label(format!("Total: {total} | Idle: {idle} | Active: {active} | Offline: {offline} | {occ}%"));
-                ui.separator();
-                ui.label(RichText::new(format!("Today: {}", format_pesos(today_sales))).strong().color(p.prepaid));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Zone 4b: Dynamic Auto-Wrapping Status Bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_panel)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::symmetric(12.0, 5.0)),
+            )
+            .show(ctx, |ui| {
+                let stations = self.server.list_stations_snapshot();
+                let total = stations.len();
+                let idle = stations.iter().filter(|s| s.state() == StationState::Idle).count();
+                let active = stations.iter().filter(|s| s.state().is_active()).count();
+                let offline = stations.iter().filter(|s| s.state() == StationState::Offline).count();
+                let occ = if total == 0 { 0 } else { (active * 100) / total };
+                let (cashier, today_sales) = {
+                    let st = self.server.state.lock();
+                    let z = st.db.compute_z_reading(None).unwrap_or_default();
+                    (st.active_cashier_name.clone(), z.net_sales_centavos)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Cashier: {cashier}")).on_hover_text("Active logged-in operator");
+                    ui.separator();
+                    ui.label(format!("Total: {total}  •  Idle: {idle}  •  Active: {active}  •  Offline: {offline}  •  {occ}%"))
+                        .on_hover_text("Live station counts and current occupancy ratio");
+                    ui.separator();
+                    ui.label(RichText::new(format!("Today: {}", format_pesos(today_sales))).strong().color(p.prepaid))
+                        .on_hover_text("Net collected revenue recorded today");
+                    ui.separator();
                     ui.label(
                         RichText::new(format!("LAN {}:{} (UDP {})", self.local_ip, self.server.tcp_port, self.server.udp_port))
                             .color(p.text_muted),
-                    );
+                    )
+                    .on_hover_text("Clients auto-discover this address over UDP or can enter IP:Port manually");
                 });
             });
-        });
 
         // Zone 4a: Bottom Docked Event Log & Client Chat
         egui::TopBottomPanel::bottom("log_panel")
             .resizable(true)
-            .default_height(130.0)
-            .height_range(85.0..=260.0)
+            .default_height(132.0)
+            .height_range(90.0..=260.0)
             .show(ctx, |ui| {
                 let unread = self.server.state.lock().db.unread_chat_count();
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.bottom_chat_tab, "Event Log").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(!self.bottom_chat_tab, "Event Log")
+                        .on_hover_text("Live billing, connection, reconciliation, and security events")
+                        .clicked()
+                    {
                         self.bottom_chat_tab = false;
                     }
                     let msg_lbl = if unread > 0 { format!("Messages ({unread})") } else { "Messages".into() };
-                    if ui.selectable_label(self.bottom_chat_tab, msg_lbl).clicked() {
+                    if ui
+                        .selectable_label(self.bottom_chat_tab, msg_lbl)
+                        .on_hover_text("Two-way quick chat with the selected Client station")
+                        .clicked()
+                    {
                         self.bottom_chat_tab = true;
                         let _ = self.server.state.lock().db.mark_chat_read();
                     }
                     if let Some(msg) = self.toast_info.clone() {
                         ui.separator();
                         ui.colored_label(p.prepaid, msg);
-                        if ui.small_button("×").clicked() {
+                        if ui.small_button("×").on_hover_text("Dismiss notification").clicked() {
                             self.toast_info = None;
                         }
                     }
                     if let Some(err) = self.toast_error.clone() {
                         ui.separator();
                         ui.colored_label(p.offline, err);
-                        if ui.small_button("×").clicked() {
+                        if ui.small_button("×").on_hover_text("Dismiss error").clicked() {
                             self.toast_error = None;
                         }
                     }
@@ -289,8 +347,15 @@ impl eframe::App for ServerConsoleApp {
                                 .and_then(|id| self.server.state.lock().stations.get(id).map(|s| s.display_name.clone()))
                                 .unwrap_or_else(|| "Select PC".into());
                             ui.label(format!("To {target_label}:"));
-                            let resp = ui.add(egui::TextEdit::singleline(&mut self.chat_reply_text).desired_width(ui.available_width() - 72.0));
-                            let send = ui.button("Send").clicked()
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.chat_reply_text)
+                                    .hint_text("Type a message...")
+                                    .desired_width((ui.available_width() - 80.0).max(80.0)),
+                            );
+                            let send = ui
+                                .button("Send")
+                                .on_hover_text("Send message to the selected station as a non-focus-stealing toast")
+                                .clicked()
                                 || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                             if send {
                                 if let Some(tid) = self.selected_terminal_id.clone() {
@@ -303,13 +368,16 @@ impl eframe::App for ServerConsoleApp {
                 }
             });
 
-        // Zone 2: Left Station Inspector (on Stations tab)
+        // Zone 2: Resizable, Scrollable Left Station Inspector
         if self.active_tab == ServerTab::Stations {
             egui::SidePanel::left("station_inspector")
-                .resizable(false)
-                .exact_width(256.0)
+                .resizable(true)
+                .default_width(292.0)
+                .width_range(268.0..=380.0)
                 .show(ctx, |ui| {
-                    views_inspector::render_left_inspector(self, ui);
+                    ScrollArea::vertical().show(ui, |ui| {
+                        views_inspector::render_left_inspector(self, ui);
+                    });
                 });
         }
 
@@ -332,13 +400,13 @@ impl eframe::App for ServerConsoleApp {
     }
 }
 
-/// Launches the Setup Wizard with Glow primary renderer and automatic Wgpu fallback.
+/// Launches the Windows Installer Wizard with Glow primary renderer and automatic Wgpu fallback.
 pub fn run_setup_wizard(paths: DataPaths, exec_mode: LockExecutionMode) -> WizardOutcome {
     let outcome_cell = std::sync::Arc::new(parking_lot::Mutex::new(WizardOutcome::Running));
     let out_c = outcome_cell.clone();
     let paths_c = paths.clone();
 
-    let res = run_with_renderer_fallback("LanCafe Setup", [760.0, 520.0], move |_cc| {
+    let res = run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |_cc| {
         Ok(Box::new(SetupWizardWrapper {
             inner: SetupWizardApp::new(paths_c.clone(), exec_mode),
             outcome_out: out_c.clone(),
@@ -375,7 +443,7 @@ pub fn run_server_gui(cfg: AppConfig, paths: DataPaths) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    run_with_renderer_fallback("LanCafe Server Console", [1240.0, 760.0], move |_cc| {
+    run_with_renderer_fallback("LanCafe Server Console", [1280.0, 780.0], move |_cc| {
         Ok(Box::new(ServerConsoleApp::new(server.clone())))
     })
 }
@@ -385,11 +453,10 @@ fn run_with_renderer_fallback(
     size: [f32; 2],
     app_creator: impl FnOnce(&eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> + Clone + 'static,
 ) -> Result<(), String> {
-    // Primary: Glow (~30-45 MB RAM)
     let glow_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
-            .with_min_inner_size([640.0, 460.0])
+            .with_min_inner_size([720.0, 500.0])
             .with_title(title),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -397,11 +464,10 @@ fn run_with_renderer_fallback(
     match eframe::run_native(title, glow_opts, Box::new(app_creator.clone())) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // Automatic fallback: Wgpu (DX11/DX12/WARP)
             let wgpu_opts = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
                     .with_inner_size(size)
-                    .with_min_inner_size([640.0, 460.0])
+                    .with_min_inner_size([720.0, 500.0])
                     .with_title(title),
                 renderer: eframe::Renderer::Wgpu,
                 ..Default::default()

@@ -1,14 +1,16 @@
 use crate::config::{
-    detect_hostname, hash_password, AppConfig, AppRole, DataPaths, DEFAULT_SECONDS_PER_PESO,
-    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
+    detect_hostname, hash_password, AppConfig, AppRole, DataPaths, DEFAULT_INSTALL_DIR,
+    DEFAULT_SECONDS_PER_PESO, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
 };
-use crate::db::Database;
 use crate::net::discovery::{discover_server, DiscoveredServer};
 use crate::security::policies::{compute_drive_mask, format_drive_mask_label};
 use crate::security::LockExecutionMode;
-use crate::service::installer::{install_system_mode, is_elevated};
+use crate::service::installer::{
+    is_elevated, perform_windows_install, spawn_elevated_install_and_wait, InstallSpec,
+};
 use crate::ui_server::theme::{apply_theme, UiTheme};
-use egui::{Align, Context, Layout, RichText, Vec2};
+use egui::{Align, Context, Layout, RichText, ScrollArea, Stroke, Vec2};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub struct SetupWizardApp {
     exec_mode: LockExecutionMode,
     step: u8,
     selected_role: AppRole,
+    install_dir: String,
     cafe_name: String,
     admin_user: String,
     admin_pass: String,
@@ -36,7 +39,7 @@ pub struct SetupWizardApp {
     hide_d: bool,
     hide_e: bool,
     hide_f: bool,
-    system_install: bool,
+    hide_g: bool,
     discovered: Option<DiscoveredServer>,
     status_msg: Option<String>,
     outcome: WizardOutcome,
@@ -53,6 +56,11 @@ impl SetupWizardApp {
                 AppRole::Server
             } else {
                 cfg.role
+            },
+            install_dir: if cfg.install_dir.trim().is_empty() {
+                DEFAULT_INSTALL_DIR.to_string()
+            } else {
+                cfg.install_dir
             },
             cafe_name: cfg.cafe_name,
             admin_user: "admin".to_string(),
@@ -71,7 +79,7 @@ impl SetupWizardApp {
             hide_d: true,
             hide_e: true,
             hide_f: false,
-            system_install: false,
+            hide_g: false,
             discovered: None,
             status_msg: None,
             outcome: WizardOutcome::Running,
@@ -84,30 +92,28 @@ impl SetupWizardApp {
 
     fn current_drive_mask(&self) -> u32 {
         let mut letters = Vec::new();
-        if self.hide_c {
-            letters.push('C');
-        }
-        if self.hide_d {
-            letters.push('D');
-        }
-        if self.hide_e {
-            letters.push('E');
-        }
-        if self.hide_f {
-            letters.push('F');
-        }
+        if self.hide_c { letters.push('C'); }
+        if self.hide_d { letters.push('D'); }
+        if self.hide_e { letters.push('E'); }
+        if self.hide_f { letters.push('F'); }
+        if self.hide_g { letters.push('G'); }
         compute_drive_mask(&letters)
     }
 
-    fn finish_setup(&mut self) {
+    fn run_install(&mut self) {
         if self.admin_pass.len() < 4 {
             self.status_msg = Some("Admin password must be at least 4 characters.".into());
+            return;
+        }
+        let target_dir = self.install_dir.trim().to_string();
+        if target_dir.is_empty() {
+            self.status_msg = Some("Please enter a valid installation folder.".into());
             return;
         }
         let offline_hash = match hash_password(&self.admin_pass) {
             Ok(h) => h,
             Err(e) => {
-                self.status_msg = Some(format!("Crypto error: {e}"));
+                self.status_msg = Some(format!("Password hash error: {e}"));
                 return;
             }
         };
@@ -133,34 +139,49 @@ impl SetupWizardApp {
             },
             hidden_drives_mask: mask,
             offline_admin_hash: offline_hash,
-            portable_mode: !self.system_install,
+            install_dir: target_dir.clone(),
+            installed: true,
         };
-        if let Err(e) = self.paths.save_config(&cfg) {
-            self.status_msg = Some(format!("Failed to save config: {e}"));
-            return;
-        }
 
-        if self.selected_role == AppRole::Server {
-            if let Ok(db) = Database::open(&self.paths.db_file) {
-                let _ = db.set_setting("cafe_name", &cfg.cafe_name);
-                let _ = db.set_setting("hidden_drives_mask", &mask.to_string());
-                let sec_per_peso = (self.minutes_per_peso.max(1)) * 60;
-                let _ = db.upsert_tariff(Some(1), "Standard Rate", sec_per_peso, 1, true);
-                let _ = db.ensure_admin_password(&self.admin_user, &self.admin_pass);
+        let spec = InstallSpec {
+            install_dir: target_dir.clone(),
+            cfg: cfg.clone(),
+            admin_user: self.admin_user.clone(),
+            admin_pass: self.admin_pass.clone(),
+            default_rate_sec: (self.minutes_per_peso.max(1)) * 60,
+            is_server: self.selected_role == AppRole::Server,
+        };
+
+        if !self.exec_mode.is_live() || is_elevated() {
+            if let Err(e) = perform_windows_install(self.exec_mode, &spec) {
+                self.status_msg = Some(format!("Installation failed: {e}"));
+                return;
             }
-        }
-
-        if self.system_install && self.exec_mode.is_live() {
-            if let Err(e) = install_system_mode(
-                self.exec_mode,
-                self.selected_role == AppRole::Server,
-                self.udp_port,
-                self.tcp_port,
-            ) {
-                self.status_msg = Some(format!("Saved config, but system install needs Admin: {e}"));
+        } else {
+            // Write install spec inside our current data folder and elevate via UAC
+            let _ = self.paths.ensure_dirs();
+            let spec_path = self.paths.root.join("install_spec.json");
+            let json = match serde_json::to_string_pretty(&spec) {
+                Ok(j) => j,
+                Err(e) => {
+                    self.status_msg = Some(format!("Failed to serialize install spec: {e}"));
+                    return;
+                }
+            };
+            if let Err(e) = std::fs::write(&spec_path, json) {
+                self.status_msg = Some(format!("Failed to prepare install spec: {e}"));
+                return;
+            }
+            if let Err(e) = spawn_elevated_install_and_wait(&spec_path) {
+                let _ = std::fs::remove_file(&spec_path);
+                self.status_msg = Some(format!("Elevation required to install: {e}"));
                 return;
             }
         }
+
+        // Point local pointer config if needed so immediate launch picks up installed directory
+        let _ = self.paths.save_config(&cfg);
+        let _ = PathBuf::from(&target_dir);
 
         self.outcome = match self.selected_role {
             AppRole::Server => WizardOutcome::LaunchServer,
@@ -171,184 +192,274 @@ impl SetupWizardApp {
 
 impl eframe::App for SetupWizardApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 0.12);
         apply_theme(ctx, UiTheme::SlateDark);
         let p = UiTheme::SlateDark.palette();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(10.0);
+        egui::TopBottomPanel::bottom("wiz_footer").show(ctx, |ui| {
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("LanCafe Setup Wizard").size(22.0).strong().color(p.text_primary));
+                if self.step > 0
+                    && ui
+                        .add_sized(Vec2::new(104.0, 34.0), egui::Button::new("← Back"))
+                        .on_hover_text("Return to the previous installer step")
+                        .clicked()
+                {
+                    self.step -= 1;
+                    self.status_msg = None;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Step {} of 3", self.step + 1)).color(p.text_muted));
+                    if self.step < 2 {
+                        if ui
+                            .add_sized(Vec2::new(124.0, 34.0), egui::Button::new(RichText::new("Next →").strong()))
+                            .on_hover_text("Continue to the next step")
+                            .clicked()
+                        {
+                            self.step += 1;
+                            self.status_msg = None;
+                        }
+                    } else if ui
+                        .add_sized(
+                            Vec2::new(172.0, 36.0),
+                            egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
+                                .fill(p.accent),
+                        )
+                        .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
+                        .clicked()
+                    {
+                        self.run_install();
+                    }
                 });
             });
-            ui.label(RichText::new("Single-EXE Windows 10 & 11 Internet Cafe System  •  Portable ./data mode").color(p.text_muted).size(12.5));
-            ui.separator();
+            ui.add_space(6.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("LanCafe Windows Installer").size(22.0).strong().color(p.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let badge_txt = if is_elevated() { "Admin Ready" } else { "UAC on Install" };
+                    let badge_col = if is_elevated() { p.prepaid } else { p.open_time };
+                    ui.label(RichText::new(badge_txt).size(12.0).color(badge_col))
+                        .on_hover_text("Windows Firewall rules, Program Files copy, and Service registration require Administrator rights");
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Single-file installer for Windows 10 & Windows 11  •  Zero external runtimes").size(12.5).color(p.text_muted));
             ui.add_space(10.0);
 
-            match self.step {
-                0 => {
-                    ui.label(RichText::new("Choose this computer's role:").size(16.0).strong());
-                    ui.add_space(12.0);
-                    ui.columns(2, |cols| {
-                        let srv_sel = self.selected_role == AppRole::Server;
-                        let cli_sel = self.selected_role == AppRole::Client;
-
-                        egui::Frame::group(cols[0].style())
-                            .stroke(egui::Stroke::new(if srv_sel { 2.0_f32 } else { 1.0_f32 }, if srv_sel { p.accent } else { p.border }))
-                            .fill(p.bg_card)
-                            .inner_margin(16.0)
-                            .show(&mut cols[0], |ui| {
-                                ui.set_min_height(170.0);
-                                ui.label(RichText::new("SERVER (Cashier Console)").size(16.0).strong().color(p.text_primary));
-                                ui.add_space(6.0);
-                                ui.label("• Control all stations & billing timers");
-                                ui.label("• Prepaid, Open Time, Promos & Vouchers");
-                                ui.label("• Member accounts, Shifts & Z-Reading CSV");
-                                ui.label("• Bundled SQLite WAL + UDP auto-discovery");
-                                ui.add_space(12.0);
-                                if ui.add_sized(Vec2::new(ui.available_width(), 34.0), egui::Button::new(if srv_sel { "● Selected" } else { "Select Server" })).clicked() {
-                                    self.selected_role = AppRole::Server;
-                                }
-                            });
-
-                        egui::Frame::group(cols[1].style())
-                            .stroke(egui::Stroke::new(if cli_sel { 2.0_f32 } else { 1.0_f32 }, if cli_sel { p.accent } else { p.border }))
-                            .fill(p.bg_card)
-                            .inner_margin(16.0)
-                            .show(&mut cols[1], |ui| {
-                                ui.set_min_height(170.0);
-                                ui.label(RichText::new("CLIENT (Customer PC)").size(16.0).strong().color(p.text_primary));
-                                ui.add_space(6.0);
-                                ui.label("• Ultra-light Win32 GDI (~8–16 MB, 0% GPU)");
-                                ui.label("• Auto-discovers Server over LAN (<20 ms)");
-                                ui.label("• Win10/11 lockdown & NoDrives protection");
-                                ui.label("• Member Login, Voucher redeem & App dock");
-                                ui.add_space(12.0);
-                                if ui.add_sized(Vec2::new(ui.available_width(), 34.0), egui::Button::new(if cli_sel { "● Selected" } else { "Select Client" })).clicked() {
-                                    self.selected_role = AppRole::Client;
-                                }
-                            });
-                    });
+            // Step indicator pills
+            ui.horizontal(|ui| {
+                for (idx, title) in [(0u8, "1. Select Role"), (1, "2. Configure"), (2, "3. Install")] {
+                    let active = self.step == idx;
+                    let done = self.step > idx;
+                    let fg = if active { p.text_primary } else if done { p.prepaid } else { p.text_muted };
+                    let stroke_col = if active { p.accent } else if done { p.prepaid } else { p.border };
+                    egui::Frame::none()
+                        .fill(if active { p.accent.linear_multiply(0.18) } else { p.bg_card })
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(title).strong().size(12.5).color(fg));
+                        });
                 }
-                1 => {
-                    egui::Grid::new("wizard_cfg").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                        ui.label("Cafe Name:");
-                        ui.text_edit_singleline(&mut self.cafe_name);
-                        ui.end_row();
+            });
 
-                        if self.selected_role == AppRole::Server {
-                            ui.label("Admin Username:");
-                            ui.text_edit_singleline(&mut self.admin_user);
-                            ui.end_row();
-                            ui.label("Admin Password:");
-                            ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true));
-                            ui.end_row();
-                            ui.label("Default Rate (min per ₱1):");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.minutes_per_peso).range(1..=60));
-                                ui.label(format!("→ ₱10 = {} min | 61m Open = ₱{}", self.minutes_per_peso * 10, (61 + self.minutes_per_peso - 1) / self.minutes_per_peso));
-                            });
-                            ui.end_row();
-                        } else {
-                            ui.label("PC Label / Station Name:");
-                            ui.text_edit_singleline(&mut self.station_name);
-                            ui.end_row();
-                            ui.label("Offline Admin Password:");
-                            ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true));
-                            ui.end_row();
-                            ui.label("Server Discovery:");
-                            ui.vertical(|ui| {
-                                ui.checkbox(&mut self.manual_ip_enabled, "Use manual Server IP:Port instead of auto-discovery");
-                                if self.manual_ip_enabled {
-                                    ui.add(egui::TextEdit::singleline(&mut self.manual_server_addr).hint_text("192.168.1.10:49871"));
-                                } else {
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(12.0);
+
+            ScrollArea::vertical().show(ui, |ui| {
+                match self.step {
+                    0 => {
+                        ui.label(RichText::new("Choose this computer's role:").size(16.0).strong());
+                        ui.add_space(12.0);
+                        ui.columns(2, |cols| {
+                            let srv_sel = self.selected_role == AppRole::Server;
+                            let cli_sel = self.selected_role == AppRole::Client;
+
+                            let r_srv = egui::Frame::none()
+                                .stroke(Stroke::new(if srv_sel { 2.0_f32 } else { 1.0_f32 }, if srv_sel { p.accent } else { p.border }))
+                                .fill(if srv_sel { p.accent.linear_multiply(0.08) } else { p.bg_card })
+                                .rounding(10.0)
+                                .inner_margin(18.0)
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_min_height(210.0);
+                                    ui.label(RichText::new("Server (Cashier Console)").size(16.5).strong().color(p.text_primary));
+                                    ui.add_space(8.0);
+                                    ui.label("• Manage all PC timers, billing & cash drawer");
+                                    ui.label("• Prepaid, Open Time, Promos & Vouchers");
+                                    ui.label("• Live restriction switches & app catalog");
+                                    ui.label("• Creates Desktop & Start Menu shortcuts");
+                                    ui.add_space(14.0);
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(ui.available_width(), 36.0),
+                                            egui::Button::new(if srv_sel { "● Selected: Server" } else { "Select Server" }),
+                                        )
+                                        .on_hover_text("Install on the cashier/owner PC to control stations, billing, and policies")
+                                        .clicked()
+                                    {
+                                        self.selected_role = AppRole::Server;
+                                    }
+                                });
+                            r_srv.response.on_hover_text("Server mode hosts the SQLite database, UDP discovery beacon, encrypted TCP hub, and Cashier dashboard. Creates Desktop & Start Menu shortcuts.");
+
+                            let r_cli = egui::Frame::none()
+                                .stroke(Stroke::new(if cli_sel { 2.0_f32 } else { 1.0_f32 }, if cli_sel { p.accent } else { p.border }))
+                                .fill(if cli_sel { p.accent.linear_multiply(0.08) } else { p.bg_card })
+                                .rounding(10.0)
+                                .inner_margin(18.0)
+                                .show(&mut cols[1], |ui| {
+                                    ui.set_min_height(210.0);
+                                    ui.label(RichText::new("Client (Customer PC)").size(16.5).strong().color(p.text_primary));
+                                    ui.add_space(8.0);
+                                    ui.label("• Ultra-light Win32 GDI (~8–18 MB, 0% GPU)");
+                                    ui.label("• Offline-resilient monotonic session timer");
+                                    ui.label("• Win10/11 lockdown & dual-hive NoDrives");
+                                    ui.label("• Zero Desktop or Start Menu shortcuts");
+                                    ui.add_space(14.0);
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(ui.available_width(), 36.0),
+                                            egui::Button::new(if cli_sel { "● Selected: Client" } else { "Select Client" }),
+                                        )
+                                        .on_hover_text("Install on each customer gaming PC with stealth service auto-start and no visible shortcuts")
+                                        .clicked()
+                                    {
+                                        self.selected_role = AppRole::Client;
+                                    }
+                                });
+                            r_cli.response.on_hover_text("Client mode runs the kiosk lock screen, minimal fixed timer pill, and Windows restrictions. Never creates Desktop or Start Menu shortcuts.");
+                        });
+                    }
+                    1 => {
+                        egui::Grid::new("wizard_cfg")
+                            .num_columns(2)
+                            .spacing([18.0, 12.0])
+                            .show(ui, |ui| {
+                                ui.label("Install Folder:")
+                                    .on_hover_text("Destination directory where lancafe.exe and its data folder will be installed");
+                                ui.add(egui::TextEdit::singleline(&mut self.install_dir).desired_width(380.0))
+                                    .on_hover_text("Default: C:\\Program Files\\LanCafe");
+                                ui.end_row();
+
+                                ui.label("Cafe Name:")
+                                    .on_hover_text("Displayed on the Server header and Client lock screen");
+                                ui.add(egui::TextEdit::singleline(&mut self.cafe_name).desired_width(280.0))
+                                    .on_hover_text("Enter your internet cafe name");
+                                ui.end_row();
+
+                                if self.selected_role == AppRole::Server {
+                                    ui.label("Admin Username:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.admin_user).desired_width(220.0))
+                                        .on_hover_text("Owner administrator account username");
+                                    ui.end_row();
+
+                                    ui.label("Admin Password:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true).desired_width(220.0))
+                                        .on_hover_text("Minimum 4 characters; stored securely using Argon2id");
+                                    ui.end_row();
+
+                                    ui.label("Default Rate:");
                                     ui.horizontal(|ui| {
-                                        if ui.button("Scan LAN Now").clicked() {
-                                            self.discovered = discover_server(self.udp_port, None, Duration::from_millis(700));
-                                        }
-                                        if let Some(d) = &self.discovered {
-                                            ui.label(RichText::new(format!("Found: {} ({}:{})", d.server_name, d.ip, d.tcp_port)).color(p.prepaid));
+                                        ui.add(egui::DragValue::new(&mut self.minutes_per_peso).range(1..=60).suffix(" min / ₱1"))
+                                            .on_hover_text("Default is 6 min per ₱1 (₱10 = 60 min). Can be changed live anytime.");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "₱10 = {}m  |  61m Open = ₱{}",
+                                                self.minutes_per_peso * 10,
+                                                (61 + self.minutes_per_peso - 1) / self.minutes_per_peso
+                                            ))
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    ui.end_row();
+                                } else {
+                                    ui.label("PC Station Label:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.station_name).desired_width(220.0))
+                                        .on_hover_text("Name displayed on the Server dashboard and Lock Screen (e.g., PC-01)");
+                                    ui.end_row();
+
+                                    ui.label("Offline Admin Password:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true).desired_width(220.0))
+                                        .on_hover_text("Emergency password for Ctrl+Shift+Alt+U Maintenance Mode when Server is offline");
+                                    ui.end_row();
+
+                                    ui.label("Server Connection:");
+                                    ui.vertical(|ui| {
+                                        ui.checkbox(&mut self.manual_ip_enabled, "Specify Server IP:Port manually")
+                                            .on_hover_text("Leave unchecked for automatic zero-config UDP LAN discovery");
+                                        if self.manual_ip_enabled {
+                                            ui.add(egui::TextEdit::singleline(&mut self.manual_server_addr).hint_text("192.168.1.10:49871").desired_width(240.0))
+                                                .on_hover_text("Manual Server address for multi-VLAN networks");
                                         } else {
-                                            ui.label(RichText::new("Auto-discovery ready (UDP 49870)").color(p.text_muted));
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .button("Scan LAN Now")
+                                                    .on_hover_text("Send an instant UDP 49870 probe to test Server discovery")
+                                                    .clicked()
+                                                {
+                                                    self.discovered = discover_server(self.udp_port, None, Duration::from_millis(700));
+                                                }
+                                                if let Some(d) = &self.discovered {
+                                                    ui.label(RichText::new(format!("Found: {} ({}:{})", d.server_name, d.ip, d.tcp_port)).color(p.prepaid));
+                                                } else {
+                                                    ui.label(RichText::new("Auto-discovery enabled (UDP 49870)").color(p.text_muted));
+                                                }
+                                            });
                                         }
                                     });
+                                    ui.end_row();
+
+                                    ui.label("Hide Game Drives:");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.checkbox(&mut self.hide_c, "C:").on_hover_text("Hide OS drive C: in File Explorer");
+                                        ui.checkbox(&mut self.hide_d, "D:").on_hover_text("Hide game drive D: in File Explorer (games still run & update)");
+                                        ui.checkbox(&mut self.hide_e, "E:").on_hover_text("Hide game drive E: in File Explorer (games still run & update)");
+                                        ui.checkbox(&mut self.hide_f, "F:").on_hover_text("Hide drive F:");
+                                        ui.checkbox(&mut self.hide_g, "G:").on_hover_text("Hide drive G:");
+                                        let mask = self.current_drive_mask();
+                                        ui.label(RichText::new(format!("Mask {mask} ({})", format_drive_mask_label(mask))).color(p.text_muted));
+                                    });
+                                    ui.end_row();
                                 }
                             });
-                            ui.end_row();
-
-                            ui.label("Hide Game Drives (NoDrives):");
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.hide_c, "C:");
-                                ui.checkbox(&mut self.hide_d, "D:");
-                                ui.checkbox(&mut self.hide_e, "E:");
-                                ui.checkbox(&mut self.hide_f, "F:");
-                                let mask = self.current_drive_mask();
-                                ui.label(RichText::new(format!("Mask={mask} ({})", format_drive_mask_label(mask))).color(p.text_muted));
-                            });
-                            ui.end_row();
-                        }
-
-                        ui.label("Deployment Mode:");
-                        ui.vertical(|ui| {
-                            ui.checkbox(
-                                &mut self.system_install,
-                                "Configure Windows Firewall (49870/49871) & Auto-Start Service (requires Admin)",
-                            );
-                            let note = if !self.system_install {
-                                "Portable mode: stores all data cleanly in ./data beside lancafe.exe"
-                            } else if is_elevated() {
-                                "Running elevated — ready to register service/firewall rules."
-                            } else {
-                                "Not elevated — uncheck for portable mode or restart lancafe.exe as Administrator."
-                            };
-                            ui.label(RichText::new(note).size(11.5).color(p.text_muted));
-                        });
-                        ui.end_row();
-                    });
-                }
-                _ => {
-                    ui.label(RichText::new("Ready to Launch").size(16.0).strong());
-                    ui.add_space(8.0);
-                    egui::Frame::group(ui.style()).fill(p.bg_card).inner_margin(14.0).show(ui, |ui| {
-                        ui.label(format!("Role: {:?}", self.selected_role));
-                        ui.label(format!("Cafe Name: {}", self.cafe_name));
-                        ui.label(format!("Data Folder: {}", self.paths.root.display()));
-                        ui.label(format!("Ports: UDP {} (Discovery) / TCP {} (Encrypted Control)", self.udp_port, self.tcp_port));
-                        if self.selected_role == AppRole::Server {
-                            ui.label(format!("Default Rate: ₱1 = {} min (₱10 = {} min)", self.minutes_per_peso, self.minutes_per_peso * 10));
-                        } else {
-                            let mask = self.current_drive_mask();
-                            ui.label(format!("Station Label: {}", self.station_name));
-                            ui.label(format!("Hidden Drives: {} (mask {mask})", format_drive_mask_label(mask)));
-                        }
-                        ui.label(format!("Mode: {}", if self.system_install { "System Service + Firewall" } else { "Portable ./data" }));
-                    });
-                }
-            }
-
-            if let Some(msg) = &self.status_msg {
-                ui.add_space(8.0);
-                ui.label(RichText::new(msg).color(p.offline));
-            }
-
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if self.step > 0 && ui.button("← Back").clicked() {
-                        self.step -= 1;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.step < 2 {
-                            if ui.add_sized(Vec2::new(110.0, 32.0), egui::Button::new("Next →")).clicked() {
-                                self.step += 1;
-                            }
-                        } else if ui.add_sized(Vec2::new(150.0, 34.0), egui::Button::new("Save & Launch")).clicked() {
-                            self.finish_setup();
-                        }
-                    });
-                });
-                ui.separator();
+                    _ => {
+                        ui.label(RichText::new("Review Installation Summary").size(16.0).strong());
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(p.bg_card)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(8.0)
+                            .inner_margin(16.0)
+                            .show(ui, |ui| {
+                                ui.label(format!("Role: {}", if self.selected_role == AppRole::Server { "Server (Cashier Console)" } else { "Client (Customer PC)" }));
+                                ui.label(format!("Install Directory: {}", self.install_dir));
+                                ui.label(format!("Cafe Name: {}", self.cafe_name));
+                                ui.label(format!("Firewall Rules: Inbound UDP {} & TCP {} (Private/Domain LAN)", self.udp_port, self.tcp_port));
+                                if self.selected_role == AppRole::Server {
+                                    ui.label(format!("Default Rate: ₱1 = {} min (₱10 = {} min)", self.minutes_per_peso, self.minutes_per_peso * 10));
+                                    ui.label("Auto-Start: LanCafeServer HKLM Run entry");
+                                    ui.label(RichText::new("Shortcuts: Creates Desktop & Start Menu 'LanCafe Server' shortcuts").color(p.prepaid));
+                                } else {
+                                    let mask = self.current_drive_mask();
+                                    ui.label(format!("Station Label: {}", self.station_name));
+                                    ui.label(format!("Hidden Drives (HKLM + HKCU): {} (mask {mask})", format_drive_mask_label(mask)));
+                                    ui.label("Auto-Start: LanCafeClientSvc Windows Service + Single-Instance Mutex");
+                                    ui.label(RichText::new("Shortcuts: None (stealth customer install — zero icons on Desktop/Start Menu)").color(p.member));
+                                }
+                            });
+                    }
+                }
+
+                if let Some(msg) = &self.status_msg {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(msg).color(p.offline).strong());
+                }
             });
         });
 

@@ -9,57 +9,36 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-production
-updated: 2026-12-23
+status: phase-2-v1.1
+updated: 2026-12-24
 ---
 
 # Testing Strategy & Dev Safety
 
-Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network Protocol & LAN Discovery]], [[Windows 10 & 11 Lockdown & Security]], and [[Database Schema]] silently inside the project workspace without ever interrupting the developer's active desktop session.
+Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network Protocol & LAN Discovery]], [[Windows 10 & 11 Lockdown & Security]], [[Installer, Deployment & Operations]], and [[Database Schema]] silently inside the project workspace without touching the developer's desktop or `C:\Program Files`.
 
 > [!danger] Non-Negotiable Dev-Session Safety & Workspace Rules
-> 1. Automated builds, tests, and `--self-test` runs **NEVER** create a topmost full-screen lock overlay, install `WH_KEYBOARD_LL`, touch real `HKCU`/`HKLM` policies, install services/firewall rules, or call `TerminateProcess`/`ExitWindowsEx`.
-> 2. All temp build files (`TEMP`, `TMP`, `CARGO_TARGET_DIR`) and test databases are strictly confined inside `<workspace>\.build_tmp\` and `<workspace>\target\`. Nothing is written to `%TEMP%`, `%APPDATA%`, `%LOCALAPPDATA%`, or `C:\ProgramData`.
-> 3. After `lancafe.exe` passes verification, all temporary build caches, test databases, logs, and scratch files are deleted.
+> 1. Automated builds, tests, and `--self-test` runs **NEVER** trigger lock overlays, `WH_KEYBOARD_LL`, real `HKLM`/`HKCU` edits, real `explorer.exe` restarts, real `C:\Program Files` copies, real shortcuts, or real Firewall/Service changes.
+> 2. All temp build artifacts (`TEMP`, `TMP`, `CARGO_TARGET_DIR`) remain strictly inside `<workspace>\.build_tmp\` and `<workspace>\target\`, and are deleted after verification.
 
-## `LockExecutionMode` & `RegistryBackend` Safety Guards
+## Verification Suites (v1.1)
 
-```rust
-pub enum LockExecutionMode {
-    Live,              // Production Client agent only
-    SimulatedHeadless, // Records actions to in-memory SecurityJournal
-}
-
-pub trait RegistryBackend: Send + Sync {
-    fn get_dword(&self, root: RegRoot, path: &str, name: &str) -> Option<u32>;
-    fn set_dword(&self, root: RegRoot, path: &str, name: &str, val: u32) -> AppResult<()>;
-    fn delete_value(&self, root: RegRoot, path: &str, name: &str) -> AppResult<()>;
-    // ...
-}
-```
-
-`SimulatedHeadless` + `InMemoryRegBackend` are **forced automatically** when:
-- `cfg!(test)` is active
-- `--self-test` CLI flag is passed
-- Environment variable `LANCAFE_DEV_SAFE=1` is set
-
-## Automated Verification Suites
-
-1. **Billing & Feature Unit Tests:**
-   - Default rate `360s` (`₱1 = 6 min`): `0s → ₱0`, `1s → ₱1`, `359s → ₱1`, `360s → ₱1`, `361s → ₱2`, `3600s → ₱10`, `3660s → ₱11`.
-   - Custom rate, rate-snapshot isolation, `cancel_grace_seconds` (`30s`), `min_open_pesos`, Promo Bundles (`3H=₱25`, `5H=₱40`), Voucher batch generation & single-use atomic redemption, Member centavo deduction.
-2. **Database, Transfer, Shift & Recovery Tests:**
-   - SQLite WAL pragmas, all 12 tables, One-Click PC Transfer (`PC-01 → PC-02`), 10-second checkpoint + abrupt reopen brownout recovery (`paused` state with exact preserved counters), Shift Z-Reading reconciliation & CSV export inside workspace scratch folder.
-3. **OS Detection, `NoDrives`, Keyboard Hook & Backup Tests:**
-   - `classify_build(19045) → Win10`, `classify_build(22631 / 26100) → Win11`.
-   - `compute_drive_mask(&['D', 'E']) == 24`, decode round-trip.
-   - `evaluate_key_event()` verifying `Win+Z`, `Win+Tab`, `Ctrl+Win+D`, `Ctrl+Shift+Esc`, `Alt+Tab` locked vs active toggle, and `Ctrl+Shift+Alt+U` Admin chord.
-   - `policy_backup.json` snapshot → apply → restore round-trip on `InMemoryRegBackend`.
-4. **Encrypted Protocol & 5-Client Loopback Integration Test:**
-   - **1 `LanServer` + 5 `SimulatedHeadless` `LanClient`s** on `127.0.0.1` ephemeral ports: UDP discovery, `Ed25519`/`X25519` TOFU handshake, `ChaCha20-Poly1305` frame round-trip, replay rejection, tamper rejection, Prepaid expiry journal (`SessionCleanupExecuted` + `ClipboardCleared`), Open Time `61m → ₱11`, Voucher lock-screen unlock, Member cross-PC balance persistence, Chat round-trip, and Wake-on-LAN packet format.
-5. **Release Binary Self-Test & Dependency Audit:**
-   - `lancafe.exe --self-test` verifies end-to-end loopback + billing + security under `SimulatedHeadless` and asserts own working-set RAM **`< 100 MB`** via `GetProcessMemoryInfo`.
-   - `dumpbin /dependents lancafe.exe` confirms zero third-party runtime DLLs.
+1. **Billing, Clamping & Monotonic Clock Tests:**
+   - Default `₱1 = 6 min` Open Time ceiling rounding (`60m → ₱10`, `61m → ₱11`), custom rates, promo bundles, cancel grace.
+   - `ServerClockSync` monotonic progression verifying wall-clock jumps have zero effect on elapsed/remaining seconds.
+   - 1-click `+ Add` & `− Subtract` clamping cleanly at `0` (never negative).
+2. **Encrypted Offline Session File Tests:**
+   - `PersistedClientSession` `ChaCha20-Poly1305` AEAD save/load round-trip and bit-flip tamper rejection.
+3. **Offline Continuity & Reconnect Reconciliation Integration Test:**
+   - Start Server + Client → start Prepaid session → **stop Server completely** → verify Client stays active & keeps counting monotonically without locking out → restart Server on same DB → verify Client reconnects and **reconciles true elapsed seconds** to Server.
+4. **Hardware-ID Deduplication & `conn_epoch` Test:**
+   - Reconnecting same `hardware_id` / MAC replaces the previous socket cleanly with `stations.len() == 1` (zero duplicate cards) and old socket cleanup never clobbers the newer connection.
+5. **Granular Restrictions & Dual-Hive `HKLM` + `HKCU` Tests:**
+   - Verifies `apply_lockdown_policies` sets both `NoDrives` and `NoViewOnDrive` in **both `HKLM` and `HKCU`** on `InMemoryRegBackend`, honors each individual toggle (`block_task_manager`, `block_control_panel_settings`, `block_regedit_shells`, `hide_game_drives_enabled`), clears stale keys when toggled OFF, and records `SecurityAction::ExplorerShellRefreshed`.
+6. **Simulated Windows Installer Test:**
+   - Runs `perform_windows_install` under `SimulatedHeadless` into `.build_tmp/mock_install` confirming binary copy, `data/config.json` (`installed: true`), and zero writes to `C:\Program Files`.
+7. **Release Build, Self-Test & Footprint Audit:**
+   - `0` placeholders (`TODO`/`FIXME`/`todo!(`/`unimplemented!(`), `0` compiler warnings, `.\lancafe.exe --self-test` exit code `0`, RAM `< 100 MB`, zero leftover `data/` or temp folders, and `BROKEN_LINKS: 0`.
 
 ## Related Notes
 

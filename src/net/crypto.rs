@@ -75,6 +75,7 @@ impl IdentityKey {
         hex::encode(self.public_key_bytes())
     }
 
+    #[allow(dead_code)]
     pub fn terminal_id(&self) -> String {
         let d = digest(&SHA256, &self.public_key_bytes());
         hex::encode(&d.as_ref()[..16])

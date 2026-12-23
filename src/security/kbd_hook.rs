@@ -9,12 +9,14 @@ pub const VK_F4: u32 = 0x73;
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
 pub const VK_U: u32 = 0x55;
+pub const VK_T: u32 = 0x54;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDecision {
     Allow,
     Block,
     TriggerAdminModal,
+    ToggleTimerHud,
 }
 
 /// Pure deterministic keyboard policy evaluator covering both Windows 10 and Windows 11 shortcuts.
@@ -27,11 +29,16 @@ pub fn evaluate_key_event(
     win_down: bool,
     is_locked: bool,
     block_alt_tab_when_active: bool,
+    block_task_manager: bool,
     in_maintenance: bool,
 ) -> KeyDecision {
     // Dedicated Admin Maintenance chord: Ctrl+Shift+Alt+U (works to enter AND exit maintenance)
     if ctrl_down && shift_down && alt_down && vk == VK_U {
         return KeyDecision::TriggerAdminModal;
+    }
+    // Timer pill hide/unhide hotkey: Ctrl+Shift+T (outside lock screen)
+    if !is_locked && ctrl_down && shift_down && !alt_down && vk == VK_T {
+        return KeyDecision::ToggleTimerHud;
     }
     if in_maintenance {
         return KeyDecision::Allow;
@@ -40,10 +47,11 @@ pub fn evaluate_key_event(
     if vk == VK_LWIN || vk == VK_RWIN || win_down {
         return KeyDecision::Block;
     }
-    // Always block Task Manager / Start Menu escapes
+    // Ctrl+Shift+Esc (Task Manager) respects granular toggle
     if ctrl_down && shift_down && vk == VK_ESCAPE {
-        return KeyDecision::Block;
+        return if block_task_manager { KeyDecision::Block } else { KeyDecision::Allow };
     }
+    // Ctrl+Esc (Start Menu)
     if ctrl_down && !alt_down && vk == VK_ESCAPE {
         return KeyDecision::Block;
     }
@@ -59,8 +67,10 @@ pub fn evaluate_key_event(
 pub struct SharedHookState {
     pub is_locked: AtomicBool,
     pub block_alt_tab_when_active: AtomicBool,
+    pub block_task_manager: AtomicBool,
     pub in_maintenance: AtomicBool,
     pub admin_modal_requested: AtomicBool,
+    pub hud_toggle_requested: AtomicBool,
 }
 
 impl Default for SharedHookState {
@@ -68,8 +78,10 @@ impl Default for SharedHookState {
         Self {
             is_locked: AtomicBool::new(true),
             block_alt_tab_when_active: AtomicBool::new(false),
+            block_task_manager: AtomicBool::new(true),
             in_maintenance: AtomicBool::new(false),
             admin_modal_requested: AtomicBool::new(false),
+            hud_toggle_requested: AtomicBool::new(false),
         }
     }
 }
@@ -148,11 +160,16 @@ unsafe extern "system" fn ll_keyboard_proc(
                 win,
                 st.is_locked.load(Ordering::Relaxed),
                 st.block_alt_tab_when_active.load(Ordering::Relaxed),
+                st.block_task_manager.load(Ordering::Relaxed),
                 st.in_maintenance.load(Ordering::Relaxed),
             ) {
                 KeyDecision::Block => return 1,
                 KeyDecision::TriggerAdminModal => {
                     st.admin_modal_requested.store(true, Ordering::Relaxed);
+                    return 1;
+                }
+                KeyDecision::ToggleTimerHud => {
+                    st.hud_toggle_requested.store(true, Ordering::Relaxed);
                     return 1;
                 }
                 KeyDecision::Allow => {}
@@ -168,54 +185,63 @@ mod tests {
 
     #[test]
     fn keyboard_lockdown_matrix() {
-        // Admin chord always triggers modal outside maintenance
+        // Admin chord always triggers modal outside and inside maintenance
         assert_eq!(
-            evaluate_key_event(VK_U, true, true, true, false, true, false, false),
+            evaluate_key_event(VK_U, true, true, true, false, true, false, true, false),
             KeyDecision::TriggerAdminModal
+        );
+        // Ctrl+Shift+T toggles timer HUD when unlocked
+        assert_eq!(
+            evaluate_key_event(VK_T, false, true, true, false, false, false, true, false),
+            KeyDecision::ToggleTimerHud
         );
         // Win key, Win+Z, Win+Tab, Ctrl+Win+D always blocked
         assert_eq!(
-            evaluate_key_event(VK_LWIN, false, false, false, false, false, false, false),
+            evaluate_key_event(VK_LWIN, false, false, false, false, false, false, true, false),
             KeyDecision::Block
         );
         assert_eq!(
-            evaluate_key_event(b'Z' as u32, false, false, false, true, false, false, false),
+            evaluate_key_event(b'Z' as u32, false, false, false, true, false, false, true, false),
             KeyDecision::Block
         );
         assert_eq!(
-            evaluate_key_event(VK_TAB, false, false, false, true, false, false, false),
+            evaluate_key_event(VK_TAB, false, false, false, true, false, false, true, false),
             KeyDecision::Block
         );
         assert_eq!(
-            evaluate_key_event(b'D' as u32, false, true, false, true, false, false, false),
+            evaluate_key_event(b'D' as u32, false, true, false, true, false, false, true, false),
             KeyDecision::Block
         );
-        // Ctrl+Shift+Esc blocked always outside maintenance
+        // Ctrl+Shift+Esc obeys block_task_manager toggle
         assert_eq!(
-            evaluate_key_event(VK_ESCAPE, false, true, true, false, false, false, false),
+            evaluate_key_event(VK_ESCAPE, false, true, true, false, false, false, true, false),
             KeyDecision::Block
+        );
+        assert_eq!(
+            evaluate_key_event(VK_ESCAPE, false, true, true, false, false, false, false, false),
+            KeyDecision::Allow
         );
         // Alt+Tab blocked when locked, allowed when active if toggle is false
         assert_eq!(
-            evaluate_key_event(VK_TAB, true, false, false, false, true, false, false),
+            evaluate_key_event(VK_TAB, true, false, false, false, true, false, true, false),
             KeyDecision::Block
         );
         assert_eq!(
-            evaluate_key_event(VK_TAB, true, false, false, false, false, false, false),
+            evaluate_key_event(VK_TAB, true, false, false, false, false, false, true, false),
             KeyDecision::Allow
         );
         // Alt+Tab blocked when active if toggle is true
         assert_eq!(
-            evaluate_key_event(VK_TAB, true, false, false, false, false, true, false),
+            evaluate_key_event(VK_TAB, true, false, false, false, false, true, true, false),
             KeyDecision::Block
         );
         // Maintenance allows normal OS shortcuts, but chord still toggles exit
         assert_eq!(
-            evaluate_key_event(VK_LWIN, false, false, false, false, true, true, true),
+            evaluate_key_event(VK_LWIN, false, false, false, false, true, true, true, true),
             KeyDecision::Allow
         );
         assert_eq!(
-            evaluate_key_event(VK_U, true, true, true, false, false, false, true),
+            evaluate_key_event(VK_U, true, true, true, false, false, false, true, true),
             KeyDecision::TriggerAdminModal
         );
     }

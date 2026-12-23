@@ -10,7 +10,7 @@ mod service;
 mod ui_client;
 mod ui_server;
 
-use config::{AppConfig, AppRole, DataPaths};
+use config::{acquire_client_single_instance, AppConfig, AppRole, DataPaths};
 use db::Database;
 use net::client::{current_process_ram_mb, LanClient};
 use net::protocol::StopReason;
@@ -28,6 +28,17 @@ fn attach_parent_console_if_present() {
     }
 }
 
+fn resolve_installed_data_paths(fallback: &DataPaths) -> DataPaths {
+    let cfg = fallback.load_config();
+    if cfg.installed && !cfg.install_dir.trim().is_empty() {
+        let p = DataPaths::from_root(PathBuf::from(&cfg.install_dir).join("data"));
+        if p.config_file.exists() {
+            return p;
+        }
+    }
+    fallback.clone()
+}
+
 fn enable_dpi_awareness() {
     unsafe {
         use windows_sys::Win32::UI::HiDpi::{
@@ -42,12 +53,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     let mut data_dir_override: Option<PathBuf> = None;
+    let mut apply_install_spec: Option<PathBuf> = None;
     let mut mode_flag: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--data-dir" if i + 1 < args.len() => {
                 data_dir_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
+            "--apply-install" if i + 1 < args.len() => {
+                apply_install_spec = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
                 continue;
             }
@@ -58,6 +75,24 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(spec_path) = apply_install_spec {
+        let exec_mode = LockExecutionMode::resolve(false);
+        let res = (|| -> Result<(), String> {
+            let txt = std::fs::read_to_string(&spec_path).map_err(|e| e.to_string())?;
+            let spec: service::installer::InstallSpec =
+                serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+            let _ = service::installer::perform_windows_install(exec_mode, &spec)
+                .map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&spec_path);
+            Ok(())
+        })();
+        if let Err(e) = res {
+            eprintln!("Install failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     if matches!(mode_flag, Some("--self-test" | "--help" | "--version" | "--uninstall")) {
@@ -122,12 +157,18 @@ fn main() {
         Some("--setup") => {
             match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
                 WizardOutcome::LaunchServer => {
-                    cfg = paths.load_config();
-                    let _ = ui_server::run_server_gui(cfg, paths);
+                    let target_paths = resolve_installed_data_paths(&paths);
+                    cfg = target_paths.load_config();
+                    let _ = ui_server::run_server_gui(cfg, target_paths);
                 }
                 WizardOutcome::LaunchClient => {
-                    cfg = paths.load_config();
-                    let _ = ui_client::run_client_ui(cfg, paths, exec_mode);
+                    let _guard = match acquire_client_single_instance(exec_mode) {
+                        Some(g) => g,
+                        None => return,
+                    };
+                    let target_paths = resolve_installed_data_paths(&paths);
+                    cfg = target_paths.load_config();
+                    let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
                 }
                 WizardOutcome::Running => {}
             }
@@ -139,6 +180,11 @@ fn main() {
             let _ = ui_server::run_server_gui(cfg, paths);
         }
         Some("--client" | "--client-agent") => {
+            // Strict single-instance mutex prevents duplicates after Sign-Out / Sign-In
+            let _guard = match acquire_client_single_instance(exec_mode) {
+                Some(g) => g,
+                None => return,
+            };
             if cfg.role == AppRole::Unconfigured {
                 cfg.role = AppRole::Client;
             }
@@ -149,17 +195,27 @@ fn main() {
                 let _ = ui_server::run_server_gui(cfg, paths);
             }
             AppRole::Client => {
+                let _guard = match acquire_client_single_instance(exec_mode) {
+                    Some(g) => g,
+                    None => return,
+                };
                 let _ = ui_client::run_client_ui(cfg, paths, exec_mode);
             }
             AppRole::Unconfigured => {
                 match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
                     WizardOutcome::LaunchServer => {
-                        cfg = paths.load_config();
-                        let _ = ui_server::run_server_gui(cfg, paths);
+                        let target_paths = resolve_installed_data_paths(&paths);
+                        cfg = target_paths.load_config();
+                        let _ = ui_server::run_server_gui(cfg, target_paths);
                     }
                     WizardOutcome::LaunchClient => {
-                        cfg = paths.load_config();
-                        let _ = ui_client::run_client_ui(cfg, paths, exec_mode);
+                        let _guard = match acquire_client_single_instance(exec_mode) {
+                            Some(g) => g,
+                            None => return,
+                        };
+                        let target_paths = resolve_installed_data_paths(&paths);
+                        cfg = target_paths.load_config();
+                        let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
                     }
                     WizardOutcome::Running => {}
                 }
@@ -174,7 +230,7 @@ fn run_self_test(paths: &DataPaths) -> Result<(), String> {
     use billing::{open_time_billable_pesos, prepaid_seconds_for_pesos};
     use security::kbd_hook::{evaluate_key_event, KeyDecision, VK_LWIN, VK_TAB, VK_U};
     use security::os_detect::classify_build;
-    use security::policies::{apply_lockdown_policies, compute_drive_mask, restore_lockdown_policies};
+    use security::policies::{apply_lockdown_policies, compute_drive_mask, restore_lockdown_policies, RestrictionConfig};
     use security::{InMemoryRegBackend, RegRoot, RegValue, RegistryBackend};
 
     let root_existed = paths.root.exists();
@@ -200,20 +256,22 @@ fn run_self_test(paths: &DataPaths) -> Result<(), String> {
         if compute_drive_mask(&['D', 'E']) != 24 {
             return Err("NoDrives D:+E: mask must be 24".into());
         }
-        if evaluate_key_event(VK_LWIN, false, false, false, false, false, false, false) != KeyDecision::Block {
+        if evaluate_key_event(VK_LWIN, false, false, false, false, false, false, true, false) != KeyDecision::Block {
             return Err("Win key must be blocked".into());
         }
-        if evaluate_key_event(VK_TAB, true, false, false, false, true, false, false) != KeyDecision::Block {
+        if evaluate_key_event(VK_TAB, true, false, false, false, true, false, true, false) != KeyDecision::Block {
             return Err("Alt+Tab must be blocked while locked".into());
         }
-        if evaluate_key_event(VK_U, true, true, true, false, true, false, false) != KeyDecision::TriggerAdminModal {
+        if evaluate_key_event(VK_U, true, true, true, false, true, false, true, false) != KeyDecision::TriggerAdminModal {
             return Err("Ctrl+Shift+Alt+U must trigger Admin modal".into());
         }
         let reg = InMemoryRegBackend::new();
         let j = SecurityJournal::new();
-        let snap = apply_lockdown_policies(&reg, None, 24, tier, &j).map_err(|e| e.to_string())?;
-        if reg.get_value(RegRoot::Hkcu, security::policies::POL_EXPLORER, "NoDrives") != Some(RegValue::Dword(24)) {
-            return Err("NoDrives policy was not written".into());
+        let snap = apply_lockdown_policies(&reg, None, RestrictionConfig::default(), tier, &j).map_err(|e| e.to_string())?;
+        if reg.get_value(RegRoot::Hkcu, security::policies::POL_EXPLORER, "NoDrives") != Some(RegValue::Dword(24))
+            || reg.get_value(RegRoot::Hklm, security::policies::POL_EXPLORER, "NoViewOnDrive") != Some(RegValue::Dword(24))
+        {
+            return Err("Dual-hive NoDrives / NoViewOnDrive policy was not written".into());
         }
         restore_lockdown_policies(&reg, &snap, &j).map_err(|e| e.to_string())?;
 
@@ -340,12 +398,13 @@ mod integration_tests {
                 tcp_port: server.tcp_port,
                 ..AppConfig::default()
             };
-            let c = LanClient::start(
+            let c = LanClient::start_with_hw_salt(
                 cfg,
                 cp,
                 LockExecutionMode::SimulatedHeadless,
                 Some(Ipv4Addr::LOCALHOST),
                 SecurityJournal::new(),
+                Some(format!("five-cli-{idx}")),
             )
             .unwrap();
             clients.push(c);
@@ -432,6 +491,101 @@ mod integration_tests {
         }
         server.stop();
 
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn offline_continuity_reconnect_reconcile_and_hwid_dedup() {
+        let scratch = test_scratch_dir("offline_reconcile");
+        let srv_paths = DataPaths::from_root(scratch.join("srv"));
+        let cli_paths = DataPaths::from_root(scratch.join("cli"));
+
+        let db1 = Database::open(&srv_paths.db_file).unwrap();
+        let server1 = LanServer::start(db1.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "CafeReconcile".into()).unwrap();
+        let fixed_udp = server1.udp_port;
+        let fixed_tcp = server1.tcp_port;
+
+        let cli_cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-OFFLINE".into(),
+            udp_port: fixed_udp,
+            tcp_port: fixed_tcp,
+            manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+            ..AppConfig::default()
+        };
+        let client = LanClient::start_with_hw_salt(
+            cli_cfg.clone(),
+            cli_paths.clone(),
+            LockExecutionMode::SimulatedHeadless,
+            Some(Ipv4Addr::LOCALHOST),
+            SecurityJournal::new(),
+            Some("hwid-pc-offline".into()),
+        )
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..60 {
+            if client.connected.load(std::sync::atomic::Ordering::Relaxed)
+                && !server1.list_stations_snapshot().is_empty()
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected);
+        let tid = server1.list_stations_snapshot()[0].id.clone();
+
+        // Start 60-min Prepaid session and verify 1-click + Add / - Subtract clamping
+        server1.start_prepaid(&tid, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+        server1.adjust_session_time(&tid, 300, 100).unwrap(); // +5 min -> 3900
+        assert_eq!(server1.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds, 3900);
+        server1.adjust_session_time(&tid, -600, -200).unwrap(); // -10 min -> 3300
+        assert_eq!(server1.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds, 3300);
+
+        // Wait until client receives session start & adjustment
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Stop Server completely -> simulate Server crash / restart
+        server1.stop();
+        drop(server1);
+        drop(db1);
+
+        // Client MUST stay active and keep counting monotonically while offline!
+        let elapsed_before = client.state.lock().elapsed_seconds;
+        std::thread::sleep(Duration::from_millis(2200));
+        let elapsed_after = client.state.lock().elapsed_seconds;
+        assert!(client.state.lock().active, "Client must NOT lock out when Server goes offline");
+        assert!(elapsed_after > elapsed_before, "Client timer must keep ticking monotonically offline");
+
+        // Restart Server on SAME DB & port
+        let db2 = Database::open(&srv_paths.db_file).unwrap();
+        let server2 = LanServer::start(db2, srv_paths.clone(), "127.0.0.1", 0, fixed_tcp, "CafeReconcile".into()).unwrap();
+
+        let mut reconciled = false;
+        for _ in 0..80 {
+            let snaps = server2.list_stations_snapshot();
+            if snaps.len() == 1 && snaps[0].connected {
+                if let Some(s) = &snaps[0].session {
+                    if s.elapsed_seconds >= elapsed_after && !s.paused {
+                        reconciled = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(reconciled, "Server must rebind existing PC card (no duplicate) and reconcile true elapsed time");
+        assert_eq!(server2.list_stations_snapshot().len(), 1);
+
+        // Deducting more time than remaining clamps cleanly to 0 and ends session
+        server2.adjust_session_time(&tid, -99_999, -99_999).unwrap();
+        assert!(server2.list_stations_snapshot()[0].session.is_none());
+
+        client.stop();
+        server2.stop();
+        drop(client);
+        drop(server2);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

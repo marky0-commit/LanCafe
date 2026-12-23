@@ -1,3 +1,4 @@
+use crate::security::policies::RestrictionConfig;
 use crate::security::LockExecutionMode;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,8 +6,22 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-pub const FORBIDDEN_PROCESS_NAMES: &[&str] = &[
+pub const TASK_MGR_NAMES: &[&str] = &[
     "taskmgr.exe",
+    "procexp.exe",
+    "procexp64.exe",
+    "processhacker.exe",
+    "systeminformer.exe",
+];
+
+pub const SETTINGS_NAMES: &[&str] = &[
+    "systemsettings.exe",
+    "control.exe",
+    "msconfig.exe",
+    "netplwiz.exe",
+];
+
+pub const REGEDIT_SHELL_NAMES: &[&str] = &[
     "regedit.exe",
     "regedt32.exe",
     "cmd.exe",
@@ -15,23 +30,28 @@ pub const FORBIDDEN_PROCESS_NAMES: &[&str] = &[
     "wt.exe",
     "windowsterminal.exe",
     "openconsole.exe",
-    "systemsettings.exe",
-    "control.exe",
     "mmc.exe",
-    "msconfig.exe",
-    "netplwiz.exe",
-    "procexp.exe",
-    "procexp64.exe",
-    "processhacker.exe",
-    "systeminformer.exe",
 ];
 
-pub fn is_forbidden_process(exe_name: &str, allowlist: &HashSet<String>) -> bool {
+pub fn is_forbidden_process_for_cfg(
+    exe_name: &str,
+    cfg: &RestrictionConfig,
+    allowlist: &HashSet<String>,
+) -> bool {
     let lower = exe_name.to_ascii_lowercase();
     if allowlist.contains(&lower) {
         return false;
     }
-    FORBIDDEN_PROCESS_NAMES.contains(&lower.as_str())
+    if cfg.block_task_manager && TASK_MGR_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    if cfg.block_control_panel_settings && SETTINGS_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    if cfg.block_regedit_shells && REGEDIT_SHELL_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    false
 }
 
 pub fn parse_allowlist_csv(csv: &str) -> HashSet<String> {
@@ -45,6 +65,7 @@ pub fn parse_allowlist_csv(csv: &str) -> HashSet<String> {
 pub fn spawn_process_watchdog(
     exec_mode: LockExecutionMode,
     in_maintenance: Arc<AtomicBool>,
+    restrictions: Arc<parking_lot::Mutex<RestrictionConfig>>,
     allowlist_csv: Arc<parking_lot::Mutex<String>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -59,13 +80,14 @@ pub fn spawn_process_watchdog(
                 if in_maintenance.load(Ordering::Relaxed) {
                     continue;
                 }
+                let cfg = *restrictions.lock();
                 let allow = parse_allowlist_csv(&allowlist_csv.lock());
-                enforce_forbidden_once(&allow);
+                enforce_forbidden_once(&cfg, &allow);
             }
         });
 }
 
-fn enforce_forbidden_once(allowlist: &HashSet<String>) {
+fn enforce_forbidden_once(cfg: &RestrictionConfig, allowlist: &HashSet<String>) {
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -88,7 +110,7 @@ fn enforce_forbidden_once(allowlist: &HashSet<String>) {
                 if pe.th32ProcessID != self_pid && pe.th32ProcessID > 4 {
                     let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                    if is_forbidden_process(&name, allowlist) {
+                    if is_forbidden_process_for_cfg(&name, cfg, allowlist) {
                         let h = OpenProcess(PROCESS_TERMINATE, 0, pe.th32ProcessID);
                         if !h.is_null() {
                             let _ = TerminateProcess(h, 1);
@@ -102,5 +124,28 @@ fn enforce_forbidden_once(allowlist: &HashSet<String>) {
             }
         }
         let _ = CloseHandle(snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_respects_granular_toggles() {
+        let allow = HashSet::new();
+        let mut cfg = RestrictionConfig::default();
+        assert!(is_forbidden_process_for_cfg("Taskmgr.exe", &cfg, &allow));
+        assert!(is_forbidden_process_for_cfg("wt.exe", &cfg, &allow));
+        assert!(is_forbidden_process_for_cfg("SystemSettings.exe", &cfg, &allow));
+
+        cfg.block_task_manager = false;
+        assert!(!is_forbidden_process_for_cfg("Taskmgr.exe", &cfg, &allow));
+        assert!(is_forbidden_process_for_cfg("wt.exe", &cfg, &allow));
+
+        cfg.block_regedit_shells = false;
+        assert!(!is_forbidden_process_for_cfg("cmd.exe", &cfg, &allow));
+        assert!(!is_forbidden_process_for_cfg("wt.exe", &cfg, &allow));
+        assert!(!is_forbidden_process_for_cfg("regedit.exe", &cfg, &allow));
     }
 }

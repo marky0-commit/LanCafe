@@ -1,15 +1,50 @@
 use crate::error::AppResult;
 use crate::security::backup::PolicyBackupSnapshot;
 use crate::security::os_detect::WindowsTier;
-use crate::security::{RegRoot, RegValue, RegistryBackend, SecurityAction, SecurityJournal};
+use crate::security::{
+    LockExecutionMode, RegRoot, RegValue, RegistryBackend, SecurityAction, SecurityJournal,
+};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const POL_SYSTEM: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
 pub const POL_EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 pub const POL_DISALLOW_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun";
+const MAX_DISALLOW_SLOTS: usize = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestrictionConfig {
+    pub block_task_manager: bool,
+    pub block_control_panel_settings: bool,
+    pub block_regedit_shells: bool,
+    pub hide_game_drives_enabled: bool,
+    pub hidden_drives_mask: u32,
+}
+
+impl Default for RestrictionConfig {
+    fn default() -> Self {
+        Self {
+            block_task_manager: true,
+            block_control_panel_settings: true,
+            block_regedit_shells: true,
+            hide_game_drives_enabled: true,
+            hidden_drives_mask: 24, // D: + E:
+        }
+    }
+}
+
+impl RestrictionConfig {
+    pub fn effective_drives_mask(&self) -> u32 {
+        if self.hide_game_drives_enabled {
+            self.hidden_drives_mask
+        } else {
+            0
+        }
+    }
+}
 
 /// Computes Explorer `NoDrives` / `NoViewOnDrive` bitmask: sum(2^(letter - 'A')).
-/// Example: D: (8) + E: (16) = 24.
+/// Example: D: (8) + E: (16) = 24, C: (4) + D: (8) + E: (16) = 28.
 pub fn compute_drive_mask(letters: &[char]) -> u32 {
     let mut mask = 0u32;
     for ch in letters {
@@ -41,41 +76,62 @@ pub fn format_drive_mask_label(mask: u32) -> String {
     }
 }
 
-pub fn blocked_executables_for_tier(tier: WindowsTier) -> Vec<&'static str> {
-    let mut list = vec![
-        "Taskmgr.exe",
-        "regedit.exe",
-        "regedt32.exe",
-        "cmd.exe",
-        "powershell.exe",
-        "pwsh.exe",
-        "SystemSettings.exe",
-        "control.exe",
-        "mmc.exe",
-        "msconfig.exe",
-        "netplwiz.exe",
-        "procexp.exe",
-        "procexp64.exe",
-        "ProcessHacker.exe",
-        "SystemInformer.exe",
-    ];
-    if tier == WindowsTier::Windows11 {
-        list.push("wt.exe");
-        list.push("WindowsTerminal.exe");
-        list.push("OpenConsole.exe");
-    } else {
-        // Also block Windows Terminal if installed on Windows 10
-        list.push("wt.exe");
-        list.push("WindowsTerminal.exe");
+pub fn blocked_executables_for_config(cfg: &RestrictionConfig, tier: WindowsTier) -> Vec<&'static str> {
+    let mut list = Vec::new();
+    if cfg.block_task_manager {
+        list.extend_from_slice(&[
+            "Taskmgr.exe",
+            "procexp.exe",
+            "procexp64.exe",
+            "ProcessHacker.exe",
+            "SystemInformer.exe",
+        ]);
+    }
+    if cfg.block_control_panel_settings {
+        list.extend_from_slice(&[
+            "SystemSettings.exe",
+            "control.exe",
+            "msconfig.exe",
+            "netplwiz.exe",
+        ]);
+    }
+    if cfg.block_regedit_shells {
+        list.extend_from_slice(&[
+            "regedit.exe",
+            "regedt32.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "mmc.exe",
+            "wt.exe",
+            "WindowsTerminal.exe",
+        ]);
+        if tier == WindowsTier::Windows11 {
+            list.push("OpenConsole.exe");
+        }
     }
     list
 }
 
-/// Captures prior registry values to `backup_path` (first run) and applies kiosk lockdown + NoDrives.
+fn set_or_delete_dword(
+    backend: &dyn RegistryBackend,
+    root: RegRoot,
+    path: &str,
+    name: &str,
+    value: Option<u32>,
+) {
+    let _ = match value {
+        Some(v) => backend.set_value(root, path, name, &RegValue::Dword(v)),
+        None => backend.delete_value(root, path, name),
+    };
+}
+
+/// Applies granular kiosk policies to **both `HKLM` and `HKCU`** (gracefully tolerating HKLM access denied
+/// when running un-elevated, while succeeding fully when elevated/Service or on `InMemoryRegBackend`).
 pub fn apply_lockdown_policies(
     backend: &dyn RegistryBackend,
     backup_path: Option<&Path>,
-    hidden_drives_mask: u32,
+    cfg: RestrictionConfig,
     tier: WindowsTier,
     journal: &SecurityJournal,
 ) -> AppResult<PolicyBackupSnapshot> {
@@ -83,46 +139,62 @@ pub fn apply_lockdown_policies(
         .and_then(PolicyBackupSnapshot::load)
         .unwrap_or_default();
 
-    let system_dwords = [
-        ("DisableTaskMgr", 1u32),
-        ("DisableLockWorkstation", 1u32),
-        ("DisableChangePassword", 1u32),
-        ("DisableRegistryTools", 1u32),
-    ];
-    for (name, val) in system_dwords {
-        snapshot.capture_if_missing(backend, RegRoot::Hkcu, POL_SYSTEM, name);
-        backend.set_value(RegRoot::Hkcu, POL_SYSTEM, name, &RegValue::Dword(val))?;
-    }
+    let eff_mask = cfg.effective_drives_mask();
+    let blocked = blocked_executables_for_config(&cfg, tier);
+    let disallow_on = !blocked.is_empty();
 
-    let explorer_dwords = [
-        ("NoLogoff", 1u32),
-        ("NoClose", 1u32),
-        ("NoControlPanel", 1u32),
-        ("NoWinKeys", 1u32),
-        ("DisallowRun", 1u32),
-        ("NoDrives", hidden_drives_mask),
-        ("NoViewOnDrive", hidden_drives_mask),
-    ];
-    for (name, val) in explorer_dwords {
-        snapshot.capture_if_missing(backend, RegRoot::Hkcu, POL_EXPLORER, name);
-        backend.set_value(RegRoot::Hkcu, POL_EXPLORER, name, &RegValue::Dword(val))?;
-    }
+    for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+        // System policies
+        let system_entries = [
+            ("DisableTaskMgr", if cfg.block_task_manager { Some(1) } else { None }),
+            ("DisableRegistryTools", if cfg.block_regedit_shells { Some(1) } else { None }),
+            ("DisableLockWorkstation", Some(1)),
+            ("DisableChangePassword", Some(1)),
+        ];
+        for (name, val) in system_entries {
+            snapshot.capture_if_missing(backend, root, POL_SYSTEM, name);
+            set_or_delete_dword(backend, root, POL_SYSTEM, name, val);
+        }
 
-    for (idx, exe) in blocked_executables_for_tier(tier).into_iter().enumerate() {
-        let key_name = (idx + 1).to_string();
-        snapshot.capture_if_missing(backend, RegRoot::Hkcu, POL_DISALLOW_RUN, &key_name);
-        backend.set_value(
-            RegRoot::Hkcu,
-            POL_DISALLOW_RUN,
-            &key_name,
-            &RegValue::String(exe.to_string()),
-        )?;
+        // Explorer policies including dual-hive NoDrives + NoViewOnDrive
+        let drive_val = if eff_mask > 0 { Some(eff_mask) } else { None };
+        let explorer_entries = [
+            ("NoLogoff", Some(1)),
+            ("NoClose", Some(1)),
+            ("NoControlPanel", if cfg.block_control_panel_settings { Some(1) } else { None }),
+            ("NoWinKeys", Some(1)),
+            ("DisallowRun", if disallow_on { Some(1) } else { None }),
+            ("NoDrives", drive_val),
+            ("NoViewOnDrive", drive_val),
+        ];
+        for (name, val) in explorer_entries {
+            snapshot.capture_if_missing(backend, root, POL_EXPLORER, name);
+            set_or_delete_dword(backend, root, POL_EXPLORER, name, val);
+        }
+
+        // DisallowRun executable slots (clear stale slots when toggles are switched OFF)
+        for slot in 1..=MAX_DISALLOW_SLOTS {
+            let key_name = slot.to_string();
+            snapshot.capture_if_missing(backend, root, POL_DISALLOW_RUN, &key_name);
+            if let Some(exe) = blocked.get(slot - 1) {
+                let _ = backend.set_value(
+                    root,
+                    POL_DISALLOW_RUN,
+                    &key_name,
+                    &RegValue::String((*exe).to_string()),
+                );
+            } else {
+                let _ = backend.delete_value(root, POL_DISALLOW_RUN, &key_name);
+            }
+        }
     }
 
     if let Some(p) = backup_path {
         let _ = snapshot.save(p);
     }
-    journal.record(SecurityAction::PoliciesApplied { hidden_drives_mask });
+    journal.record(SecurityAction::PoliciesApplied {
+        hidden_drives_mask: eff_mask,
+    });
     Ok(snapshot)
 }
 
@@ -131,9 +203,163 @@ pub fn restore_lockdown_policies(
     snapshot: &PolicyBackupSnapshot,
     journal: &SecurityJournal,
 ) -> AppResult<()> {
-    snapshot.restore_all(backend)?;
+    // Ignore individual HKLM errors when restoring un-elevated
+    for entry in &snapshot.entries {
+        let _ = match &entry.prior_value {
+            Some(val) => backend.set_value(entry.root, &entry.path, &entry.name, val),
+            None => backend.delete_value(entry.root, &entry.path, &entry.name),
+        };
+    }
     journal.record(SecurityAction::PoliciesRestored);
     Ok(())
+}
+
+/// Immediately notifies Windows Shell & File Explorer to reload `NoDrives` / `NoViewOnDrive`
+/// and Explorer policies without requiring a reboot. Strictly no-op in `SimulatedHeadless`.
+pub fn refresh_explorer_shell(
+    exec_mode: LockExecutionMode,
+    restart_explorer_for_drives: bool,
+    journal: &SecurityJournal,
+) {
+    journal.record(SecurityAction::ExplorerShellRefreshed);
+    if !exec_mode.is_live() {
+        return;
+    }
+
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+
+        for topic in ["Policy", "ShellState"] {
+            let w: Vec<u16> = OsStr::new(topic).encode_wide().chain(std::iter::once(0)).collect();
+            let mut result: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                w.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut result,
+            );
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+
+        if restart_explorer_for_drives {
+            // Close open File Explorer windows first
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+                Some(close_explorer_folder_windows),
+                0,
+            );
+            restart_current_session_explorer();
+        }
+    }
+}
+
+unsafe extern "system" fn close_explorer_folder_windows(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    _lparam: isize,
+) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, PostMessageW, WM_CLOSE};
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    if n > 0 {
+        let name = String::from_utf16_lossy(&cls[..n as usize]);
+        if name == "CabinetWClass" || name == "ExploreWClass" {
+            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+unsafe fn restart_current_session_explorer() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    };
+
+    let mut self_session: u32 = 0;
+    let _ = windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+        GetCurrentProcessId(),
+        &mut self_session,
+    );
+
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    let mut killed_any = false;
+    if snap != INVALID_HANDLE_VALUE {
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let mut sid = u32::MAX;
+                if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                    pe.th32ProcessID,
+                    &mut sid,
+                ) != 0
+                    && sid == self_session
+                {
+                    let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                    if name.eq_ignore_ascii_case("explorer.exe") {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, pe.th32ProcessID);
+                        if !h.is_null() {
+                            let _ = TerminateProcess(h, 0);
+                            let _ = CloseHandle(h);
+                            killed_any = true;
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    if killed_any {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Ensure explorer.exe is back up if Winlogon did not auto-respawn it
+        let mut alive = false;
+        let snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap2 != INVALID_HANDLE_VALUE {
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap2, &mut pe) != 0 {
+                loop {
+                    let mut sid = u32::MAX;
+                    if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                        pe.th32ProcessID,
+                        &mut sid,
+                    ) != 0
+                        && sid == self_session
+                    {
+                        let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                        let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                        if name.eq_ignore_ascii_case("explorer.exe") {
+                            alive = true;
+                            break;
+                        }
+                    }
+                    if Process32NextW(snap2, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap2);
+        }
+        if !alive {
+            let _ = std::process::Command::new("explorer.exe").spawn();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,43 +378,48 @@ mod tests {
     }
 
     #[test]
-    fn backup_apply_restore_idempotent_on_in_memory_backend() {
+    fn dual_hive_hklm_hkcu_granular_toggles_and_restore() {
         let reg = InMemoryRegBackend::new();
         let journal = SecurityJournal::new();
-        // Simulate pre-existing user preference
         reg.set_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives", &RegValue::Dword(0))
             .unwrap();
 
-        let snap = apply_lockdown_policies(&reg, None, 24, WindowsTier::Windows11, &journal).unwrap();
-        assert_eq!(
-            reg.get_value(RegRoot::Hkcu, POL_SYSTEM, "DisableTaskMgr"),
-            Some(RegValue::Dword(1))
-        );
-        assert_eq!(
-            reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives"),
-            Some(RegValue::Dword(24))
-        );
-        assert_eq!(
-            reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoViewOnDrive"),
-            Some(RegValue::Dword(24))
-        );
-        assert_eq!(
-            reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoControlPanel"),
-            Some(RegValue::Dword(1))
-        );
-        // Win11 includes wt.exe
-        let has_wt = (1..=30).any(|i| {
-            reg.get_value(RegRoot::Hkcu, POL_DISALLOW_RUN, &i.to_string())
-                == Some(RegValue::String("wt.exe".to_string()))
-        });
-        assert!(has_wt);
+        let cfg_all = RestrictionConfig::default();
+        let snap = apply_lockdown_policies(&reg, None, cfg_all, WindowsTier::Windows11, &journal).unwrap();
 
-        // Restore must revert pre-existing keys and delete newly added ones
+        // Both HKCU and HKLM must receive NoDrives and NoViewOnDrive = 24
+        for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableTaskMgr"), Some(RegValue::Dword(1)));
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableRegistryTools"), Some(RegValue::Dword(1)));
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoControlPanel"), Some(RegValue::Dword(1)));
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoDrives"), Some(RegValue::Dword(24)));
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoViewOnDrive"), Some(RegValue::Dword(24)));
+        }
+
+        // Toggle TaskMgr & Hide Game Drives OFF -> clears both HKLM & HKCU
+        let cfg_partial = RestrictionConfig {
+            block_task_manager: false,
+            block_control_panel_settings: true,
+            block_regedit_shells: false,
+            hide_game_drives_enabled: false,
+            hidden_drives_mask: 24,
+        };
+        let _ = apply_lockdown_policies(&reg, None, cfg_partial, WindowsTier::Windows11, &journal).unwrap();
+        for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableTaskMgr"), None);
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableRegistryTools"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoDrives"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoViewOnDrive"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoControlPanel"), Some(RegValue::Dword(1)));
+        }
+
+        refresh_explorer_shell(LockExecutionMode::SimulatedHeadless, true, &journal);
+        assert!(journal.snapshot().contains(&SecurityAction::ExplorerShellRefreshed));
+
+        // Restore reverts original snapshot
         restore_lockdown_policies(&reg, &snap, &journal).unwrap();
         assert_eq!(reg.get_value(RegRoot::Hkcu, POL_SYSTEM, "DisableTaskMgr"), None);
-        assert_eq!(
-            reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives"),
-            Some(RegValue::Dword(0))
-        );
+        assert_eq!(reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives"), Some(RegValue::Dword(0)));
+        assert_eq!(reg.get_value(RegRoot::Hklm, POL_EXPLORER, "NoDrives"), None);
     }
 }

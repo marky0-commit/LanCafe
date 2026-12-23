@@ -1,4 +1,8 @@
-use crate::config::{detect_primary_mac, now_utc_ms, verify_password, AppConfig, DataPaths, LastServerCache};
+use crate::config::{
+    clear_encrypted_session_state, compute_hardware_id, detect_primary_mac,
+    load_encrypted_session_state, monotonic_ms, save_encrypted_session_state, verify_password,
+    AppConfig, DataPaths, LastServerCache, PersistedClientSession, ServerClockSync,
+};
 use crate::error::{AppError, AppResult};
 use crate::net::crypto::{
     build_handshake_transcript, read_plain_frame, verify_ed25519, write_plain_frame, EphemeralDh,
@@ -6,7 +10,8 @@ use crate::net::crypto::{
 };
 use crate::net::discovery::discover_server;
 use crate::net::protocol::{
-    ClientAuthProof, ClientHello, ClientPolicyPayload, ServerWelcome, StopReason, WireMessage,
+    ClientAuthProof, ClientHello, ClientPolicyPayload, ClientSessionReport, ServerWelcome,
+    StopReason, WireMessage,
 };
 use crate::net::PROTO_VERSION;
 use crate::security::cleanup::execute_session_end_cleanup;
@@ -18,7 +23,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum ClientUiEvent {
@@ -36,6 +41,7 @@ pub struct ClientSessionSnapshot {
     pub active: bool,
     pub session_id: Option<String>,
     pub mode: String,
+    pub user_id: Option<i64>,
     pub display_user: String,
     pub allocated_seconds: i64,
     pub elapsed_seconds: i64,
@@ -43,13 +49,50 @@ pub struct ClientSessionSnapshot {
     pub min_open_pesos: i64,
     pub paused: bool,
     pub in_maintenance: bool,
-    pub disconnect_locked: bool,
+    pub completed_offline: bool,
+    pub warned_5m: bool,
+    pub warned_1m: bool,
     pub last_stop_reason: Option<StopReason>,
 }
 
 impl ClientSessionSnapshot {
     pub fn remaining_seconds(&self) -> i64 {
         (self.allocated_seconds - self.elapsed_seconds).max(0)
+    }
+
+    pub fn to_report(&self) -> Option<ClientSessionReport> {
+        let sid = self.session_id.clone()?;
+        Some(ClientSessionReport {
+            session_id: sid,
+            mode: self.mode.clone(),
+            user_id: self.user_id,
+            display_user: self.display_user.clone(),
+            allocated_seconds: self.allocated_seconds,
+            elapsed_seconds: self.elapsed_seconds,
+            rate_seconds_per_peso: self.rate_seconds_per_peso,
+            min_open_pesos: self.min_open_pesos,
+            paused: self.paused,
+            completed_offline: self.completed_offline,
+        })
+    }
+
+    fn to_persisted(&self, hw_id: &str, synced_utc_ms: i64) -> Option<PersistedClientSession> {
+        let sid = self.session_id.clone()?;
+        Some(PersistedClientSession {
+            session_id: sid,
+            hardware_id: hw_id.to_string(),
+            mode: self.mode.clone(),
+            user_id: self.user_id,
+            display_user: self.display_user.clone(),
+            allocated_seconds: self.allocated_seconds,
+            elapsed_seconds: self.elapsed_seconds,
+            rate_seconds_per_peso: self.rate_seconds_per_peso,
+            min_open_pesos: self.min_open_pesos,
+            paused: self.paused,
+            completed_offline: self.completed_offline,
+            saved_mono_ms: monotonic_ms(),
+            synced_utc_ms,
+        })
     }
 }
 
@@ -60,9 +103,11 @@ pub struct LanClient {
     pub rx_ui: Receiver<ClientUiEvent>,
     pub state: Arc<Mutex<ClientSessionSnapshot>>,
     pub policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
+    pub clock_sync: Arc<ServerClockSync>,
     pub journal: SecurityJournal,
     pub stop: Arc<AtomicBool>,
     pub connected: Arc<AtomicBool>,
+    pub hardware_id: String,
 }
 
 impl LanClient {
@@ -73,25 +118,173 @@ impl LanClient {
         direct_discovery_ip: Option<Ipv4Addr>,
         journal: SecurityJournal,
     ) -> AppResult<Self> {
+        Self::start_with_hw_salt(cfg, paths, exec_mode, direct_discovery_ip, journal, None)
+    }
+
+    pub fn start_with_hw_salt(
+        cfg: AppConfig,
+        paths: DataPaths,
+        exec_mode: LockExecutionMode,
+        direct_discovery_ip: Option<Ipv4Addr>,
+        journal: SecurityJournal,
+        test_hw_salt: Option<String>,
+    ) -> AppResult<Self> {
         paths.ensure_dirs()?;
         let key_path = paths.keys_dir.join("client_ed25519.pkcs8");
-        let identity = if matches!(exec_mode, LockExecutionMode::SimulatedHeadless) && paths.root.exists() {
-            IdentityKey::load_or_generate(&key_path)?
+        let identity = IdentityKey::load_or_generate(&key_path)?;
+        let key_seed = identity.public_key_bytes();
+        let mac = if exec_mode.is_live() {
+            detect_primary_mac()
         } else {
-            IdentityKey::load_or_generate(&key_path)?
+            let tag = test_hw_salt.as_deref().unwrap_or(cfg.station_name.as_str());
+            let mut b = [0x02u8, 0, 0, 0, 0, 1];
+            let sum = tag.bytes().fold(1u8, |acc, x| acc.wrapping_add(x));
+            b[5] = sum;
+            format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[0], b[1], b[2], b[3], b[4], b[5])
         };
+        let hardware_id = compute_hardware_id(&mac, test_hw_salt.as_deref());
+
         let (tx_out, rx_out) = unbounded::<WireMessage>();
         let (tx_ui, rx_ui) = unbounded::<ClientUiEvent>();
-        let state = Arc::new(Mutex::new(ClientSessionSnapshot::default()));
-        let policy = Arc::new(Mutex::new(None));
+        let clock_sync = Arc::new(ServerClockSync::new());
+
+        // Restore encrypted active session file if present (survives sign-out / crash / server restart)
+        let mut initial_snap = ClientSessionSnapshot::default();
+        if let Ok(Some(saved)) =
+            load_encrypted_session_state(&paths.active_session_file, &key_seed, &hardware_id)
+        {
+            let extra_elapsed = if !saved.paused && !saved.completed_offline {
+                let now_m = monotonic_ms();
+                if now_m >= saved.saved_mono_ms {
+                    ((now_m - saved.saved_mono_ms) / 1000) as i64
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let elapsed = saved.elapsed_seconds.saturating_add(extra_elapsed);
+            let expired = !saved.completed_offline
+                && (saved.mode == "prepaid" || saved.mode == "member")
+                && saved.allocated_seconds > 0
+                && elapsed >= saved.allocated_seconds;
+
+            initial_snap = ClientSessionSnapshot {
+                active: !saved.completed_offline && !expired,
+                session_id: Some(saved.session_id),
+                mode: saved.mode,
+                user_id: saved.user_id,
+                display_user: saved.display_user,
+                allocated_seconds: saved.allocated_seconds,
+                elapsed_seconds: if expired { saved.allocated_seconds } else { elapsed },
+                rate_seconds_per_peso: saved.rate_seconds_per_peso,
+                min_open_pesos: saved.min_open_pesos,
+                paused: saved.paused,
+                in_maintenance: false,
+                completed_offline: saved.completed_offline || expired,
+                warned_5m: false,
+                warned_1m: false,
+                last_stop_reason: if expired { Some(StopReason::ZeroTime) } else { None },
+            };
+            clock_sync.sync(saved.synced_utc_ms);
+            let _ = tx_ui.send(ClientUiEvent::SessionChanged(initial_snap.clone()));
+        }
+
+        let state = Arc::new(Mutex::new(initial_snap));
+        let policy: Arc<Mutex<Option<ClientPolicyPayload>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
 
+        // Dedicated 1 Hz Monotonic Session Ticker (runs independently of Server TCP connection!)
+        {
+            let st_t = state.clone();
+            let pol_t = policy.clone();
+            let clk_t = clock_sync.clone();
+            let tx_t = tx_ui.clone();
+            let stop_t = stop.clone();
+            let j_t = journal.clone();
+            let sess_file = paths.active_session_file.clone();
+            let hw_t = hardware_id.clone();
+
+            thread::Builder::new()
+                .name("lancafe-client-ticker".into())
+                .spawn(move || {
+                    let mut last_mono = monotonic_ms();
+                    let mut accum_ms: u64 = 0;
+                    let mut save_counter: u32 = 0;
+
+                    while !stop_t.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(250));
+                        if stop_t.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let now_mono = monotonic_ms();
+                        accum_ms += now_mono.saturating_sub(last_mono);
+                        last_mono = now_mono;
+
+                        while accum_ms >= 1000 {
+                            accum_ms -= 1000;
+                            save_counter += 1;
+
+                            let mut expire_cleanup: Option<(bool, String)> = None;
+                            let mut persist_snap: Option<PersistedClientSession> = None;
+
+                            {
+                                let mut s = st_t.lock();
+                                if s.active && !s.paused && !s.in_maintenance && !s.completed_offline {
+                                    s.elapsed_seconds += 1;
+                                    if s.mode == "prepaid" || s.mode == "member" {
+                                        let rem = s.remaining_seconds();
+                                        if rem <= 300 && rem > 60 && !s.warned_5m {
+                                            s.warned_5m = true;
+                                            let _ = tx_t.send(ClientUiEvent::LowTimeToast { remaining_seconds: 300 });
+                                        }
+                                        if rem <= 60 && rem > 0 && !s.warned_1m {
+                                            s.warned_1m = true;
+                                            let _ = tx_t.send(ClientUiEvent::LowTimeToast { remaining_seconds: 60 });
+                                        }
+                                        if rem <= 0 {
+                                            s.active = false;
+                                            s.completed_offline = true;
+                                            s.last_stop_reason = Some(StopReason::ZeroTime);
+                                            let p = pol_t.lock();
+                                            expire_cleanup = Some((
+                                                p.as_ref().map(|x| x.close_launchers_on_end).unwrap_or(true),
+                                                p.as_ref().map(|x| x.app_allowlist_csv.clone()).unwrap_or_default(),
+                                            ));
+                                            persist_snap = s.to_persisted(&hw_t, clk_t.now_utc_ms());
+                                        }
+                                    }
+                                    let _ = tx_t.send(ClientUiEvent::SessionChanged(s.clone()));
+                                    if save_counter % 3 == 0 && persist_snap.is_none() {
+                                        persist_snap = s.to_persisted(&hw_t, clk_t.now_utc_ms());
+                                    }
+                                }
+                            }
+
+                            if let Some((close_launchers, allowlist)) = expire_cleanup {
+                                execute_session_end_cleanup(exec_mode, close_launchers, &allowlist, &j_t);
+                                j_t.record(SecurityAction::LockOverlayShown {
+                                    reason: "ZeroTime".into(),
+                                });
+                            }
+                            if let Some(ps) = persist_snap {
+                                let _ = save_encrypted_session_state(&sess_file, &key_seed, &hw_t, &ps);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| AppError::Net(format!("Spawn client ticker: {e}")))?;
+        }
+
+        // Network loop
         let st_c = state.clone();
         let pol_c = policy.clone();
+        let clk_c = clock_sync.clone();
         let stop_c = stop.clone();
         let conn_c = connected.clone();
         let j_c = journal.clone();
+        let hw_c = hardware_id.clone();
 
         thread::Builder::new()
             .name("lancafe-client-net".into())
@@ -100,12 +293,15 @@ impl LanClient {
                     cfg,
                     paths,
                     identity,
+                    mac,
+                    hw_c,
                     exec_mode,
                     direct_discovery_ip,
                     rx_out,
                     tx_ui,
                     st_c,
                     pol_c,
+                    clk_c,
                     j_c,
                     stop_c,
                     conn_c,
@@ -118,9 +314,11 @@ impl LanClient {
             rx_ui,
             state,
             policy,
+            clock_sync,
             journal,
             stop,
             connected,
+            hardware_id,
         })
     }
 
@@ -138,34 +336,30 @@ fn client_loop(
     cfg: AppConfig,
     paths: DataPaths,
     identity: IdentityKey,
+    mac: String,
+    hardware_id: String,
     exec_mode: LockExecutionMode,
     direct_discovery_ip: Option<Ipv4Addr>,
     rx_out: Receiver<WireMessage>,
     tx_ui: Sender<ClientUiEvent>,
     state: Arc<Mutex<ClientSessionSnapshot>>,
     policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
+    clock_sync: Arc<ServerClockSync>,
     journal: SecurityJournal,
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
 ) {
-    let mut disconnected_since: Option<Instant> = None;
-    let mut backoff_ms: u64 = 300;
+    let mut backoff_ms: u64 = 250;
     let os_build = detect_windows_version().build;
-    let mac = if exec_mode.is_live() {
-        detect_primary_mac()
-    } else {
-        "02:00:00:00:00:01".to_string()
-    };
 
     while !stop.load(Ordering::Relaxed) {
-        // 1. Resolve target Server address (manual -> UDP discovery -> cached last_server.json)
         let target: Option<(SocketAddr, Option<String>)> = if let Some(ref manual) = cfg.manual_server_addr {
             manual
                 .to_socket_addrs()
                 .ok()
                 .and_then(|mut it| it.next())
                 .map(|a| (a, paths.load_last_server().map(|c| c.server_pubkey_hex)))
-        } else if let Some(found) = discover_server(cfg.udp_port, direct_discovery_ip, Duration::from_millis(600)) {
+        } else if let Some(found) = discover_server(cfg.udp_port, direct_discovery_ip, Duration::from_millis(500)) {
             format!("{}:{}", found.ip, found.tcp_port)
                 .parse()
                 .ok()
@@ -181,7 +375,7 @@ fn client_loop(
 
         let Some((addr, pinned_pub_hex)) = target else {
             thread::sleep(Duration::from_millis(backoff_ms));
-            backoff_ms = (backoff_ms * 2).min(5000);
+            backoff_ms = (backoff_ms * 2).min(4000);
             continue;
         };
 
@@ -192,46 +386,30 @@ fn client_loop(
             &paths,
             &identity,
             &mac,
+            &hardware_id,
             os_build,
             exec_mode,
             &rx_out,
             &tx_ui,
             &state,
             &policy,
+            &clock_sync,
             &journal,
             &stop,
             &connected,
         ) {
             Ok(()) => {
-                backoff_ms = 300;
-                disconnected_since = None;
+                backoff_ms = 250;
             }
             Err(_) => {
+                // Offline continuity: DO NOT pause or lock active sessions when Server disconnects!
                 connected.store(false, Ordering::Relaxed);
                 let _ = tx_ui.send(ClientUiEvent::ConnectionChanged {
                     connected: false,
-                    server_label: "Reconnecting...".into(),
+                    server_label: "Offline (Session Active Locally)".into(),
                 });
-                let now_i = Instant::now();
-                let since = *disconnected_since.get_or_insert(now_i);
-                let grace = policy
-                    .lock()
-                    .as_ref()
-                    .map(|p| p.disconnect_grace_seconds.max(10) as u64)
-                    .unwrap_or(60);
-                if now_i.duration_since(since).as_secs() >= grace {
-                    let mut snap = state.lock();
-                    if snap.active && !snap.in_maintenance {
-                        snap.paused = true;
-                        snap.disconnect_locked = true;
-                        journal.record(SecurityAction::LockOverlayShown {
-                            reason: "disconnect_grace_exceeded".into(),
-                        });
-                        let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap.clone()));
-                    }
-                }
                 thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(5000);
+                backoff_ms = (backoff_ms * 2).min(3000);
             }
         }
     }
@@ -245,12 +423,14 @@ fn connect_and_run(
     paths: &DataPaths,
     identity: &IdentityKey,
     mac: &str,
+    hardware_id: &str,
     os_build: u32,
     exec_mode: LockExecutionMode,
     rx_out: &Receiver<WireMessage>,
     tx_ui: &Sender<ClientUiEvent>,
     state: &Arc<Mutex<ClientSessionSnapshot>>,
     policy: &Arc<Mutex<Option<ClientPolicyPayload>>>,
+    clock_sync: &Arc<ServerClockSync>,
     journal: &SecurityJournal,
     stop: &Arc<AtomicBool>,
     connected: &Arc<AtomicBool>,
@@ -258,6 +438,7 @@ fn connect_and_run(
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let key_seed = identity.public_key_bytes();
 
     let dh = EphemeralDh::new()?;
     let client_x_pub = dh.pub_bytes;
@@ -265,7 +446,8 @@ fn connect_and_run(
 
     let hello = ClientHello {
         proto_ver: PROTO_VERSION,
-        terminal_id: identity.terminal_id(),
+        terminal_id: hardware_id.to_string(),
+        hardware_id: hardware_id.to_string(),
         display_name: cfg.station_name.clone(),
         mac_address: mac.to_string(),
         os_build,
@@ -295,6 +477,7 @@ fn connect_and_run(
         server_pubkey_hex: server_hex,
         server_name: welcome.cafe_name.clone(),
     });
+    clock_sync.sync(welcome.server_utc_ms);
 
     let proof = ClientAuthProof {
         client_sig: identity.sign(&transcript).to_vec(),
@@ -310,15 +493,16 @@ fn connect_and_run(
         server_label: format!("{} ({})", welcome.cafe_name, addr.ip()),
     });
 
-    let mut last_hb = Instant::now() - Duration::from_secs(10);
-    let mut last_tick = Instant::now();
+    // Immediately reconcile live local monotonic session state with Server!
+    let reconcile_report = state.lock().to_report();
+    cipher.send_msg(&mut stream, &WireMessage::ClientReconcile(reconcile_report))?;
+
+    let mut last_hb = monotonic_ms().saturating_sub(5000);
 
     while !stop.load(Ordering::Relaxed) {
-        // Handle outgoing messages (with local offline fallback for AdminUnlock if needed later)
         while let Ok(msg) = rx_out.try_recv() {
             if let WireMessage::AdminUnlockRequest { ref password } = msg {
                 if !cfg.offline_admin_hash.is_empty() && verify_password(password, &cfg.offline_admin_hash) {
-                    // Also notify server if online so server stays synced
                     let _ = cipher.send_msg(&mut stream, &msg);
                     continue;
                 }
@@ -326,9 +510,10 @@ fn connect_and_run(
             cipher.send_msg(&mut stream, &msg)?;
         }
 
-        // Send Heartbeat every 5s
-        if last_hb.elapsed() >= Duration::from_secs(5) {
-            last_hb = Instant::now();
+        // Send Heartbeat every 3s for fast presence updates & clock sync
+        let now_m = monotonic_ms();
+        if now_m.saturating_sub(last_hb) >= 3000 {
+            last_hb = now_m;
             let (is_locked, in_maint) = {
                 let s = state.lock();
                 (!s.active || s.paused, s.in_maintenance)
@@ -341,16 +526,6 @@ fn connect_and_run(
                     in_maintenance: in_maint,
                 },
             )?;
-        }
-
-        // Local monotonic 1 Hz display tick (immune to Windows system clock changes)
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            last_tick = Instant::now();
-            let mut s = state.lock();
-            if s.active && !s.paused && !s.in_maintenance {
-                s.elapsed_seconds += 1;
-                let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
-            }
         }
 
         match cipher.recv_msg(&mut stream) {
@@ -369,21 +544,42 @@ fn connect_and_run(
                     min_open_pesos,
                     paused,
                     in_maintenance,
-                    ..
+                    server_utc_ms,
                 } => {
-                    let mut s = state.lock();
-                    s.active = session_id.is_some();
-                    s.session_id = session_id;
-                    s.mode = mode;
-                    s.display_user = display_user;
-                    s.allocated_seconds = allocated_seconds;
-                    s.elapsed_seconds = elapsed_seconds;
-                    s.rate_seconds_per_peso = rate_seconds_per_peso;
-                    s.min_open_pesos = min_open_pesos;
-                    s.paused = paused;
-                    s.in_maintenance = in_maintenance;
-                    s.disconnect_locked = false;
-                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
+                    clock_sync.sync(server_utc_ms);
+                    let mut persist_opt = None;
+                    let snap_clone = {
+                        let mut s = state.lock();
+                        if session_id.is_some() {
+                            s.active = true;
+                            s.session_id = session_id;
+                            s.mode = mode;
+                            s.display_user = display_user;
+                            s.allocated_seconds = allocated_seconds;
+                            s.elapsed_seconds = elapsed_seconds;
+                            s.rate_seconds_per_peso = rate_seconds_per_peso;
+                            s.min_open_pesos = min_open_pesos;
+                            s.paused = paused;
+                            s.in_maintenance = in_maintenance;
+                            s.completed_offline = false;
+                            persist_opt = s.to_persisted(hardware_id, server_utc_ms);
+                        } else {
+                            s.active = false;
+                            s.session_id = None;
+                            s.paused = false;
+                            s.elapsed_seconds = 0;
+                            s.allocated_seconds = 0;
+                            s.completed_offline = false;
+                            s.in_maintenance = in_maintenance;
+                        }
+                        s.clone()
+                    };
+                    if let Some(ps) = persist_opt {
+                        let _ = save_encrypted_session_state(&paths.active_session_file, &key_seed, hardware_id, &ps);
+                    } else {
+                        clear_encrypted_session_state(&paths.active_session_file);
+                    }
+                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
                 }
                 WireMessage::SessionStart {
                     session_id,
@@ -392,33 +588,85 @@ fn connect_and_run(
                     allocated_seconds,
                     rate_seconds_per_peso,
                     min_open_pesos,
-                    ..
+                    server_utc_ms,
                 } => {
-                    let mut s = state.lock();
-                    s.active = true;
-                    s.session_id = Some(session_id);
-                    s.mode = mode;
-                    s.display_user = display_user;
-                    s.allocated_seconds = allocated_seconds;
-                    s.elapsed_seconds = 0;
-                    s.rate_seconds_per_peso = rate_seconds_per_peso;
-                    s.min_open_pesos = min_open_pesos;
-                    s.paused = false;
-                    s.in_maintenance = false;
-                    s.disconnect_locked = false;
-                    s.last_stop_reason = None;
+                    clock_sync.sync(server_utc_ms);
+                    let (snap_clone, ps) = {
+                        let mut s = state.lock();
+                        s.active = true;
+                        s.session_id = Some(session_id);
+                        s.mode = mode;
+                        s.display_user = display_user;
+                        s.allocated_seconds = allocated_seconds;
+                        s.elapsed_seconds = 0;
+                        s.rate_seconds_per_peso = rate_seconds_per_peso;
+                        s.min_open_pesos = min_open_pesos;
+                        s.paused = false;
+                        s.in_maintenance = false;
+                        s.completed_offline = false;
+                        s.warned_5m = false;
+                        s.warned_1m = false;
+                        s.last_stop_reason = None;
+                        (s.clone(), s.to_persisted(hardware_id, server_utc_ms))
+                    };
+                    if let Some(p) = ps {
+                        let _ = save_encrypted_session_state(&paths.active_session_file, &key_seed, hardware_id, &p);
+                    }
                     journal.record(SecurityAction::LockOverlayHidden);
-                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
+                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
                 }
                 WireMessage::SessionTopUp { new_allocated_seconds, .. } => {
-                    let mut s = state.lock();
-                    s.allocated_seconds = new_allocated_seconds;
-                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
+                    let (snap_clone, ps) = {
+                        let mut s = state.lock();
+                        s.allocated_seconds = new_allocated_seconds;
+                        if s.remaining_seconds() > 300 {
+                            s.warned_5m = false;
+                        }
+                        if s.remaining_seconds() > 60 {
+                            s.warned_1m = false;
+                        }
+                        (s.clone(), s.to_persisted(hardware_id, clock_sync.now_utc_ms()))
+                    };
+                    if let Some(p) = ps {
+                        let _ = save_encrypted_session_state(&paths.active_session_file, &key_seed, hardware_id, &p);
+                    }
+                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
                 }
-                WireMessage::SessionPause { paused, .. } => {
-                    let mut s = state.lock();
-                    s.paused = paused;
-                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
+                WireMessage::SessionTimeAdjust {
+                    new_allocated_seconds,
+                    new_elapsed_seconds,
+                    server_utc_ms,
+                    ..
+                } => {
+                    clock_sync.sync(server_utc_ms);
+                    let (snap_clone, ps) = {
+                        let mut s = state.lock();
+                        s.allocated_seconds = new_allocated_seconds;
+                        s.elapsed_seconds = new_elapsed_seconds;
+                        if s.remaining_seconds() > 300 {
+                            s.warned_5m = false;
+                        }
+                        if s.remaining_seconds() > 60 {
+                            s.warned_1m = false;
+                        }
+                        (s.clone(), s.to_persisted(hardware_id, server_utc_ms))
+                    };
+                    if let Some(p) = ps {
+                        let _ = save_encrypted_session_state(&paths.active_session_file, &key_seed, hardware_id, &p);
+                    }
+                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
+                }
+                WireMessage::SessionPause { paused, server_utc_ms, .. } => {
+                    clock_sync.sync(server_utc_ms);
+                    let (snap_clone, ps) = {
+                        let mut s = state.lock();
+                        s.paused = paused;
+                        (s.clone(), s.to_persisted(hardware_id, server_utc_ms))
+                    };
+                    if let Some(p) = ps {
+                        let _ = save_encrypted_session_state(&paths.active_session_file, &key_seed, hardware_id, &p);
+                    }
+                    let _ = tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
                 }
                 WireMessage::SessionStop { reason, .. } => {
                     let (close_launchers, allowlist) = {
@@ -432,10 +680,12 @@ fn connect_and_run(
                     journal.record(SecurityAction::LockOverlayShown {
                         reason: format!("{reason:?}"),
                     });
+                    clear_encrypted_session_state(&paths.active_session_file);
                     let mut s = state.lock();
                     s.active = false;
                     s.session_id = None;
                     s.paused = false;
+                    s.completed_offline = false;
                     s.elapsed_seconds = 0;
                     s.allocated_seconds = 0;
                     s.last_stop_reason = Some(reason);
@@ -467,8 +717,8 @@ fn connect_and_run(
                 WireMessage::PowerCmd(action) => {
                     crate::service::power::execute_power_action(exec_mode, action, &journal);
                 }
-                WireMessage::Pong { .. } => {
-                    let _ = now_utc_ms();
+                WireMessage::Pong { server_utc_ms } => {
+                    clock_sync.sync(server_utc_ms);
                 }
                 _ => {}
             },

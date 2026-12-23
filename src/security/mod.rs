@@ -41,6 +41,7 @@ pub enum SecurityAction {
     LockOverlayHidden,
     PoliciesApplied { hidden_drives_mask: u32 },
     PoliciesRestored,
+    ExplorerShellRefreshed,
     HookInstalled,
     HookRemoved,
     SessionCleanupExecuted { close_launchers: bool },

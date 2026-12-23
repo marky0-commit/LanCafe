@@ -2,7 +2,7 @@ use crate::billing::session_sm::StationState;
 use crate::billing::{format_rate_summary, pesos_for_minutes, prepaid_seconds_for_pesos};
 use crate::config::{format_duration_hms, format_pesos};
 use crate::ui_server::ServerConsoleApp;
-use egui::{RichText, Ui, Vec2};
+use egui::{Color32, RichText, Stroke, Ui, Vec2};
 
 pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
@@ -25,9 +25,10 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
     let Some(st) = selected else {
         ui.vertical_centered(|ui| {
-            ui.add_space(24.0);
-            ui.label(RichText::new("No station selected").color(p.text_muted).strong());
-            ui.label(RichText::new("Select a PC card on the right\nor wait for a Client to auto-discover.").size(12.0).color(p.text_muted));
+            ui.add_space(32.0);
+            ui.label(RichText::new("No station selected").color(p.text_muted).strong().size(15.0));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Click any PC card on the right\nto start, add, or subtract time.").size(12.0).color(p.text_muted));
         });
         return;
     };
@@ -35,25 +36,28 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let state = st.state();
     let sc = p.status_color(state);
 
-    egui::Frame::group(ui.style())
+    egui::Frame::none()
         .fill(p.bg_card)
-        .inner_margin(10.0)
+        .stroke(Stroke::new(p.border_width, p.border))
+        .rounding(8.0)
+        .inner_margin(12.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&st.display_name).size(18.0).strong().color(p.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.colored_label(sc, format!("{} {}", state.glyph(), state.label()));
+                    ui.colored_label(sc, format!("{} {}", state.glyph(), state.label()))
+                        .on_hover_text("Current station status");
                 });
             });
-            ui.label(RichText::new(format!("IP: {}  |  RAM: {} MB", st.last_ip, st.ram_mb)).size(11.0).color(p.text_muted));
+            ui.label(RichText::new(format!("{}  •  {} MB RAM", st.last_ip, st.ram_mb)).size(11.0).color(p.text_muted));
             if let Some(sess) = &st.session {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let timer_txt = if sess.mode == "open_time" {
                     format!("Elapsed: {}", format_duration_hms(sess.elapsed_seconds))
                 } else {
                     format!("Left: {}", format_duration_hms(sess.remaining_seconds()))
                 };
-                ui.label(RichText::new(timer_txt).size(16.0).strong().color(sc));
+                ui.label(RichText::new(timer_txt).monospace().size(17.0).strong().color(sc));
                 ui.label(
                     RichText::new(format!(
                         "{}  •  {}",
@@ -65,10 +69,10 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
             }
         });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     // Tariff selector
-    ui.label(RichText::new("Tariff:").size(12.0).color(p.text_muted));
+    ui.label(RichText::new("Tariff").size(11.5).strong().color(p.text_muted));
     let current_label = active_tariff
         .as_ref()
         .map(|t| format!("{} ({})", t.name, format_rate_summary(t.seconds_per_peso)))
@@ -83,6 +87,7 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         Some(t.id) == app.selected_tariff_id,
                         format!("{} ({})", t.name, format_rate_summary(t.seconds_per_peso)),
                     )
+                    .on_hover_text("Rate snapshot applied when starting new sessions")
                     .clicked()
                 {
                     app.selected_tariff_id = Some(t.id);
@@ -92,75 +97,184 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
     ui.add_space(8.0);
 
-    // Mode toggle (only when idle)
+    // Mode switch when idle
     if st.session.is_none() {
         ui.horizontal(|ui| {
-            ui.radio_value(&mut app.inspector_prepaid, true, "Prepaid");
-            ui.radio_value(&mut app.inspector_prepaid, false, "Open Time");
+            ui.radio_value(&mut app.inspector_prepaid, true, "Prepaid")
+                .on_hover_text("Pay upfront; PC locks automatically when time reaches 00:00");
+            ui.radio_value(&mut app.inspector_prepaid, false, "Open Time")
+                .on_hover_text("Play first, pay after; rounds up to the next peso increment");
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 
-    // Synced dual-column inputs [min] and [₱]
-    let show_prepaid_controls = st.session.as_ref().map(|s| s.mode == "prepaid").unwrap_or(app.inspector_prepaid);
-    if show_prepaid_controls {
+    // Helper closure for instant 1-click preset / custom apply
+    let is_occupied = st.session.is_some();
+    let show_quick_grid = st
+        .session
+        .as_ref()
+        .map(|s| s.mode == "prepaid" || s.mode == "member" || s.mode == "open_time")
+        .unwrap_or(app.inspector_prepaid);
+
+    if show_quick_grid {
+        // Prominent + Add / - Subtract toggle right beside preset buttons
+        let add_color = p.prepaid;
+        let sub_color = p.offline;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Quick Time").size(12.0).strong().color(p.text_muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let sub_btn = egui::Button::new(
+                    RichText::new("− Subtract")
+                        .strong()
+                        .size(11.5)
+                        .color(if !app.time_add_mode { Color32::WHITE } else { sub_color }),
+                )
+                .fill(if !app.time_add_mode { sub_color } else { p.bg_card })
+                .stroke(Stroke::new(1.0_f32, sub_color));
+                if ui
+                    .add(sub_btn)
+                    .on_hover_text("Subtract mode: clicking any preset immediately deducts that time/amount (clamped at 0)")
+                    .clicked()
+                {
+                    app.time_add_mode = false;
+                }
+
+                let add_btn = egui::Button::new(
+                    RichText::new("+ Add")
+                        .strong()
+                        .size(11.5)
+                        .color(if app.time_add_mode { Color32::BLACK } else { add_color }),
+                )
+                .fill(if app.time_add_mode { add_color } else { p.bg_card })
+                .stroke(Stroke::new(1.0_f32, add_color));
+                if ui
+                    .add(add_btn)
+                    .on_hover_text("Add mode: clicking any preset immediately adds time (or starts a Prepaid session if Idle)")
+                    .clicked()
+                {
+                    app.time_add_mode = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let accent = if app.time_add_mode { add_color } else { sub_color };
+        let sign = if app.time_add_mode { "+" } else { "−" };
+
+        let apply_instant = |app: &mut ServerConsoleApp, secs: i64, centavos: i64| {
+            if secs <= 0 {
+                return;
+            }
+            if is_occupied {
+                let signed_s = if app.time_add_mode { secs } else { -secs };
+                let signed_c = if app.time_add_mode { centavos } else { -centavos };
+                if let Err(e) = app.server.adjust_session_time(&st.id, signed_s, signed_c) {
+                    app.toast_error = Some(e.to_string());
+                } else {
+                    app.toast_info = Some(format!(
+                        "{}: {sign}{} min applied",
+                        st.display_name,
+                        secs / 60
+                    ));
+                }
+            } else if app.time_add_mode {
+                if let Err(e) = app.server.start_prepaid(
+                    &st.id,
+                    centavos,
+                    secs,
+                    active_tariff.as_ref().map(|t| t.id),
+                    None,
+                    rate_s,
+                    "Guest",
+                ) {
+                    app.toast_error = Some(e.to_string());
+                }
+            } else {
+                app.toast_error = Some("Switch to + Add mode to start a session on an idle PC.".into());
+            }
+        };
+
+        // 1-Click Instant Presets (Peso + Duration paired)
+        let presets: &[(i64, &str)] = &[
+            (5, "30m"),
+            (10, "1h"),
+            (15, "1.5h"),
+            (20, "2h"),
+            (30, "3h"),
+            (50, "5h"),
+        ];
+        egui::Grid::new("instant_presets")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                let half_w = ((ui.available_width() - 8.0) / 2.0).max(90.0);
+                for (i, (pesos, _hint)) in presets.iter().enumerate() {
+                    let secs = prepaid_seconds_for_pesos(*pesos, rate_s);
+                    let mins = secs / 60;
+                    let text = format!("{sign}₱{pesos} / {mins}m");
+                    let btn = egui::Button::new(RichText::new(text).strong().size(12.5).color(p.text_primary))
+                        .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.8)));
+                    let tip = if is_occupied {
+                        format!("Click to immediately {sign}{mins} min ({sign}₱{pesos}) on {}", st.display_name)
+                    } else {
+                        format!("Click to start Prepaid ({mins} min / ₱{pesos}) immediately on {}", st.display_name)
+                    };
+                    if ui.add_sized(Vec2::new(half_w, 30.0), btn).on_hover_text(tip).clicked() {
+                        apply_instant(app, secs, pesos * 100);
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        // Custom synced [min] / [₱] + 1-click Apply
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new("Minutes").size(11.0).color(p.text_muted));
             if cols[0]
-                .add(egui::DragValue::new(&mut app.quick_minutes).range(0..=1440).suffix(" min"))
+                .add(egui::DragValue::new(&mut app.quick_minutes).range(1..=1440).suffix(" min"))
+                .on_hover_text("Custom duration in minutes (syncs automatically with Peso amount)")
                 .changed()
             {
                 app.quick_pesos = pesos_for_minutes(app.quick_minutes, rate_s);
             }
-            cols[1].label(RichText::new("Amount (₱)").size(11.0).color(p.text_muted));
             if cols[1]
-                .add(egui::DragValue::new(&mut app.quick_pesos).range(0..=5000).prefix("₱"))
+                .add(egui::DragValue::new(&mut app.quick_pesos).range(1..=5000).prefix("₱"))
+                .on_hover_text("Custom amount in pesos (syncs automatically with minutes)")
                 .changed()
             {
-                app.quick_minutes = prepaid_seconds_for_pesos(app.quick_pesos, rate_s) / 60;
+                app.quick_minutes = (prepaid_seconds_for_pesos(app.quick_pesos, rate_s) / 60).max(1);
             }
         });
-
-        ui.add_space(6.0);
-        // Paired preset grid dynamically mapped to current tariff rate
-        let preset_mins = [15i64, 30, 45, 60, 90, 120, 180];
-        let preset_pesos = [5i64, 10, 15, 20, 25, 30, 50];
-        for i in 0..preset_mins.len() {
-            ui.columns(2, |cols| {
-                let m = preset_mins[i];
-                let cost_m = pesos_for_minutes(m, rate_s);
-                if cols[0]
-                    .add_sized(
-                        Vec2::new(cols[0].available_width(), 24.0),
-                        egui::Button::new(format!("{m} min")),
-                    )
-                    .clicked()
-                {
-                    app.quick_minutes = m;
-                    app.quick_pesos = cost_m;
-                }
-                let ps = preset_pesos[i];
-                let secs = prepaid_seconds_for_pesos(ps, rate_s);
-                if cols[1]
-                    .add_sized(
-                        Vec2::new(cols[1].available_width(), 24.0),
-                        egui::Button::new(format!("₱{ps} ({}m)", secs / 60)),
-                    )
-                    .clicked()
-                {
-                    app.quick_pesos = ps;
-                    app.quick_minutes = secs / 60;
-                }
-            });
+        ui.add_space(4.0);
+        let apply_label = if is_occupied {
+            format!("{sign} Apply {} min (₱{})", app.quick_minutes, app.quick_pesos)
+        } else {
+            format!("Start Prepaid ({} min / ₱{})", app.quick_minutes, app.quick_pesos)
+        };
+        if ui
+            .add_sized(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Button::new(RichText::new(apply_label).strong().color(if app.time_add_mode { Color32::BLACK } else { Color32::WHITE }))
+                    .fill(accent),
+            )
+            .on_hover_text("Immediately apply the custom duration/amount above without confirmation popup")
+            .clicked()
+        {
+            apply_instant(app, app.quick_minutes * 60, app.quick_pesos * 100);
         }
 
         // Promo Bundles (#8)
-        if !promos.is_empty() && st.session.is_none() {
-            ui.add_space(6.0);
-            ui.label(RichText::new("PROMO BUNDLES").size(11.0).strong().color(p.text_muted));
+        if !promos.is_empty() && st.session.is_none() && app.time_add_mode {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Promo Bundles").size(11.5).strong().color(p.text_muted));
             for promo in promos.iter().filter(|x| x.is_active) {
                 let label = format!("{} — {} ({}h)", promo.name, format_pesos(promo.price_centavos), promo.seconds / 3600);
-                if ui.add_sized(Vec2::new(ui.available_width(), 26.0), egui::Button::new(label)).clicked() {
+                if ui
+                    .add_sized(Vec2::new(ui.available_width(), 28.0), egui::Button::new(label))
+                    .on_hover_text("Click to immediately start this fixed-price promo bundle")
+                    .clicked()
+                {
                     if let Err(e) = app.server.start_prepaid(
                         &st.id,
                         promo.price_centavos,
@@ -177,43 +291,34 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         }
     }
 
-    ui.add_space(8.0);
-    // Primary action button(s)
+    ui.add_space(10.0);
+    // Session action buttons
     if let Some(sess) = &st.session {
-        if sess.mode == "prepaid" {
-            let add_sec = if app.quick_minutes > 0 {
-                app.quick_minutes * 60
-            } else {
-                prepaid_seconds_for_pesos(app.quick_pesos, rate_s)
-            };
-            let add_c = app.quick_pesos * 100;
-            if ui
-                .add_sized(
-                    Vec2::new(ui.available_width(), 34.0),
-                    egui::Button::new(format!("+ Top-Up ({} min / ₱{})", add_sec / 60, app.quick_pesos)),
-                )
-                .clicked()
-                && add_sec > 0
-            {
-                if let Err(e) = app.server.topup_active_prepaid(&st.id, add_sec, add_c) {
-                    app.toast_error = Some(e.to_string());
-                }
-            }
-        }
-        ui.add_space(4.0);
         ui.columns(2, |cols| {
             let p_label = if sess.paused { "▶ Resume" } else { "❚❚ Pause" };
-            if cols[0].add_sized(Vec2::new(cols[0].available_width(), 30.0), egui::Button::new(p_label)).clicked() {
+            if cols[0]
+                .add_sized(Vec2::new(cols[0].available_width(), 30.0), egui::Button::new(p_label))
+                .on_hover_text("Freeze or resume the session timer and Client lock screen")
+                .clicked()
+            {
                 let _ = app.server.toggle_pause(&st.id);
             }
-            if cols[1].add_sized(Vec2::new(cols[1].available_width(), 30.0), egui::Button::new("⇄ Transfer")).clicked() {
+            if cols[1]
+                .add_sized(Vec2::new(cols[1].available_width(), 30.0), egui::Button::new("⇄ Transfer"))
+                .on_hover_text("Move this active session to another idle PC")
+                .clicked()
+            {
                 app.transfer_source_id = Some(st.id.clone());
                 app.show_transfer_modal = true;
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let stop_lbl = if sess.mode == "open_time" { "Stop & Checkout" } else { "End Session" };
-        if ui.add_sized(Vec2::new(ui.available_width(), 32.0), egui::Button::new(stop_lbl)).clicked() {
+        if ui
+            .add_sized(Vec2::new(ui.available_width(), 32.0), egui::Button::new(stop_lbl))
+            .on_hover_text("End this session, close customer apps, wipe clipboard, and lock the PC")
+            .clicked()
+        {
             match app.server.stop_session(&st.id, crate::net::protocol::StopReason::CashierStop) {
                 Ok(Some(pc)) => {
                     app.tendered_pesos = pc.amount_centavos / 100;
@@ -224,52 +329,26 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
             }
         }
     } else if state == StationState::PendingApproval {
-        if ui.add_sized(Vec2::new(ui.available_width(), 34.0), egui::Button::new("Approve Station")).clicked() {
+        if ui
+            .add_sized(Vec2::new(ui.available_width(), 34.0), egui::Button::new("Approve Station"))
+            .on_hover_text("Trust and approve this newly discovered Client PC")
+            .clicked()
+        {
             let _ = app.server.state.lock().db.set_terminal_approved(&st.id, true);
             if let Some(rt) = app.server.state.lock().stations.get_mut(&st.id) {
                 rt.approved = true;
             }
         }
-    } else {
-        let start_lbl = if app.inspector_prepaid {
-            format!("Start Prepaid (₱{} / {}m)", app.quick_pesos, app.quick_minutes)
-        } else {
-            "Start Open Time".into()
-        };
+    } else if !app.inspector_prepaid {
         if ui
             .add_sized(
                 Vec2::new(ui.available_width(), 36.0),
-                egui::Button::new(RichText::new(start_lbl).strong()),
+                egui::Button::new(RichText::new("Start Open Time").strong().color(Color32::BLACK)).fill(p.open_time),
             )
+            .on_hover_text("Start an Open Time session; customer pays upon stopping (rounded up per peso)")
             .clicked()
         {
-            let res = if app.inspector_prepaid {
-                let sec = if app.quick_minutes > 0 {
-                    app.quick_minutes * 60
-                } else {
-                    prepaid_seconds_for_pesos(app.quick_pesos, rate_s)
-                };
-                if sec <= 0 {
-                    Err(crate::error::AppError::Billing("Enter minutes or pesos > 0".into()))
-                } else {
-                    app.server
-                        .start_prepaid(
-                            &st.id,
-                            app.quick_pesos * 100,
-                            sec,
-                            active_tariff.as_ref().map(|t| t.id),
-                            None,
-                            rate_s,
-                            "Guest",
-                        )
-                        .map(|_| ())
-                }
-            } else {
-                app.server
-                    .start_open_time(&st.id, active_tariff.as_ref().map(|t| t.id), rate_s, min_open, "Guest")
-                    .map(|_| ())
-            };
-            if let Err(e) = res {
+            if let Err(e) = app.server.start_open_time(&st.id, active_tariff.as_ref().map(|t| t.id), rate_s, min_open, "Guest") {
                 app.toast_error = Some(e.to_string());
             }
         }

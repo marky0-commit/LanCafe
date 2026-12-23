@@ -1,4 +1,9 @@
 use crate::error::{AppError, AppResult};
+use crate::security::LockExecutionMode;
+use parking_lot::Mutex;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::digest::{digest, SHA256};
+use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -10,6 +15,11 @@ pub const DEFAULT_HIDDEN_DRIVES_MASK: u32 = 24; // D: (8) + E: (16)
 pub const DEFAULT_SECONDS_PER_PESO: i64 = 360; // PHP 1 = 6 minutes (PHP 10 = 60 min)
 pub const DEFAULT_ALLOWLIST_CSV: &str =
     "nvcontainer.exe,rtkauduservice64.exe,lghub_agent.exe,vgtray.exe,igfxtray.exe,razercentralservice.exe";
+pub const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\LanCafe";
+
+fn default_install_dir() -> String {
+    DEFAULT_INSTALL_DIR.to_string()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,7 +39,10 @@ pub struct AppConfig {
     pub manual_server_addr: Option<String>,
     pub hidden_drives_mask: u32,
     pub offline_admin_hash: String,
-    pub portable_mode: bool,
+    #[serde(default = "default_install_dir")]
+    pub install_dir: String,
+    #[serde(default)]
+    pub installed: bool,
 }
 
 impl Default for AppConfig {
@@ -43,7 +56,8 @@ impl Default for AppConfig {
             manual_server_addr: None,
             hidden_drives_mask: DEFAULT_HIDDEN_DRIVES_MASK,
             offline_admin_hash: String::new(),
-            portable_mode: true,
+            install_dir: default_install_dir(),
+            installed: false,
         }
     }
 }
@@ -56,11 +70,29 @@ pub struct LastServerCache {
     pub server_name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedClientSession {
+    pub session_id: String,
+    pub hardware_id: String,
+    pub mode: String,
+    pub user_id: Option<i64>,
+    pub display_user: String,
+    pub allocated_seconds: i64,
+    pub elapsed_seconds: i64,
+    pub rate_seconds_per_peso: i64,
+    pub min_open_pesos: i64,
+    pub paused: bool,
+    pub completed_offline: bool,
+    pub saved_mono_ms: u64,
+    pub synced_utc_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DataPaths {
     pub root: PathBuf,
     pub config_file: PathBuf,
     pub last_server_file: PathBuf,
+    pub active_session_file: PathBuf,
     pub policy_backup_file: PathBuf,
     pub db_file: PathBuf,
     pub keys_dir: PathBuf,
@@ -68,7 +100,7 @@ pub struct DataPaths {
 }
 
 impl DataPaths {
-    /// Resolves data strictly relative to the executable directory (portable ./data)
+    /// Resolves data strictly relative to the executable directory (`<exe_dir>/data`)
     /// unless overridden with `--data-dir`. Never defaults to AppData, TEMP, or ProgramData.
     pub fn resolve(override_dir: Option<&Path>) -> AppResult<Self> {
         let root = if let Some(dir) = override_dir {
@@ -87,6 +119,7 @@ impl DataPaths {
         Self {
             config_file: root.join("config.json"),
             last_server_file: root.join("last_server.json"),
+            active_session_file: root.join("active_session.bin"),
             policy_backup_file: root.join("policy_backup.json"),
             db_file: root.join("lancafe.db"),
             keys_dir: root.join("keys"),
@@ -168,6 +201,196 @@ pub fn now_utc_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Tamper-proof Windows monotonic uptime counter (`GetTickCount64`).
+/// Immune to changing the Windows system date/time or CMOS clock drift.
+pub fn monotonic_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Anchors the Client's displayed clock and timestamps to the Server's authoritative clock
+/// using monotonic elapsed ticks so local clock edits cannot alter displayed or billed time.
+#[derive(Debug, Default)]
+pub struct ServerClockSync {
+    anchor: Mutex<Option<(i64, u64)>>,
+}
+
+impl ServerClockSync {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync(&self, server_utc_ms: i64) {
+        if server_utc_ms > 0 {
+            *self.anchor.lock() = Some((server_utc_ms, monotonic_ms()));
+        }
+    }
+
+    pub fn now_utc_ms(&self) -> i64 {
+        self.now_utc_ms_at(monotonic_ms())
+    }
+
+    pub fn now_utc_ms_at(&self, mono_now_ms: u64) -> i64 {
+        if let Some((srv_ms, mono_anchor)) = *self.anchor.lock() {
+            let delta = mono_now_ms.saturating_sub(mono_anchor) as i64;
+            srv_ms.saturating_add(delta)
+        } else {
+            now_utc_ms()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sync_at(&self, server_utc_ms: i64, mono_ms: u64) {
+        *self.anchor.lock() = Some((server_utc_ms, mono_ms));
+    }
+}
+
+struct OfflineKeyLen32;
+impl KeyType for OfflineKeyLen32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+const OFFLINE_SESSION_AAD: &[u8] = b"LCF-OFFLINE-V2";
+
+fn derive_offline_session_key(key_seed: &[u8], hw_id: &str) -> AppResult<LessSafeKey> {
+    let mut ikm = Vec::with_capacity(key_seed.len() + hw_id.len());
+    ikm.extend_from_slice(key_seed);
+    ikm.extend_from_slice(hw_id.as_bytes());
+    let salt = Salt::new(HKDF_SHA256, b"LanCafe-OfflineSession-AEAD-v2");
+    let prk = salt.extract(&ikm);
+    let mut key_bytes = [0u8; 32];
+    prk.expand(&[b"offline-session"], OfflineKeyLen32)
+        .map_err(|_| AppError::Crypto("HKDF expand failed".into()))?
+        .fill(&mut key_bytes)
+        .map_err(|_| AppError::Crypto("HKDF fill failed".into()))?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+        .map_err(|_| AppError::Crypto("Offline AEAD key failed".into()))?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+pub fn save_encrypted_session_state(
+    path: &Path,
+    key_seed: &[u8],
+    hw_id: &str,
+    sess: &PersistedClientSession,
+) -> AppResult<()> {
+    let key = derive_offline_session_key(key_seed, hw_id)?;
+    let nonce_bytes = random_bytes::<12>()?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut buf = bincode::serialize(sess)
+        .map_err(|e| AppError::Crypto(format!("Serialize offline session: {e}")))?;
+    key.seal_in_place_append_tag(nonce, Aad::from(OFFLINE_SESSION_AAD), &mut buf)
+        .map_err(|_| AppError::Crypto("Offline session seal failed".into()))?;
+    let mut out = Vec::with_capacity(12 + buf.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&buf);
+    atomic_write(path, &out)
+}
+
+pub fn load_encrypted_session_state(
+    path: &Path,
+    key_seed: &[u8],
+    hw_id: &str,
+) -> AppResult<Option<PersistedClientSession>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(path)?;
+    if raw.len() < 12 + 16 {
+        return Ok(None);
+    }
+    let key = derive_offline_session_key(key_seed, hw_id)?;
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&raw[..12]);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut ct = raw[12..].to_vec();
+    let plain = key
+        .open_in_place(nonce, Aad::from(OFFLINE_SESSION_AAD), &mut ct)
+        .map_err(|_| AppError::Auth("Offline session file tampered or key mismatch".into()))?;
+    let parsed: PersistedClientSession = bincode::deserialize(plain)
+        .map_err(|e| AppError::Crypto(format!("Deserialize offline session: {e}")))?;
+    if parsed.hardware_id != hw_id {
+        return Err(AppError::Auth("Offline session hardware ID mismatch".into()));
+    }
+    Ok(Some(parsed))
+}
+
+pub fn clear_encrypted_session_state(path: &Path) {
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Persistent single-instance guard backed by a Windows Named Mutex (`Global\LanCafeClientInstance`).
+pub struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+unsafe impl Send for SingleInstanceGuard {}
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Acquires `Global\LanCafeClientInstance` (falling back to `Local\...` if Global is restricted).
+/// Always succeeds in `SimulatedHeadless` so multi-client loopback tests can run in one process.
+pub fn acquire_client_single_instance(exec_mode: LockExecutionMode) -> Option<SingleInstanceGuard> {
+    if !exec_mode.is_live() {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    for name in [r"Global\LanCafeClientInstance", r"Local\LanCafeClientInstance"] {
+        let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, w.as_ptr());
+            if !h.is_null() {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    return None;
+                }
+                return Some(SingleInstanceGuard(h));
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_machine_guid() -> String {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+    use winreg::RegKey;
+    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Cryptography", KEY_READ | KEY_WOW64_64KEY)
+    {
+        if let Ok(guid) = key.get_value::<String, _>("MachineGuid") {
+            let trimmed = guid.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    detect_hostname()
+}
+
+/// Persistent machine identity combining Windows `MachineGuid` + primary MAC address.
+pub fn compute_hardware_id(mac: &str, test_instance_salt: Option<&str>) -> String {
+    let guid = detect_machine_guid().to_ascii_lowercase();
+    let mac_norm = mac.trim().to_ascii_uppercase();
+    let salt = test_instance_salt.unwrap_or("");
+    let raw = format!("LANCAFE-HWID-V2:{guid}:{mac_norm}:{salt}");
+    let d = digest(&SHA256, raw.as_bytes());
+    hex::encode(&d.as_ref()[..16])
+}
+
 pub fn hash_password(password: &str) -> AppResult<String> {
     use argon2::{Argon2, Params};
     use password_hash::{PasswordHasher, SaltString};
@@ -205,7 +428,6 @@ pub fn detect_hostname() -> String {
 }
 
 pub fn detect_primary_mac() -> String {
-    // Returns formatted MAC address using Windows GetAdaptersAddresses (IpHelper), fallback "00:00:00:00:00:00"
     unsafe {
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
@@ -276,4 +498,58 @@ pub fn format_pesos_exact(centavos: i64) -> String {
     let sign = if centavos < 0 { "-" } else { "" };
     let abs = centavos.unsigned_abs();
     format!("{sign}₱{}.{:02}", abs / 100, abs % 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_clock_sync_uses_monotonic_deltas() {
+        let sync = ServerClockSync::new();
+        sync.sync_at(1_700_000_000_000, 10_000);
+        assert_eq!(sync.now_utc_ms_at(10_000), 1_700_000_000_000);
+        assert_eq!(sync.now_utc_ms_at(70_000), 1_700_000_060_000);
+        // Backwards monotonic jump clamps safely at 0 delta
+        assert_eq!(sync.now_utc_ms_at(5_000), 1_700_000_000_000);
+    }
+
+    #[test]
+    fn encrypted_offline_session_roundtrip_and_tamper_rejected() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("offline_sess_{}", new_uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active_session.bin");
+        let seed = [42u8; 32];
+        let hw = "hwid_test_pc01";
+        let sess = PersistedClientSession {
+            session_id: "sess-123".into(),
+            hardware_id: hw.into(),
+            mode: "prepaid".into(),
+            user_id: None,
+            display_user: "Guest".into(),
+            allocated_seconds: 3600,
+            elapsed_seconds: 125,
+            rate_seconds_per_peso: 360,
+            min_open_pesos: 1,
+            paused: false,
+            completed_offline: false,
+            saved_mono_ms: 50_000,
+            synced_utc_ms: 1_700_000_000_000,
+        };
+        save_encrypted_session_state(&path, &seed, hw, &sess).unwrap();
+        let loaded = load_encrypted_session_state(&path, &seed, hw).unwrap().unwrap();
+        assert_eq!(loaded.elapsed_seconds, 125);
+        assert_eq!(loaded.allocated_seconds, 3600);
+        assert!(load_encrypted_session_state(&path, &seed, "wrong_hwid").is_err());
+
+        // Flip 1 byte -> must fail AEAD auth
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[15] ^= 0x55;
+        fs::write(&path, bytes).unwrap();
+        assert!(load_encrypted_session_state(&path, &seed, hw).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

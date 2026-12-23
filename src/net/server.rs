@@ -3,7 +3,7 @@ use crate::billing::{
     can_void_in_cancel_grace, member_accrued_deduction_centavos, member_max_playable_seconds,
     open_time_billable_centavos,
 };
-use crate::config::{now_utc_ms, DataPaths};
+use crate::config::{monotonic_ms, now_utc_ms, DataPaths};
 use crate::db::repo::SessionRecord;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -13,8 +13,8 @@ use crate::net::crypto::{
 };
 use crate::net::discovery::spawn_discovery_responder;
 use crate::net::protocol::{
-    ClientAuthProof, ClientHello, ClientPolicyPayload, PowerAction, ServerWelcome, StopReason,
-    WireMessage,
+    ClientAuthProof, ClientHello, ClientPolicyPayload, ClientSessionReport, PowerAction,
+    ServerWelcome, StopReason, WireMessage,
 };
 use crate::net::PROTO_VERSION;
 use crate::service::power::send_wol_magic_packet;
@@ -53,6 +53,7 @@ pub struct ServerState {
     pub paths: DataPaths,
     pub stations: HashMap<String, StationRuntime>,
     pub tx_map: HashMap<String, Sender<WireMessage>>,
+    pub conn_epochs: HashMap<String, u64>,
     pub logs: Vec<ServerLogEntry>,
     pub pending_checkouts: Vec<PendingCheckout>,
     pub recovered_banner_count: usize,
@@ -86,6 +87,10 @@ impl ServerState {
         let catalog = self.db.list_app_catalog(true).unwrap_or_default();
         ClientPolicyPayload {
             cafe_name: p.cafe_name,
+            block_task_manager: p.block_task_manager,
+            block_control_panel_settings: p.block_control_panel_settings,
+            block_regedit_shells: p.block_regedit_shells,
+            hide_game_drives_enabled: p.hide_game_drives_enabled,
             hidden_drives_mask: p.hidden_drives_mask,
             block_alt_tab_when_active: p.block_alt_tab_when_active,
             allow_guest_self_end: p.allow_guest_self_end,
@@ -242,6 +247,7 @@ impl LanServer {
             paths,
             stations,
             tx_map: HashMap::new(),
+            conn_epochs: HashMap::new(),
             logs: Vec::new(),
             pending_checkouts,
             recovered_banner_count: recovered_count,
@@ -301,20 +307,28 @@ impl LanServer {
             })
             .map_err(|e| AppError::Net(format!("Spawn accept thread: {e}")))?;
 
-        // 1 Hz Billing, Heartbeat timeout, 10s WAL checkpoint & Idle Auto-Shutdown ticker
+        // 1 Hz Billing (monotonic GetTickCount64 delta), Heartbeat timeout, 10s WAL checkpoint & Idle Auto-Shutdown ticker
         let state_tick = state.clone();
         let stop_tick = stop.clone();
         thread::Builder::new()
             .name("lancafe-billing-ticker".into())
             .spawn(move || {
                 let mut tick_count: u64 = 0;
+                let mut last_mono = monotonic_ms();
+                let mut accum_ms: u64 = 0;
                 while !stop_tick.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(1));
+                    thread::sleep(Duration::from_millis(250));
                     if stop_tick.load(Ordering::Relaxed) {
                         break;
                     }
-                    tick_count += 1;
-                    run_server_tick(&state_tick, tick_count % 10 == 0);
+                    let now_mono = monotonic_ms();
+                    accum_ms += now_mono.saturating_sub(last_mono);
+                    last_mono = now_mono;
+                    while accum_ms >= 1000 {
+                        accum_ms -= 1000;
+                        tick_count += 1;
+                        run_server_tick(&state_tick, tick_count % 10 == 0);
+                    }
                 }
             })
             .map_err(|e| AppError::Net(format!("Spawn ticker thread: {e}")))?;
@@ -492,39 +506,141 @@ impl LanServer {
         Ok(rec)
     }
 
-    pub fn topup_active_prepaid(&self, terminal_id: &str, added_seconds: i64, paid_centavos: i64) -> AppResult<()> {
-        let (db, sid, cashier_id, new_alloc) = {
+    /// Instant 1-click `+ Add` or `− Subtract` adjustment for Prepaid, Open Time, or Member sessions.
+    /// Remaining time and elapsed time are strictly clamped at `0` (never negative).
+    pub fn adjust_session_time(&self, terminal_id: &str, delta_seconds: i64, delta_centavos: i64) -> AppResult<()> {
+        if delta_seconds == 0 && delta_centavos == 0 {
+            return Ok(());
+        }
+        enum Action {
+            Update {
+                sid: String,
+                new_alloc: i64,
+                new_elapsed: i64,
+                actual_delta_c: i64,
+                name: String,
+                mode: String,
+                user_id: Option<i64>,
+            },
+            Expire { name: String },
+        }
+
+        let (db, cashier_id, act) = {
             let mut st = self.state.lock();
             let db = st.db.clone();
             let cashier_id = st.active_cashier_id;
             let rt = st.stations.get_mut(terminal_id).ok_or_else(|| AppError::Billing("Station not found".into()))?;
+            let name = rt.display_name.clone();
             let sess = rt.session.as_mut().ok_or_else(|| AppError::Billing("No active session".into()))?;
-            if sess.mode != "prepaid" {
-                return Err(AppError::Billing("Top-up applies to Prepaid sessions only".into()));
+            let mode = sess.mode.clone();
+            let user_id = sess.user_id;
+
+            if mode == "open_time" {
+                // In Open Time: + adds elapsed? Better: + adds bonus credit / subtracts billed elapsed;
+                // Keep intuitive: `+ Add` shifts billable time forward? No — for Open Time allow adjusting elapsed directly clamped >= 0.
+                let new_elapsed = (sess.elapsed_seconds + delta_seconds).max(0);
+                sess.elapsed_seconds = new_elapsed;
+                (db, cashier_id, Action::Update {
+                    sid: sess.id.clone(),
+                    new_alloc: sess.allocated_seconds,
+                    new_elapsed,
+                    actual_delta_c: 0,
+                    name,
+                    mode,
+                    user_id,
+                })
+            } else {
+                // Prepaid / Member: clamp remaining seconds >= 0
+                let cur_rem = sess.remaining_seconds();
+                let target_rem = (cur_rem + delta_seconds).max(0);
+                if target_rem == 0 && delta_seconds < 0 {
+                    (db, cashier_id, Action::Expire { name })
+                } else {
+                    let applied_delta_s = target_rem - cur_rem;
+                    sess.allocated_seconds = (sess.allocated_seconds + applied_delta_s).max(sess.elapsed_seconds);
+                    let actual_delta_c = if mode == "prepaid" {
+                        let new_billed = (sess.billed_centavos + delta_centavos).max(0);
+                        let d = new_billed - sess.billed_centavos;
+                        sess.billed_centavos = new_billed;
+                        d
+                    } else {
+                        delta_centavos
+                    };
+                    if sess.remaining_seconds() > 300 {
+                        sess.warned_5m = false;
+                    }
+                    if sess.remaining_seconds() > 60 {
+                        sess.warned_1m = false;
+                    }
+                    (db, cashier_id, Action::Update {
+                        sid: sess.id.clone(),
+                        new_alloc: sess.allocated_seconds,
+                        new_elapsed: sess.elapsed_seconds,
+                        actual_delta_c,
+                        name,
+                        mode,
+                        user_id,
+                    })
+                }
             }
-            sess.allocated_seconds += added_seconds;
-            sess.billed_centavos += paid_centavos;
-            if sess.remaining_seconds() > 300 {
-                sess.warned_5m = false;
-            }
-            if sess.remaining_seconds() > 60 {
-                sess.warned_1m = false;
-            }
-            (db, sess.id.clone(), cashier_id, sess.allocated_seconds)
         };
-        db.topup_session_prepaid(&sid, added_seconds, paid_centavos, cashier_id, "Prepaid top-up")?;
-        let mut st = self.state.lock();
-        let name = st.stations.get(terminal_id).map(|r| r.display_name.clone()).unwrap_or_default();
-        st.send_to(
-            terminal_id,
-            WireMessage::SessionTopUp {
-                session_id: sid,
-                added_seconds,
-                new_allocated_seconds: new_alloc,
-            },
-        );
-        st.log(format!("{name}: Top-up +{} min (₱{})", added_seconds / 60, paid_centavos / 100), false);
+
+        match act {
+            Action::Expire { name } => {
+                let _ = self.stop_session(terminal_id, StopReason::ZeroTime)?;
+                self.state.lock().log(format!("{name}: Subtracted remaining time to 0 — session ended"), true);
+            }
+            Action::Update {
+                sid,
+                new_alloc,
+                new_elapsed,
+                actual_delta_c,
+                name,
+                mode,
+                user_id,
+            } => {
+                if mode == "member" {
+                    if let Some(uid) = user_id {
+                        let _ = db.adjust_member_balance(
+                            uid,
+                            actual_delta_c,
+                            cashier_id,
+                            if actual_delta_c >= 0 { "Quick + member time" } else { "Quick - member deduction" },
+                        )?;
+                    }
+                } else {
+                    db.adjust_session_time_db(
+                        &sid,
+                        new_alloc,
+                        new_elapsed,
+                        actual_delta_c,
+                        cashier_id,
+                        if delta_seconds >= 0 { "Quick + time" } else { "Quick - time" },
+                    )?;
+                }
+                let mut st = self.state.lock();
+                st.send_to(
+                    terminal_id,
+                    WireMessage::SessionTimeAdjust {
+                        session_id: sid,
+                        new_allocated_seconds: new_alloc,
+                        new_elapsed_seconds: new_elapsed,
+                        server_utc_ms: now_utc_ms(),
+                    },
+                );
+                let sign = if delta_seconds >= 0 { "+" } else { "−" };
+                st.log(
+                    format!("{name}: {sign}{} min (instant)", delta_seconds.abs() / 60),
+                    delta_seconds < 0,
+                );
+            }
+        }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn topup_active_prepaid(&self, terminal_id: &str, added_seconds: i64, paid_centavos: i64) -> AppResult<()> {
+        self.adjust_session_time(terminal_id, added_seconds, paid_centavos)
     }
 
     pub fn toggle_pause(&self, terminal_id: &str) -> AppResult<bool> {
@@ -805,7 +921,7 @@ fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
     {
         let mut st = state.lock();
         for rt in st.stations.values_mut() {
-            if rt.connected && now - rt.last_seen_utc_ms > 15_000 {
+            if rt.connected && now - rt.last_seen_utc_ms > 10_000 {
                 rt.connected = false;
                 offline_detected.push(rt.display_name.clone());
             }
@@ -919,6 +1035,13 @@ fn handle_client_connection(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    // Enable low-latency TCP keepalive for rapid dead-socket cleanup on Sign-Out/Sign-In
+    {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(5))
+            .with_interval(Duration::from_secs(2));
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    }
 
     // 1. Read ClientHello
     let Ok(hello_bytes) = read_plain_frame(&mut stream) else { return };
@@ -940,8 +1063,13 @@ fn handle_client_connection(
         (st.db.clone(), p.cafe_name, p.auto_approve_clients)
     };
     let pubkey_hex = hex::encode(hello.client_ed_pub);
+    let stable_id = if hello.hardware_id.trim().is_empty() {
+        hello.terminal_id.as_str()
+    } else {
+        hello.hardware_id.as_str()
+    };
     let Ok(term_rec) = db.upsert_terminal_tofu(
-        &hello.terminal_id,
+        stable_id,
         &hello.display_name,
         &hello.mac_address,
         &pubkey_hex,
@@ -949,7 +1077,7 @@ fn handle_client_connection(
         hello.os_build as i64,
         auto_approve,
     ) else {
-        let _ = db.log_audit(None, Some(&hello.terminal_id), "TOFU_PUBKEY_MISMATCH", &serde_json::json!({ "ip": peer_ip }).to_string());
+        let _ = db.log_audit(None, Some(stable_id), "TOFU_PUBKEY_MISMATCH", &serde_json::json!({ "ip": peer_ip }).to_string());
         return;
     };
 
@@ -962,6 +1090,7 @@ fn handle_client_connection(
         assigned_name: term_rec.display_name.clone(),
         approved: term_rec.approved,
         cafe_name,
+        server_utc_ms: now_utc_ms(),
     };
     let Ok(w_bytes) = bincode::serialize(&welcome) else { return };
     if write_plain_frame(&mut stream, &w_bytes).is_err() {
@@ -976,14 +1105,18 @@ fn handle_client_connection(
     }
 
     let Ok(mut rx_cipher) = dh.derive_keys(&hello.client_x_pub, true) else { return };
-    // Create writer stream clone with separate tx cipher state? Better: single owner thread with try_read/write loop!
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
 
     let (tx, rx) = unbounded::<WireMessage>();
     let tid = term_rec.id.clone();
 
-    {
+    let my_epoch = {
         let mut st = state.lock();
+        let epoch = {
+            let e = st.conn_epochs.entry(tid.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
         let name = {
             let entry = st.stations.entry(tid.clone()).or_insert_with(|| StationRuntime {
                 id: tid.clone(),
@@ -1001,6 +1134,8 @@ fn handle_client_connection(
                 session: None,
                 idle_shutdown_sent: false,
             });
+            entry.display_name = term_rec.display_name.clone();
+            entry.mac_address = term_rec.mac_address.clone();
             entry.connected = true;
             entry.last_ip = peer_ip.clone();
             entry.os_build = hello.os_build as i64;
@@ -1009,16 +1144,18 @@ fn handle_client_connection(
             entry.display_name.clone()
         };
         let policy = st.build_policy_payload();
-        let sync = st.stations.get(&tid).map(|e| st.build_session_sync(e));
         st.tx_map.insert(tid.clone(), tx.clone());
         let _ = tx.send(WireMessage::PolicyUpdate(policy));
-        if let Some(s) = sync {
-            let _ = tx.send(s);
-        }
-        st.log(format!("{name}: Connected ({peer_ip})"), false);
-    }
+        st.log(format!("{name}: Connected ({peer_ip}, epoch {epoch})"), false);
+        epoch
+    };
 
     while !stop.load(Ordering::Relaxed) {
+        // Exit early if a newer connection epoch replaced this socket
+        if state.lock().conn_epochs.get(&tid) != Some(&my_epoch) {
+            return;
+        }
+
         // Flush outgoing queue
         while let Ok(out_msg) = rx.try_recv() {
             if rx_cipher.send_msg(&mut stream, &out_msg).is_err() {
@@ -1044,11 +1181,14 @@ fn handle_client_connection(
     }
 
     let mut st = state.lock();
-    st.tx_map.remove(&tid);
-    if let Some(rt) = st.stations.get_mut(&tid) {
-        rt.connected = false;
-        let n = rt.display_name.clone();
-        st.log(format!("{n}: Disconnected"), true);
+    // Only mark offline if no newer socket has already rebound this hardware ID
+    if st.conn_epochs.get(&tid) == Some(&my_epoch) {
+        st.tx_map.remove(&tid);
+        if let Some(rt) = st.stations.get_mut(&tid) {
+            rt.connected = false;
+            let n = rt.display_name.clone();
+            st.log(format!("{n}: Disconnected"), true);
+        }
     }
 }
 
@@ -1059,6 +1199,9 @@ fn process_client_message(
     tx: &Sender<WireMessage>,
 ) {
     match msg {
+        WireMessage::ClientReconcile(report_opt) => {
+            reconcile_client_session(tid, report_opt, state, tx);
+        }
         WireMessage::Heartbeat { ram_mb, is_locked: _, in_maintenance } => {
             let mut st = state.lock();
             if let Some(rt) = st.stations.get_mut(tid) {
@@ -1333,5 +1476,135 @@ fn process_client_message(
             }
         }
         _ => {}
+    }
+}
+
+fn reconcile_client_session(
+    tid: &str,
+    report_opt: Option<ClientSessionReport>,
+    state: &Arc<Mutex<ServerState>>,
+    tx: &Sender<WireMessage>,
+) {
+    let Some(report) = report_opt else {
+        // Client has no active offline session — send authoritative Server state
+        let st = state.lock();
+        if let Some(rt) = st.stations.get(tid) {
+            let sync = st.build_session_sync(rt);
+            let _ = tx.send(sync);
+        }
+        return;
+    };
+
+    let (db, server_has_session) = {
+        let st = state.lock();
+        let has = st
+            .stations
+            .get(tid)
+            .and_then(|r| r.session.as_ref())
+            .map(|s| s.id == report.session_id)
+            .unwrap_or(false);
+        (st.db.clone(), has)
+    };
+
+    if report.completed_offline {
+        // Client finished Prepaid/Member while Server was offline -> finalize cleanly
+        let mut st = state.lock();
+        let mut name_opt = None;
+        if let Some(rt) = st.stations.get_mut(tid) {
+            if rt.session.as_ref().map(|s| s.id == report.session_id).unwrap_or(false) {
+                rt.mark_idle_now();
+            }
+            name_opt = Some(rt.display_name.clone());
+        }
+        if let Some(name) = name_opt {
+            let sync = st.stations.get(tid).map(|rt| st.build_session_sync(rt));
+            st.log(
+                format!("{name}: Reconciled offline-completed session ({}s)", report.elapsed_seconds),
+                true,
+            );
+            if let Some(sync) = sync {
+                let _ = tx.send(sync);
+            }
+        }
+        drop(st);
+        if report.mode == "member" {
+            if let Some(uid) = report.user_id {
+                let deduct = member_accrued_deduction_centavos(report.elapsed_seconds, report.rate_seconds_per_peso);
+                let _ = db.deduct_member_session(
+                    &report.session_id,
+                    uid,
+                    report.elapsed_seconds,
+                    deduct,
+                    "Offline member session reconciled",
+                );
+            } else {
+                let _ = db.set_session_state(&report.session_id, "completed", report.elapsed_seconds, 0);
+            }
+        } else {
+            let _ = db.set_session_state(&report.session_id, "completed", report.elapsed_seconds, 0);
+        }
+        return;
+    }
+
+    // Active offline session: adopt the true live elapsed time (`max(server, client)`)
+    let mut synced_elapsed = report.elapsed_seconds;
+    let mut billed_c = 0i64;
+    let mut sync_msg = None;
+    let mut log_msg = None;
+    {
+        let mut st = state.lock();
+        if let Some(rt) = st.stations.get_mut(tid) {
+            if let Some(sess) = rt.session.as_mut().filter(|s| s.id == report.session_id) {
+                synced_elapsed = sess.elapsed_seconds.max(report.elapsed_seconds);
+                sess.elapsed_seconds = synced_elapsed;
+                if sess.recovered_from_crash {
+                    sess.paused = report.paused;
+                    sess.recovered_from_crash = false;
+                }
+                billed_c = sess.current_due_centavos();
+                log_msg = Some(format!(
+                    "{}: Reconciled live session ({}s elapsed)",
+                    rt.display_name, synced_elapsed
+                ));
+            } else if !server_has_session && (report.allocated_seconds > 0 || report.mode == "open_time") {
+                // Rehydrate session view on Server if Server DB lost in-memory handle
+                rt.session = Some(ActiveSessionView {
+                    id: report.session_id.clone(),
+                    mode: report.mode.clone(),
+                    user_id: report.user_id,
+                    tariff_id: None,
+                    rate_seconds_per_peso: report.rate_seconds_per_peso,
+                    min_open_pesos: report.min_open_pesos,
+                    allocated_seconds: report.allocated_seconds,
+                    elapsed_seconds: report.elapsed_seconds,
+                    billed_centavos: 0,
+                    display_label: report.display_user.clone(),
+                    started_utc_ms: now_utc_ms() - report.elapsed_seconds * 1000,
+                    paused: report.paused,
+                    warned_5m: false,
+                    warned_1m: false,
+                    recovered_from_crash: false,
+                });
+                log_msg = Some(format!(
+                    "{}: Restored active offline session ({}s elapsed)",
+                    rt.display_name, report.elapsed_seconds
+                ));
+            }
+        }
+        if let Some(rt) = st.stations.get(tid) {
+            sync_msg = Some(st.build_session_sync(rt));
+        }
+        if let Some(lm) = log_msg {
+            st.log(lm, false);
+        }
+    }
+    let _ = db.set_session_state(
+        &report.session_id,
+        if report.paused { "paused" } else { "active" },
+        synced_elapsed,
+        billed_c,
+    );
+    if let Some(sm) = sync_msg {
+        let _ = tx.send(sm);
     }
 }

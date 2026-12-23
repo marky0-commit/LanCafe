@@ -23,6 +23,7 @@ pub enum DiscoveryKind {
 pub struct ClientHello {
     pub proto_ver: u16,
     pub terminal_id: String,
+    pub hardware_id: String,
     pub display_name: String,
     pub mac_address: String,
     pub os_build: u32,
@@ -40,6 +41,7 @@ pub struct ServerWelcome {
     pub assigned_name: String,
     pub approved: bool,
     pub cafe_name: String,
+    pub server_utc_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,10 @@ pub enum PowerAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientPolicyPayload {
     pub cafe_name: String,
+    pub block_task_manager: bool,
+    pub block_control_panel_settings: bool,
+    pub block_regedit_shells: bool,
+    pub hide_game_drives_enabled: bool,
     pub hidden_drives_mask: u32,
     pub block_alt_tab_when_active: bool,
     pub allow_guest_self_end: bool,
@@ -78,8 +84,23 @@ pub struct ClientPolicyPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSessionReport {
+    pub session_id: String,
+    pub mode: String,
+    pub user_id: Option<i64>,
+    pub display_user: String,
+    pub allocated_seconds: i64,
+    pub elapsed_seconds: i64,
+    pub rate_seconds_per_peso: i64,
+    pub min_open_pesos: i64,
+    pub paused: bool,
+    pub completed_offline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMessage {
     PolicyUpdate(ClientPolicyPayload),
+    ClientReconcile(Option<ClientSessionReport>),
     SessionSync {
         session_id: Option<String>,
         mode: String,
@@ -105,6 +126,12 @@ pub enum WireMessage {
         session_id: String,
         added_seconds: i64,
         new_allocated_seconds: i64,
+    },
+    SessionTimeAdjust {
+        session_id: String,
+        new_allocated_seconds: i64,
+        new_elapsed_seconds: i64,
+        server_utc_ms: i64,
     },
     SessionPause {
         session_id: String,
