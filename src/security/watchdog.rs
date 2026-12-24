@@ -61,7 +61,8 @@ pub fn parse_allowlist_csv(csv: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Spawns the 500ms interactive-user-SID process watchdog (strictly disabled outside Live mode).
+/// Spawns the 300ms silent interactive-session process watchdog (strictly disabled outside Live mode).
+/// Replaces Explorer's modal-popping `DisallowRun` policy so blocked tools close cleanly with zero popups.
 pub fn spawn_process_watchdog(
     exec_mode: LockExecutionMode,
     in_maintenance: Arc<AtomicBool>,
@@ -76,7 +77,7 @@ pub fn spawn_process_watchdog(
         .name("lancafe-watchdog".into())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(300));
                 if in_maintenance.load(Ordering::Relaxed) {
                     continue;
                 }

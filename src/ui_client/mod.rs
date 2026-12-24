@@ -7,7 +7,7 @@ use crate::security::backup::PolicyBackupSnapshot;
 use crate::security::kbd_hook::{install_keyboard_hook, remove_keyboard_hook, SharedHookState};
 use crate::security::os_detect::detect_windows_version;
 use crate::security::policies::{
-    apply_lockdown_policies, refresh_explorer_shell, restore_lockdown_policies, RestrictionConfig,
+    apply_lockdown_policies, lift_all_lockdown_policies, refresh_explorer_shell, RestrictionConfig,
 };
 use crate::security::watchdog::spawn_process_watchdog;
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
@@ -105,6 +105,7 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
         client.stop.clone(),
     );
 
+    let maint_flag = paths.maintenance_flag_file();
     let ui_res = lock_overlay::run_win32_client_loop(
         cfg,
         client.clone(),
@@ -114,13 +115,15 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
         allowlist,
         backup,
         paths.policy_backup_file,
+        maint_flag.clone(),
         journal.clone(),
     );
 
+    let _ = std::fs::remove_file(&maint_flag);
     remove_keyboard_hook(exec_mode, &journal);
     client.stop();
-    if let Some(snap) = PolicyBackupSnapshot::load(&paths.config_file.with_file_name("policy_backup.json")) {
-        let _ = restore_lockdown_policies(&backend, &snap, &journal);
+    if let Some(_snap) = PolicyBackupSnapshot::load(&paths.config_file.with_file_name("policy_backup.json")) {
+        let _ = lift_all_lockdown_policies(&backend, &journal);
         refresh_explorer_shell(exec_mode, true, &journal);
     }
     ui_res

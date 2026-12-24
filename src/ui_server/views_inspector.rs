@@ -1,6 +1,6 @@
 use crate::billing::session_sm::StationState;
 use crate::billing::{format_rate_summary, pesos_for_minutes, prepaid_seconds_for_pesos};
-use crate::config::{format_duration_hms, format_pesos};
+use crate::config::{format_duration_hms, format_pesos, APP_VERSION};
 use crate::ui_server::ServerConsoleApp;
 use egui::{Color32, RichText, Stroke, TextWrapMode, Ui, Vec2};
 
@@ -78,7 +78,80 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 });
         });
         ui.add_space(2.0);
-        ui.label(RichText::new(format!("{}  •  {} MB RAM", st.last_ip, st.ram_mb)).size(11.5).color(p.text_muted));
+        let ver_label = if st.client_version.is_empty() {
+            "v?".to_string()
+        } else {
+            format!("v{}", st.client_version)
+        };
+        ui.label(
+            RichText::new(format!("{}  •  {} MB RAM  •  {ver_label}", st.last_ip, st.ram_mb))
+                .size(11.5)
+                .color(p.text_muted),
+        );
+
+        if st.in_maintenance {
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(p.maint.linear_multiply(0.18))
+                .stroke(Stroke::new(1.0_f32, p.maint))
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("▲ MAINTENANCE MODE (UNRESTRICTED)").size(10.5).strong().color(p.maint));
+                });
+        }
+
+        if let Some(ref upd) = st.update_status {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Update: {upd}")).size(11.0).color(p.open_time));
+        } else if st.connected && !st.client_version.is_empty() && st.client_version != APP_VERSION {
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    Vec2::new(inner_w, 28.0),
+                    egui::Button::new(RichText::new(format!("Update Available → v{APP_VERSION}")).strong().color(Color32::BLACK))
+                        .fill(p.open_time),
+                )
+                .on_hover_text("Push Server's binary to this Client (applies immediately if Idle, or after session ends)")
+                .clicked()
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    match app.server.push_update_binary(&exe, Some(st.id.clone())) {
+                        Ok(_) => app.toast_info = Some(format!("Pushing v{APP_VERSION} to {}...", st.display_name)),
+                        Err(e) => app.toast_error = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+
+        // Remote Rename Station (live LanCafe label + Windows Computer Name sync)
+        if app.rename_station_for_id.as_deref() != Some(st.id.as_str()) {
+            app.rename_station_for_id = Some(st.id.clone());
+            app.rename_station_draft = st.display_name.clone();
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+            let input_w = (inner_w - 72.0).max(90.0);
+            ui.add_sized(
+                Vec2::new(input_w, 28.0),
+                egui::TextEdit::singleline(&mut app.rename_station_draft)
+                    .hint_text("Station name")
+                    .vertical_align(egui::Align::Center),
+            )
+            .on_hover_text("New display name (also queues Windows Computer Name sync on the Client)");
+            if ui
+                .add_sized(Vec2::new(66.0, 28.0), egui::Button::new("Rename"))
+                .on_hover_text("Rename this station live on Server & Client PC")
+                .clicked()
+            {
+                let target_name = app.rename_station_draft.trim().to_string();
+                match app.server.rename_station(&st.id, &target_name) {
+                    Ok(_) => app.toast_info = Some(format!("Renamed station to '{target_name}'.")),
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
+            }
+        });
 
         if let Some(sess) = &st.session {
             ui.add_space(8.0);

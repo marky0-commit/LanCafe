@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const APP_VERSION: &str = "1.3.0";
 pub const DEFAULT_UDP_PORT: u16 = 49870;
 pub const DEFAULT_TCP_PORT: u16 = 49871;
 pub const DEFAULT_HIDDEN_DRIVES_MASK: u32 = 24; // D: (8) + E: (16)
@@ -100,9 +101,16 @@ pub struct DataPaths {
 }
 
 impl DataPaths {
-    /// Resolves data strictly relative to the executable directory (`<exe_dir>/data`)
-    /// unless overridden with `--data-dir`. Never defaults to AppData, TEMP, or ProgramData.
-    pub fn resolve(override_dir: Option<&Path>) -> AppResult<Self> {
+    /// Resolves data directory canonically without creating `Downloads\data` for installed systems:
+    /// 1. Explicit `--data-dir <path>` override.
+    /// 2. `<exe_dir>\data` if `<exe_dir>\data\config.json` already exists.
+    /// 3. In `Live` mode (outside `--setup`), checks `HKLM\...\Uninstall\LanCafe\InstallLocation`.
+    /// 4. Falls back to `<exe_dir>\data` without creating directories on disk.
+    pub fn resolve_for_mode(
+        override_dir: Option<&Path>,
+        exec_mode: LockExecutionMode,
+        force_local_for_setup: bool,
+    ) -> AppResult<Self> {
         let root = if let Some(dir) = override_dir {
             dir.to_path_buf()
         } else {
@@ -110,9 +118,24 @@ impl DataPaths {
             let parent = exe
                 .parent()
                 .ok_or_else(|| AppError::Config("Could not determine executable directory".into()))?;
-            parent.join("data")
+            let local_data = parent.join("data");
+            if local_data.join("config.json").is_file() {
+                local_data
+            } else if !force_local_for_setup {
+                if let Some(inst_dir) = detect_installed_dir_from_registry(exec_mode) {
+                    inst_dir.join("data")
+                } else {
+                    local_data
+                }
+            } else {
+                local_data
+            }
         };
         Ok(Self::from_root(root))
+    }
+
+    pub fn maintenance_flag_file(&self) -> PathBuf {
+        self.root.join("maintenance_active.flag")
     }
 
     pub fn from_root(root: PathBuf) -> Self {
@@ -159,6 +182,44 @@ impl DataPaths {
         let json = serde_json::to_string_pretty(cache)
             .map_err(|e| AppError::Config(format!("Serialize last_server: {e}")))?;
         atomic_write(&self.last_server_file, json.as_bytes())
+    }
+}
+
+pub fn detect_installed_dir_from_registry(exec_mode: LockExecutionMode) -> Option<PathBuf> {
+    if !exec_mode.is_live() {
+        return None;
+    }
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LanCafe", KEY_READ)
+        .ok()?;
+    let loc: String = key.get_value("InstallLocation").ok()?;
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.join("lancafe.exe").is_file() || path.join("data").join("config.json").is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Best-effort cleanup of leftover LAN updater staging files (`lancafe.exe.old`, `lancafe.exe.new`).
+pub fn cleanup_old_update_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let old = dir.join("lancafe.exe.old");
+            if old.exists() {
+                let _ = fs::remove_file(old);
+            }
+            let part = dir.join("lancafe.exe.part");
+            if part.exists() {
+                let _ = fs::remove_file(part);
+            }
+        }
     }
 }
 
@@ -551,5 +612,24 @@ mod tests {
         assert!(load_encrypted_session_state(&path, &seed, hw).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_data_paths_do_not_create_uninstalled_dirs() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("uninstalled_resolve_{}", new_uuid_v4()));
+        let override_data = dir.join("data");
+        assert!(!override_data.exists());
+        let p = DataPaths::resolve_for_mode(
+            Some(&override_data),
+            LockExecutionMode::SimulatedHeadless,
+            false,
+        )
+        .unwrap();
+        let cfg = p.load_config();
+        assert!(!cfg.installed);
+        assert!(!override_data.exists(), "Resolving or loading default config must NOT create data/");
+        assert!(!dir.exists());
     }
 }

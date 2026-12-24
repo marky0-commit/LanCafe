@@ -1,6 +1,7 @@
 pub mod installer;
 pub mod launcher;
 pub mod power;
+pub mod updater;
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};

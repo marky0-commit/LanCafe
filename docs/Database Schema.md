@@ -8,7 +8,7 @@ aliases:
   - Database
   - Schema
   - SQLite
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -53,9 +53,16 @@ PRAGMA cache_size = -8000; -- ~8 MB cap to stay well under 100 MB RAM
 | `cancel_grace_seconds` | `30` | Accidental-start void window for Open Time |
 | `allow_guest_self_end` | `0` | `0` = Cashier-controlled Guest; `1` = Guest can end from Mini-HUD menu |
 | `close_launchers_on_end` | `1` | Closes Steam/Riot/Epic/Battle.net on session end |
-| `idle_shutdown_minutes` | `0` | `0` = disabled; `> 0` = auto-shutdown idle PCs after N minutes |
+| `idle_shutdown_minutes` | `15` | Timeout before `20s` cancelable shutdown countdown when enabled |
+| `idle_shutdown_enabled` | `0` | Explicit ON/OFF switch for Idle Auto-Shutdown power saver |
+| `timer_time_only_mode` | `1` | `1` = ultra-minimal bottom-right time-only pill; `0` = show `[≡]`/`[–]` buttons |
+| `low_time_audio_chime` | `1` | `1` = play soft `MessageBeep` chime on `5m`/`1m` low-time warning toast |
 | `auto_approve_clients` | `1` | TOFU auto-registration (`0` = require Cashier click) |
 | `app_allowlist_csv` | `nvcontainer.exe,rtkauduservice64.exe,...` | User-session processes spared during cleanup |
+
+### v1.3 Column Additions (`terminals`)
+- `terminals.client_version` (`TEXT`, default `""`): tracks each connected PC's reported `lancafe.exe` version so the Server can highlight stations needing a 1-click LAN update.
+- `terminals.name_locked_by_server` (`INTEGER`, default `0`): preserves Server-assigned names across Client reconnects after remote rename.
 
 ## Related Notes
 

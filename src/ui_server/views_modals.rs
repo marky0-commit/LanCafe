@@ -598,19 +598,134 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
         ui.add_space(12.0);
 
+        // 1-Click LAN Auto-Updater Card (zero uninstall needed!)
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
             .rounding(8.0)
             .inner_margin(14.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("General Cafe & Session Settings").strong().size(15.0));
+                let stations = app.server.list_stations_snapshot();
+                let connected_cnt = stations.iter().filter(|s| s.connected).count();
+                let outdated_cnt = stations
+                    .iter()
+                    .filter(|s| s.connected && !s.client_version.is_empty() && s.client_version != crate::config::APP_VERSION)
+                    .count();
+                ui.label(RichText::new("1-Click LAN Client Auto-Updater").strong().size(15.0));
+                ui.label(
+                    RichText::new(format!(
+                        "Server v{}  •  {connected_cnt} connected client(s)  •  {outdated_cnt} update(s) available. Active paid sessions automatically queue the update until the session ends.",
+                        crate::config::APP_VERSION
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Push This Server's lancafe.exe to All Clients")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.accent)
+                            .min_size(egui::vec2(0.0, CTRL_H)),
+                        )
+                        .on_hover_text("Stream this Server's own signed lancafe.exe to every connected Client over encrypted LAN")
+                        .clicked()
+                    {
+                        match std::env::current_exe() {
+                            Ok(exe) => match app.server.push_update_binary(&exe, None) {
+                                Ok(n) => app.toast_info = Some(format!("Pushing v{} to {n} client(s)...", crate::config::APP_VERSION)),
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            },
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Select Custom lancafe.exe...").min_size(egui::vec2(0.0, CTRL_H)))
+                        .on_hover_text("Choose a newer lancafe.exe file to verify (SHA-256 + Ed25519) and push to all Clients")
+                        .clicked()
+                    {
+                        if let Some(custom_path) = crate::ui_server::pick_custom_exe_file() {
+                            match app.server.push_update_binary(&custom_path, None) {
+                                Ok(n) => app.toast_info = Some(format!("Pushing {} to {n} client(s)...", custom_path.display())),
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+
+        // Customizable Idle Auto-Shutdown (Power Saver) Card
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(p.border_width, p.border))
+            .rounding(8.0)
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Idle Auto-Shutdown (Power Saver)").strong().size(15.0));
+                ui.label(
+                    RichText::new("Shows a 20-second cancelable countdown on the Lock Screen before cleanly shutting down idle PCs (never affects active sessions or Maintenance Mode).")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(&mut pol.idle_shutdown_enabled, "Enable Idle Auto-Shutdown")
+                    .on_hover_text("Automatically shut down locked/idle Client PCs after the timeout below");
+                ui.add_enabled_ui(pol.idle_shutdown_enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        ui.label("Timeout:");
+                        for m in [5i64, 10, 15, 30] {
+                            let active = pol.idle_shutdown_minutes == m;
+                            let btn = egui::Button::new(format!("{m} min"))
+                                .fill(if active { p.accent } else { p.bg_panel })
+                                .min_size(egui::vec2(64.0, 28.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(format!("Set idle auto-shutdown timeout to {m} minutes"))
+                                .clicked()
+                            {
+                                pol.idle_shutdown_minutes = m;
+                            }
+                        }
+                        ui.label("Custom:");
+                        ui.add_sized([82.0, 28.0], egui::DragValue::new(&mut pol.idle_shutdown_minutes).range(1..=240).suffix(" min"))
+                            .on_hover_text("Custom timeout in minutes (1–240)");
+                    });
+                });
+            });
+
+        ui.add_space(12.0);
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(p.border_width, p.border))
+            .rounding(8.0)
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("General Cafe, Timer Pill & Session Settings").strong().size(15.0));
                 ui.add_space(8.0);
                 egui::Grid::new("settings_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
                     let field_w = (ui.available_width() * 0.48).clamp(140.0, 320.0);
                     ui.label("Cafe Name:")
                         .on_hover_text("Displayed on Server console and Client Lock Screen");
                     ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(field_w));
+                    ui.end_row();
+
+                    ui.label("Minimal Timer Pill (Bottom-Right):")
+                        .on_hover_text("ON (default): shows ONLY remaining time above taskbar (right-click pill or tray icon for Apps & Chat). OFF: shows menu & hide buttons.");
+                    ui.checkbox(&mut pol.timer_time_only_mode, "Time-Only Minimal Mode");
+                    ui.end_row();
+
+                    ui.label("Low-Time Audio Chime:")
+                        .on_hover_text("Play a soft Windows notification chime alongside the top-right auto-fading 5m / 1m warning toast");
+                    ui.checkbox(&mut pol.low_time_audio_chime, "Play soft chime on 5m / 1m warning");
                     ui.end_row();
 
                     ui.label("Guest Self-End Option:")
@@ -628,11 +743,6 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     ui.add(egui::DragValue::new(&mut pol.cancel_grace_seconds).range(0..=300));
                     ui.end_row();
 
-                    ui.label("Idle Auto-Shutdown (min, 0=off):")
-                        .on_hover_text("Automatically shut down PCs left idle for this many minutes (0 disables)");
-                    ui.add(egui::DragValue::new(&mut pol.idle_shutdown_minutes).range(0..=240));
-                    ui.end_row();
-
                     ui.label("TOFU Client Auto-Approve:")
                         .on_hover_text("Automatically approve newly discovered LAN client PCs");
                     ui.checkbox(&mut pol.auto_approve_clients, "Auto-approve new LAN PCs");
@@ -646,19 +756,23 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 });
             });
 
-        // Instant live sync whenever any restriction toggle or drive checkbox changes
+        // Instant live sync whenever any restriction, timer pill, chime, or idle-shutdown setting changes
         let restrictions_changed = pol.block_task_manager != prev_pol.block_task_manager
             || pol.block_control_panel_settings != prev_pol.block_control_panel_settings
             || pol.block_regedit_shells != prev_pol.block_regedit_shells
             || pol.hide_game_drives_enabled != prev_pol.hide_game_drives_enabled
             || pol.hidden_drives_mask != prev_pol.hidden_drives_mask
-            || pol.block_alt_tab_when_active != prev_pol.block_alt_tab_when_active;
+            || pol.block_alt_tab_when_active != prev_pol.block_alt_tab_when_active
+            || pol.timer_time_only_mode != prev_pol.timer_time_only_mode
+            || pol.low_time_audio_chime != prev_pol.low_time_audio_chime
+            || pol.idle_shutdown_enabled != prev_pol.idle_shutdown_enabled
+            || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes;
 
         app.settings_draft = pol.clone();
         if restrictions_changed {
             if db.save_global_policies(&pol).is_ok() {
                 app.server.broadcast_policies();
-                app.toast_info = Some("Restriction updated and synced live to all Clients.".into());
+                app.toast_info = Some("Setting updated and synced live to all Clients.".into());
             }
         }
 

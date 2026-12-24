@@ -6,23 +6,22 @@ use crate::net::discovery::{discover_server, DiscoveredServer};
 use crate::security::policies::{compute_drive_mask, format_drive_mask_label};
 use crate::security::LockExecutionMode;
 use crate::service::installer::{
-    is_elevated, perform_windows_install, sanitize_windows_hostname,
-    spawn_elevated_install_and_wait, InstallSpec,
+    check_client_uninstall_authorized, is_elevated, perform_windows_install, run_uninstall,
+    sanitize_windows_hostname, spawn_elevated_install_and_wait, InstallSpec, UninstallDataChoice,
 };
 use crate::ui_server::theme::{apply_theme, UiTheme};
 use egui::{Align, Context, Layout, RichText, ScrollArea, Stroke, Vec2};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WizardOutcome {
     Running,
-    LaunchServer,
-    LaunchClient,
+    LaunchServer(PathBuf),
+    LaunchClient(PathBuf),
 }
 
 pub struct SetupWizardApp {
-    paths: DataPaths,
     exec_mode: LockExecutionMode,
     step: u8,
     selected_role: AppRole,
@@ -51,7 +50,6 @@ impl SetupWizardApp {
     pub fn new(paths: DataPaths, exec_mode: LockExecutionMode) -> Self {
         let cfg = paths.load_config();
         Self {
-            paths,
             exec_mode,
             step: 0,
             selected_role: if cfg.role == AppRole::Unconfigured {
@@ -90,7 +88,7 @@ impl SetupWizardApp {
     }
 
     pub fn outcome(&self) -> WizardOutcome {
-        self.outcome
+        self.outcome.clone()
     }
 
     fn current_drive_mask(&self) -> u32 {
@@ -161,9 +159,8 @@ impl SetupWizardApp {
                 return;
             }
         } else {
-            // Write install spec inside our current data folder and elevate via UAC
-            let _ = self.paths.ensure_dirs();
-            let spec_path = self.paths.root.join("install_spec.json");
+            // Prepare spec inside OS temp only if non-elevated UAC elevation is required (never pollutes Downloads\data!)
+            let spec_path = std::env::temp_dir().join(format!("lancafe_install_{}.json", crate::config::new_uuid_v4()));
             let json = match serde_json::to_string_pretty(&spec) {
                 Ok(j) => j,
                 Err(e) => {
@@ -180,11 +177,8 @@ impl SetupWizardApp {
                 self.status_msg = Some(format!("Elevation required to install: {e}"));
                 return;
             }
+            let _ = std::fs::remove_file(&spec_path);
         }
-
-        // Point local pointer config if needed so immediate launch picks up installed directory
-        let _ = self.paths.save_config(&cfg);
-        let _ = PathBuf::from(&target_dir);
 
         // If Client install renamed the Windows Device Name in Live mode, show reboot notice step
         if self.exec_mode.is_live() && self.selected_role == AppRole::Client {
@@ -198,9 +192,10 @@ impl SetupWizardApp {
             }
         }
 
+        let install_pb = PathBuf::from(&target_dir);
         self.outcome = match self.selected_role {
-            AppRole::Server => WizardOutcome::LaunchServer,
-            _ => WizardOutcome::LaunchClient,
+            AppRole::Server => WizardOutcome::LaunchServer(install_pb),
+            _ => WizardOutcome::LaunchClient(install_pb),
         };
     }
 }
@@ -258,7 +253,7 @@ impl eframe::App for SetupWizardApp {
                             let _ = std::process::Command::new("shutdown")
                                 .args(["/r", "/t", "3"])
                                 .spawn();
-                            self.outcome = WizardOutcome::LaunchClient;
+                            self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
                         }
                         if ui
                             .add_sized(
@@ -268,7 +263,7 @@ impl eframe::App for SetupWizardApp {
                             .on_hover_text("Start LanCafe Client immediately and reboot later")
                             .clicked()
                         {
-                            self.outcome = WizardOutcome::LaunchClient;
+                            self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
                         }
                     }
                 });
@@ -561,5 +556,154 @@ impl eframe::App for SetupWizardApp {
         if self.outcome != WizardOutcome::Running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+
+pub struct UninstallDialogApp {
+    paths: DataPaths,
+    cfg: AppConfig,
+    exec_mode: LockExecutionMode,
+    admin_password: String,
+    status_msg: Option<(bool, String)>,
+    done: bool,
+}
+
+impl UninstallDialogApp {
+    pub fn new(paths: DataPaths, cfg: AppConfig, exec_mode: LockExecutionMode) -> Self {
+        Self {
+            paths,
+            cfg,
+            exec_mode,
+            admin_password: String::new(),
+            status_msg: None,
+            done: false,
+        }
+    }
+}
+
+impl eframe::App for UninstallDialogApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        apply_theme(ctx, UiTheme::SlateDark);
+        let p = UiTheme::SlateDark.palette();
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Uninstall LanCafe").size(20.0).strong().color(p.text_primary));
+            ui.add_space(6.0);
+            let is_client_locked = self.cfg.role == AppRole::Client
+                && self.cfg.installed
+                && !self.paths.maintenance_flag_file().is_file();
+            let authorized = check_client_uninstall_authorized(
+                &self.paths,
+                &self.cfg,
+                if self.admin_password.is_empty() {
+                    None
+                } else {
+                    Some(&self.admin_password)
+                },
+            );
+
+            if is_client_locked && !authorized {
+                egui::Frame::none()
+                    .fill(p.offline.linear_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, p.offline))
+                    .rounding(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Protected Client Install")
+                                .strong()
+                                .color(p.offline),
+                        );
+                        ui.label(
+                            "Manual uninstallation of LanCafe Client is blocked outside Maintenance Mode. Turn ON Maintenance Mode from the Server, or enter the offline Admin password below:",
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Admin Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.admin_password)
+                                    .password(true)
+                                    .desired_width(220.0),
+                            );
+                        });
+                    });
+            } else {
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label("Uninstall will stop services, delete Scheduled Tasks, remove Firewall rules & shortcuts, and restore all Windows restrictions & hidden drives.");
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Choose what to do with your data folder:").strong());
+                    });
+            }
+
+            ui.add_space(14.0);
+            ui.add_enabled_ui(authorized && !self.done, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            Vec2::new(220.0, 36.0),
+                            egui::Button::new("Keep Database & Config"),
+                        )
+                        .on_hover_text("Remove program files and OS hooks, but keep data\\ for future reinstall")
+                        .clicked()
+                    {
+                        match run_uninstall(
+                            self.exec_mode,
+                            &self.paths,
+                            &self.cfg,
+                            UninstallDataChoice::KeepData,
+                            Some(&self.admin_password),
+                        ) {
+                            Ok(msg) => {
+                                self.status_msg = Some((true, msg));
+                                self.done = true;
+                            }
+                            Err(e) => self.status_msg = Some((false, e.to_string())),
+                        }
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(240.0, 36.0),
+                            egui::Button::new(RichText::new("Delete Everything Completely").strong().color(egui::Color32::WHITE))
+                                .fill(p.offline),
+                        )
+                        .on_hover_text("Remove 100% of installed files, database, configs, keys, and logs")
+                        .clicked()
+                    {
+                        match run_uninstall(
+                            self.exec_mode,
+                            &self.paths,
+                            &self.cfg,
+                            UninstallDataChoice::DeleteEverything,
+                            Some(&self.admin_password),
+                        ) {
+                            Ok(msg) => {
+                                self.status_msg = Some((true, msg));
+                                self.done = true;
+                            }
+                            Err(e) => self.status_msg = Some((false, e.to_string())),
+                        }
+                    }
+                });
+            });
+
+            if let Some((ok, msg)) = &self.status_msg {
+                ui.add_space(12.0);
+                ui.label(RichText::new(msg).color(if *ok { p.prepaid } else { p.offline }).strong());
+            }
+
+            ui.add_space(14.0);
+            if ui
+                .add_sized(Vec2::new(110.0, 32.0), egui::Button::new(if self.done { "Close" } else { "Cancel" }))
+                .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
     }
 }

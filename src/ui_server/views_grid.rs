@@ -1,5 +1,5 @@
 use crate::billing::session_sm::StationState;
-use crate::config::{format_duration_hms, format_pesos};
+use crate::config::{format_duration_hms, format_pesos, APP_VERSION};
 use crate::net::protocol::PowerAction;
 use crate::security::os_detect::os_tier_label;
 use crate::ui_server::{ServerConsoleApp, StationViewMode};
@@ -28,6 +28,44 @@ fn draw_toolbar_divider(ui: &mut Ui, color: Color32) {
 
 pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
+
+    // Visible Maintenance Mode alert banner when any Client is currently unrestricted
+    let maint_ids: Vec<String> = app
+        .server
+        .list_stations_snapshot()
+        .into_iter()
+        .filter(|s| s.in_maintenance && s.connected)
+        .map(|s| s.id)
+        .collect();
+    if !maint_ids.is_empty() {
+        egui::Frame::none()
+            .fill(p.maint.linear_multiply(0.18))
+            .stroke(Stroke::new(1.5_f32, p.maint))
+            .rounding(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "▲ {} station(s) in MAINTENANCE MODE (UNRESTRICTED — OS restrictions & hidden drives lifted)",
+                            maint_ids.len()
+                        ))
+                        .strong()
+                        .color(p.maint),
+                    );
+                    if ui
+                        .button("Re-Lock All")
+                        .on_hover_text("Turn Maintenance Mode OFF and immediately re-apply lockdown policies on these PCs")
+                        .clicked()
+                    {
+                        for id in &maint_ids {
+                            app.server.set_maintenance(id, false);
+                        }
+                    }
+                });
+            });
+        ui.add_space(8.0);
+    }
 
     // Brownout recovery banner
     let recovered_count = app.server.state.lock().recovered_banner_count;
@@ -301,7 +339,7 @@ fn render_table_view(
                     .min_col_width(72.0)
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| {
-                        for h in ["Station", "Status", "User / Label", "Timer", "Charge", "IP / OS", "RAM", "Live"] {
+                        for h in ["Station", "Status", "Version", "User / Label", "Timer", "Charge", "IP / OS", "RAM", "Live"] {
                             ui.label(RichText::new(h).strong().color(p.text_muted));
                         }
                         ui.end_row();
@@ -317,6 +355,25 @@ fn render_table_view(
                                 app.selected_terminal_id = Some(st.id.clone());
                             }
                             ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
+                            if let Some(ref upd) = st.update_status {
+                                ui.colored_label(p.open_time, upd);
+                            } else if !st.client_version.is_empty() {
+                                let outdated = st.connected && st.client_version != APP_VERSION;
+                                if outdated {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(p.open_time, format!("v{} • Update", st.client_version));
+                                        if ui.small_button("Push").on_hover_text("Push Server's binary to this Client").clicked() {
+                                            if let Ok(exe) = std::env::current_exe() {
+                                                let _ = app.server.push_update_binary(&exe, Some(st.id.clone()));
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    ui.colored_label(p.prepaid, format!("v{}", st.client_version));
+                                }
+                            } else {
+                                ui.label("—");
+                            }
                             ui.label(st.session.as_ref().map(|x| x.display_label.as_str()).unwrap_or("-"));
                             let t_txt = st
                                 .session
@@ -442,6 +499,30 @@ fn render_cards_view(
                     name_right = msg_rect.min.x - 6.0;
                 }
 
+                let is_outdated = st.connected && !st.client_version.is_empty() && st.client_version != APP_VERSION;
+                if is_outdated || st.update_status.is_some() {
+                    let upd_txt = if let Some(ref u) = st.update_status {
+                        truncate_chars(u, 12)
+                    } else {
+                        "UPD".into()
+                    };
+                    let upd_w = (upd_txt.len() as f32 * 6.0 + 10.0).clamp(36.0, 84.0);
+                    let upd_rect = egui::Rect::from_min_size(
+                        egui::pos2(name_right - upd_w, rect.min.y + 13.0),
+                        Vec2::new(upd_w, 20.0),
+                    );
+                    painter.rect_filled(upd_rect, 10.0, p.open_time.linear_multiply(0.22));
+                    painter.rect_stroke(upd_rect, 10.0, Stroke::new(1.0_f32, p.open_time.linear_multiply(0.8)));
+                    painter.text(
+                        upd_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        upd_txt,
+                        egui::FontId::proportional(9.5),
+                        p.open_time,
+                    );
+                    name_right = upd_rect.min.x - 6.0;
+                }
+
                 let name_max_chars = ((name_right - (rect.min.x + 12.0)) / 8.0).floor().max(6.0) as usize;
                 painter.text(
                     egui::pos2(rect.min.x + 12.0, rect.min.y + 14.0),
@@ -511,11 +592,16 @@ fn render_cards_view(
                     Stroke::new(1.0_f32, p.border.linear_multiply(0.7)),
                 );
 
-                // Footer row: User/Amount (left) + [Live] button (right)
-                let footer_left = if let Some(sess) = &st.session {
-                    format!("{}  •  {}", sess.display_label, format_pesos(sess.current_due_centavos()))
+                // Footer row: User/Amount + version (left) + [Live] button (right)
+                let ver_tag = if st.client_version.is_empty() {
+                    String::new()
                 } else {
-                    format!("Idle  •  {} MB RAM", st.ram_mb)
+                    format!("  •  v{}", st.client_version)
+                };
+                let footer_left = if let Some(sess) = &st.session {
+                    format!("{}  •  {}{}", sess.display_label, format_pesos(sess.current_due_centavos()), ver_tag)
+                } else {
+                    format!("Idle  •  {} MB{}", st.ram_mb, ver_tag)
                 };
                 let footer_max_chars = ((live_rect.min.x - rect.min.x - 20.0) / 6.6).floor().max(8.0) as usize;
                 painter.text(
@@ -593,6 +679,15 @@ fn render_cards_view(
                         }
                         if ui.button(if st.in_maintenance { "Re-Lock PC" } else { "Maintenance Unlock" }).clicked() {
                             app.server.set_maintenance(&st.id, !st.in_maintenance);
+                            ui.close_menu();
+                        }
+                        if st.connected && ui.button("Push Update to This PC").clicked() {
+                            if let Ok(exe) = std::env::current_exe() {
+                                match app.server.push_update_binary(&exe, Some(st.id.clone())) {
+                                    Ok(n) => app.toast_info = Some(format!("Sending update to {n} station(s).")),
+                                    Err(e) => app.toast_error = Some(e.to_string()),
+                                }
+                            }
                             ui.close_menu();
                         }
                         if ui.button("Wake-on-LAN").clicked() {

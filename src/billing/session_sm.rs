@@ -119,6 +119,8 @@ pub struct StationRuntime {
     pub idle_since_utc_ms: i64,
     pub ram_mb: u32,
     pub unread_chat: i64,
+    pub client_version: String,
+    pub update_status: Option<String>,
     pub session: Option<ActiveSessionView>,
     pub idle_shutdown_sent: bool,
 }

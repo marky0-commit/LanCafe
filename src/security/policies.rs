@@ -76,43 +76,6 @@ pub fn format_drive_mask_label(mask: u32) -> String {
     }
 }
 
-pub fn blocked_executables_for_config(cfg: &RestrictionConfig, tier: WindowsTier) -> Vec<&'static str> {
-    let mut list = Vec::new();
-    if cfg.block_task_manager {
-        list.extend_from_slice(&[
-            "Taskmgr.exe",
-            "procexp.exe",
-            "procexp64.exe",
-            "ProcessHacker.exe",
-            "SystemInformer.exe",
-        ]);
-    }
-    if cfg.block_control_panel_settings {
-        list.extend_from_slice(&[
-            "SystemSettings.exe",
-            "control.exe",
-            "msconfig.exe",
-            "netplwiz.exe",
-        ]);
-    }
-    if cfg.block_regedit_shells {
-        list.extend_from_slice(&[
-            "regedit.exe",
-            "regedt32.exe",
-            "cmd.exe",
-            "powershell.exe",
-            "pwsh.exe",
-            "mmc.exe",
-            "wt.exe",
-            "WindowsTerminal.exe",
-        ]);
-        if tier == WindowsTier::Windows11 {
-            list.push("OpenConsole.exe");
-        }
-    }
-    list
-}
-
 fn set_or_delete_dword(
     backend: &dyn RegistryBackend,
     root: RegRoot,
@@ -128,20 +91,23 @@ fn set_or_delete_dword(
 
 /// Applies granular kiosk policies to **both `HKLM` and `HKCU`** (gracefully tolerating HKLM access denied
 /// when running un-elevated, while succeeding fully when elevated/Service or on `InMemoryRegBackend`).
+///
+/// Decision #4 (Zero Explorer `"Restrictions"` modals): never sets `DisallowRun=1`.
+/// Blocked executables (`cmd.exe`, `powershell.exe`, `wt.exe`, `regedit.exe`, `Taskmgr.exe`, etc.)
+/// are terminated silently by the 300ms process watchdog instead.
 pub fn apply_lockdown_policies(
     backend: &dyn RegistryBackend,
     backup_path: Option<&Path>,
     cfg: RestrictionConfig,
-    tier: WindowsTier,
+    _tier: WindowsTier,
     journal: &SecurityJournal,
 ) -> AppResult<PolicyBackupSnapshot> {
+    let had_backup = backup_path.map(|p| p.exists()).unwrap_or(false);
     let mut snapshot = backup_path
         .and_then(PolicyBackupSnapshot::load)
         .unwrap_or_default();
 
     let eff_mask = cfg.effective_drives_mask();
-    let blocked = blocked_executables_for_config(&cfg, tier);
-    let disallow_on = !blocked.is_empty();
 
     for root in [RegRoot::Hkcu, RegRoot::Hklm] {
         // System policies
@@ -152,50 +118,91 @@ pub fn apply_lockdown_policies(
             ("DisableChangePassword", Some(1)),
         ];
         for (name, val) in system_entries {
-            snapshot.capture_if_missing(backend, root, POL_SYSTEM, name);
+            if !had_backup {
+                // Capture only clean pre-install baselines; never poison backup with self-written `1`s
+                let prior = backend.get_value(root, POL_SYSTEM, name);
+                if prior != Some(RegValue::Dword(1)) {
+                    snapshot.capture_if_missing(backend, root, POL_SYSTEM, name);
+                }
+            }
             set_or_delete_dword(backend, root, POL_SYSTEM, name, val);
         }
 
-        // Explorer policies including dual-hive NoDrives + NoViewOnDrive
+        // Explorer policies including dual-hive NoDrives + NoViewOnDrive (DisallowRun ALWAYS cleared!)
         let drive_val = if eff_mask > 0 { Some(eff_mask) } else { None };
         let explorer_entries = [
             ("NoLogoff", Some(1)),
             ("NoClose", Some(1)),
             ("NoControlPanel", if cfg.block_control_panel_settings { Some(1) } else { None }),
             ("NoWinKeys", Some(1)),
-            ("DisallowRun", if disallow_on { Some(1) } else { None }),
+            ("DisallowRun", None),
             ("NoDrives", drive_val),
             ("NoViewOnDrive", drive_val),
         ];
         for (name, val) in explorer_entries {
-            snapshot.capture_if_missing(backend, root, POL_EXPLORER, name);
+            if !had_backup && name != "DisallowRun" {
+                let prior = backend.get_value(root, POL_EXPLORER, name);
+                let is_self_locked = match name {
+                    "NoDrives" | "NoViewOnDrive" => prior == Some(RegValue::Dword(eff_mask)) && eff_mask > 0,
+                    _ => prior == Some(RegValue::Dword(1)),
+                };
+                if !is_self_locked {
+                    snapshot.capture_if_missing(backend, root, POL_EXPLORER, name);
+                }
+            }
             set_or_delete_dword(backend, root, POL_EXPLORER, name, val);
         }
 
-        // DisallowRun executable slots (clear stale slots when toggles are switched OFF)
+        // Clear any leftover DisallowRun executable slots from older versions
         for slot in 1..=MAX_DISALLOW_SLOTS {
             let key_name = slot.to_string();
-            snapshot.capture_if_missing(backend, root, POL_DISALLOW_RUN, &key_name);
-            if let Some(exe) = blocked.get(slot - 1) {
-                let _ = backend.set_value(
-                    root,
-                    POL_DISALLOW_RUN,
-                    &key_name,
-                    &RegValue::String((*exe).to_string()),
-                );
-            } else {
-                let _ = backend.delete_value(root, POL_DISALLOW_RUN, &key_name);
-            }
+            let _ = backend.delete_value(root, POL_DISALLOW_RUN, &key_name);
         }
     }
 
     if let Some(p) = backup_path {
-        let _ = snapshot.save(p);
+        if !had_backup {
+            let _ = snapshot.save(p);
+        }
     }
     journal.record(SecurityAction::PoliciesApplied {
         hidden_drives_mask: eff_mask,
     });
     Ok(snapshot)
+}
+
+/// Unconditionally lifts EVERY LanCafe OS restriction & hidden drive key in **both `HKCU` and `HKLM`**.
+/// Immune to poisoned or missing `policy_backup.json` snapshots (used by Maintenance Mode and Uninstall).
+pub fn lift_all_lockdown_policies(
+    backend: &dyn RegistryBackend,
+    journal: &SecurityJournal,
+) -> AppResult<()> {
+    for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+        for name in [
+            "DisableTaskMgr",
+            "DisableRegistryTools",
+            "DisableLockWorkstation",
+            "DisableChangePassword",
+        ] {
+            let _ = backend.delete_value(root, POL_SYSTEM, name);
+        }
+        for name in [
+            "NoLogoff",
+            "NoClose",
+            "NoControlPanel",
+            "NoWinKeys",
+            "DisallowRun",
+            "NoDrives",
+            "NoViewOnDrive",
+        ] {
+            let _ = backend.delete_value(root, POL_EXPLORER, name);
+        }
+        for slot in 1..=MAX_DISALLOW_SLOTS {
+            let _ = backend.delete_value(root, POL_DISALLOW_RUN, &slot.to_string());
+        }
+    }
+    journal.record(SecurityAction::PoliciesRestored);
+    Ok(())
 }
 
 pub fn restore_lockdown_policies(
@@ -421,5 +428,43 @@ mod tests {
         assert_eq!(reg.get_value(RegRoot::Hkcu, POL_SYSTEM, "DisableTaskMgr"), None);
         assert_eq!(reg.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives"), Some(RegValue::Dword(0)));
         assert_eq!(reg.get_value(RegRoot::Hklm, POL_EXPLORER, "NoDrives"), None);
+    }
+
+    #[test]
+    fn maintenance_lift_clears_both_hives_even_without_clean_backup() {
+        let reg = InMemoryRegBackend::new();
+        let journal = SecurityJournal::new();
+
+        // Simulate a poisoned/locked registry with DisallowRun left over from v1.2
+        for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+            reg.set_value(root, POL_SYSTEM, "DisableTaskMgr", &RegValue::Dword(1)).unwrap();
+            reg.set_value(root, POL_SYSTEM, "DisableRegistryTools", &RegValue::Dword(1)).unwrap();
+            reg.set_value(root, POL_EXPLORER, "NoControlPanel", &RegValue::Dword(1)).unwrap();
+            reg.set_value(root, POL_EXPLORER, "NoClose", &RegValue::Dword(1)).unwrap();
+            reg.set_value(root, POL_EXPLORER, "NoDrives", &RegValue::Dword(24)).unwrap();
+            reg.set_value(root, POL_EXPLORER, "NoViewOnDrive", &RegValue::Dword(24)).unwrap();
+            reg.set_value(root, POL_EXPLORER, "DisallowRun", &RegValue::Dword(1)).unwrap();
+            reg.set_value(root, POL_DISALLOW_RUN, "1", &RegValue::String("cmd.exe".into())).unwrap();
+        }
+
+        // Apply v1.3 lockdown -> DisallowRun MUST be cleared to prevent Explorer Restrictions popups
+        let _ = apply_lockdown_policies(&reg, None, RestrictionConfig::default(), WindowsTier::Windows11, &journal).unwrap();
+        for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "DisallowRun"), None);
+            assert_eq!(reg.get_value(root, POL_DISALLOW_RUN, "1"), None);
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableTaskMgr"), Some(RegValue::Dword(1)));
+        }
+
+        // Unconditional maintenance lift clears EVERYTHING in BOTH hives without needing a backup
+        lift_all_lockdown_policies(&reg, &journal).unwrap();
+        for root in [RegRoot::Hkcu, RegRoot::Hklm] {
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableTaskMgr"), None);
+            assert_eq!(reg.get_value(root, POL_SYSTEM, "DisableRegistryTools"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoControlPanel"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoClose"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoDrives"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "NoViewOnDrive"), None);
+            assert_eq!(reg.get_value(root, POL_EXPLORER, "DisallowRun"), None);
+        }
     }
 }

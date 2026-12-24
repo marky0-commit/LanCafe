@@ -47,6 +47,16 @@ impl Database {
             &[SqlParam::Int(1), SqlParam::Int(now)],
         )?;
 
+        // Idempotent v1.3 column migrations on `terminals`
+        let _ = conn.execute(
+            "ALTER TABLE terminals ADD COLUMN client_version TEXT NOT NULL DEFAULT ''",
+            &[],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE terminals ADD COLUMN name_locked_by_server INTEGER NOT NULL DEFAULT 0",
+            &[],
+        );
+
         // Seed default Standard Rate: PHP 1 = 6 minutes (360 seconds), PHP 10 = 60 min
         conn.execute(
             "INSERT OR IGNORE INTO tariffs (id, name, seconds_per_peso, min_open_pesos, is_default, updated_utc_ms) \
@@ -81,7 +91,10 @@ impl Database {
             ("cancel_grace_seconds", "30".to_string()),
             ("allow_guest_self_end", "0".to_string()),
             ("close_launchers_on_end", "1".to_string()),
-            ("idle_shutdown_minutes", "0".to_string()),
+            ("timer_time_only_mode", "1".to_string()),
+            ("low_time_audio_chime", "1".to_string()),
+            ("idle_shutdown_enabled", "0".to_string()),
+            ("idle_shutdown_minutes", "15".to_string()),
             ("auto_approve_clients", "1".to_string()),
             ("app_allowlist_csv", DEFAULT_ALLOWLIST_CSV.to_string()),
         ];

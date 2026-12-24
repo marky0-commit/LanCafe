@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -9,16 +10,17 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Supervises the interactive desktop `--client-agent` process from Session 0.
+/// Supervises the interactive desktop `--client-agent` process from Session 0 (`SYSTEM`).
 pub fn run_agent_supervisor(stop: Arc<AtomicBool>) {
     let exe_path = match std::env::current_exe() {
-        Ok(p) => p.to_string_lossy().into_owned(),
+        Ok(p) => p,
         Err(_) => return,
     };
-    let cmd_line = format!("\"{exe_path}\" --client-agent");
+    let work_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+    let cmd_line = format!("\"{}\" --client-agent", exe_path.display());
 
     while !stop.load(Ordering::Relaxed) {
-        if let Some(proc_handle) = spawn_in_active_console_session(&cmd_line) {
+        if let Some(proc_handle) = spawn_in_active_console_session(&cmd_line, work_dir) {
             unsafe {
                 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
                 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -31,16 +33,23 @@ pub fn run_agent_supervisor(stop: Arc<AtomicBool>) {
                 let _ = CloseHandle(proc_handle);
             }
         }
-        // Respawn delay capped at 250ms per architecture spec
+        // Respawn delay capped at 250ms so the kiosk stays locked across sign-out/kill attempts
         thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn spawn_in_active_console_session(cmd_line: &str) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+/// Launches `--client-agent` elevated inside the active interactive console session (`winsta0\default`).
+/// Uses the service's own elevated `SYSTEM` token duplicated with `TokenSessionId` so binaries with
+/// `<requestedExecutionLevel level="requireAdministrator" />` never fail with `ERROR_ELEVATION_REQUIRED (740)`.
+fn spawn_in_active_console_session(
+    cmd_line: &str,
+    work_dir: &Path,
+) -> Option<windows_sys::Win32::Foundation::HANDLE> {
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::Security::{
-            DuplicateTokenEx, SecurityIdentification, TokenPrimary,
+            DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
+            TokenSessionId,
         };
         const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
         use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -48,35 +57,66 @@ fn spawn_in_active_console_session(cmd_line: &str) -> Option<windows_sys::Win32:
             WTSGetActiveConsoleSessionId, WTSQueryUserToken,
         };
         use windows_sys::Win32::System::Threading::{
-            CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+            CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, CREATE_UNICODE_ENVIRONMENT,
+            PROCESS_INFORMATION, STARTUPINFOW,
         };
 
         let session_id = WTSGetActiveConsoleSessionId();
         if session_id == u32::MAX {
             return None;
         }
+
+        // Wait until an interactive user session is actually logged on to `session_id`
         let mut user_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
         if WTSQueryUserToken(session_id, &mut user_token) == 0 {
             return None;
         }
-        let mut primary_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-        let dup_ok = DuplicateTokenEx(
-            user_token,
-            MAXIMUM_ALLOWED,
-            std::ptr::null(),
-            SecurityIdentification,
-            TokenPrimary,
-            &mut primary_token,
-        );
+        let mut env_block: *mut core::ffi::c_void = std::ptr::null_mut();
+        let _ = CreateEnvironmentBlock(&mut env_block, user_token, 0);
         let _ = CloseHandle(user_token);
-        if dup_ok == 0 {
+
+        // Duplicate our own elevated SYSTEM token and retarget it to the active console session ID
+        let mut sys_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), MAXIMUM_ALLOWED, &mut sys_token) == 0 {
+            if !env_block.is_null() {
+                let _ = DestroyEnvironmentBlock(env_block);
+            }
             return None;
         }
 
-        let mut env_block: *mut core::ffi::c_void = std::ptr::null_mut();
-        let _ = CreateEnvironmentBlock(&mut env_block, primary_token, 0);
+        let mut primary_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        let dup_ok = DuplicateTokenEx(
+            sys_token,
+            MAXIMUM_ALLOWED,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        );
+        let _ = CloseHandle(sys_token);
+        if dup_ok == 0 {
+            if !env_block.is_null() {
+                let _ = DestroyEnvironmentBlock(env_block);
+            }
+            return None;
+        }
+
+        let set_ok = SetTokenInformation(
+            primary_token,
+            TokenSessionId,
+            &session_id as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if set_ok == 0 {
+            let _ = CloseHandle(primary_token);
+            if !env_block.is_null() {
+                let _ = DestroyEnvironmentBlock(env_block);
+            }
+            return None;
+        }
 
         let mut cmd_w = to_wide_null(cmd_line);
+        let work_w = to_wide_null(&work_dir.to_string_lossy());
         let mut desktop_w = to_wide_null("winsta0\\default");
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -92,7 +132,7 @@ fn spawn_in_active_console_session(cmd_line: &str) -> Option<windows_sys::Win32:
             0,
             CREATE_UNICODE_ENVIRONMENT,
             env_block,
-            std::ptr::null(),
+            work_w.as_ptr(),
             &si,
             &mut pi,
         );

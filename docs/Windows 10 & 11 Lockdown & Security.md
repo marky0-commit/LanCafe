@@ -10,7 +10,7 @@ aliases:
   - Security & Lockdown
   - Lockdown
   - NoDrives
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -58,6 +58,19 @@ $$\text{DriveMask} = \sum_{d \in \text{Hidden}} 2^{(\text{ASCII}(d) - \text{ASCI
 
 - `policy_backup.json` records prior existence & values for **both `HKLM` and `HKCU`** before first modification.
 - Pressing **`Ctrl+Shift+Alt+U`** (or clicking **`Maint`** on Server) verifies Admin password (online or offline cached Argon2id hash), suspends hooks/watchdog, restores original policies, and refreshes Explorer. Pressing `Ctrl+Shift+Alt+U` again re-applies restrictions and re-locks.
+
+## Planned v1.3 Security & Maintenance Fixes
+
+### 1. Frozen Explorer `"Restrictions"` Modal Root Cause & Fix
+- **Root Cause (`src/security/cleanup.rs:105, 157–178` & `src/security/policies.rs:163, 166`):** Stage 2 skipped `PROTECTED_CORE_PROCESSES` (`explorer.exe`), **but Stage 1 (`enum_close_windows`) posted `WM_CLOSE` to every visible top-level window in the session without checking process name or window class**. Sending `WM_CLOSE` to `explorer.exe`'s `Progman` desktop / `Shell_TrayWnd` taskbar triggers Explorer's shutdown handler, which collides with `Policies\Explorer\NoClose=1` and pops up one modal `"Restrictions: This operation has been cancelled..."` dialog per shell window while blocking for `1200ms`. `Policies\Explorer\DisallowRun=1` can also trigger the same modal on shell-launched blocked filenames.
+- **Planned Fix:** Filter `enum_close_windows` via `should_terminate_on_session_end` + explicit skip list (`Progman`, `Shell_TrayWnd`, `SecondaryTrayWnd`, `WorkerW`, `NotifyIconOverflowWindow`, `Windows.UI.Core.CoreWindow`, `XamlExplorerHostIslandWindow`), run cleanup asynchronously off the UI/network thread (`250ms` grace), and remove Explorer's modal-popping `DisallowRun` flag completely (enforced silently by a `300ms` process watchdog).
+
+### 2. Unconditional Dual-Hive Lift for Maintenance Mode
+- **Root Cause (`src/security/policies.rs:138`, `src/security/backup.rs`, `src/ui_client/lock_overlay.rs:401`):** A poisoned `policy_backup.json` (captured while policies were already active across `Downloads\data` vs installed `data` or after an unclean reboot) caused `restore_lockdown_policies` to write locked values (`DisableTaskMgr=1`, `NoDrives=24`, etc.) back during Maintenance Mode. Non-elevated runs also could not clear `HKLM` policies.
+- **Planned Fix:** Add `lift_all_lockdown_policies(&backend, &journal)` that **unconditionally deletes/clears** every LanCafe policy key (`DisableTaskMgr`, `DisableRegistryTools`, `DisableLockWorkstation`, `DisableChangePassword`, `NoLogoff`, `NoClose`, `NoControlPanel`, `NoWinKeys`, `DisallowRun` + slots `1..30`, `NoDrives`, `NoViewOnDrive`) across **both `HKLM` and `HKCU`**, broadcasts `WM_SETTINGCHANGE("Policy"/"ShellState")` + `SHChangeNotify`, and refreshes Explorer immediately. Protect `policy_backup.json` so self-written locked values never overwrite clean pre-install baselines.
+
+### 3. Maintenance-Mode-Gated Client Uninstall
+- Running `--uninstall` (or Add/Remove Programs) on an installed **Client** refuses unless the Client is currently in **Maintenance Mode** (or the admin verifies the Admin password offline when Server is unreachable).
 
 ## Related Notes
 

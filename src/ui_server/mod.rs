@@ -5,12 +5,12 @@ pub mod views_inspector;
 pub mod views_modals;
 
 use crate::billing::session_sm::StationState;
-use crate::config::{detect_local_ipv4, format_pesos, monotonic_ms, AppConfig, DataPaths};
+use crate::config::{detect_local_ipv4, format_pesos, monotonic_ms, AppConfig, DataPaths, APP_VERSION};
 use crate::db::repo::GlobalPolicies;
 use crate::db::Database;
 use crate::net::server::{LanServer, PendingCheckout, StreamTargetSpec};
 use crate::security::LockExecutionMode;
-use crate::ui_server::setup_wizard::{SetupWizardApp, WizardOutcome};
+use crate::ui_server::setup_wizard::{SetupWizardApp, UninstallDialogApp, WizardOutcome};
 use crate::ui_server::theme::{apply_font_scale, apply_theme, install_windows_system_fonts, Palette, UiTheme};
 use egui::{Align, Context, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
 use std::collections::HashMap;
@@ -81,6 +81,8 @@ pub struct ServerConsoleApp {
     pub shift_float_pesos: i64,
     pub shift_counted_pesos: i64,
     pub settings_draft: GlobalPolicies,
+    pub rename_station_for_id: Option<String>,
+    pub rename_station_draft: String,
     pub last_header_left_rect: Rect,
     pub last_header_right_rect: Rect,
 }
@@ -141,6 +143,8 @@ impl ServerConsoleApp {
             shift_float_pesos: 500,
             shift_counted_pesos: 500,
             settings_draft: pol,
+            rename_station_for_id: None,
+            rename_station_draft: String::new(),
             last_header_left_rect: Rect::NOTHING,
             last_header_right_rect: Rect::NOTHING,
         }
@@ -402,7 +406,7 @@ impl ServerConsoleApp {
 
                     left_ui
                         .label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
-                        .on_hover_text("LanCafe v1.1 Server Console");
+                        .on_hover_text(format!("LanCafe v{APP_VERSION} Server Console"));
                     left_ui.separator();
 
                     ScrollArea::horizontal()
@@ -453,7 +457,7 @@ impl ServerConsoleApp {
                     left_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                     left_ui
                         .label(RichText::new("LanCafe").size(18.0).strong().color(p.accent))
-                        .on_hover_text("LanCafe v1.1 Server Console");
+                        .on_hover_text(format!("LanCafe v{APP_VERSION} Server Console"));
 
                     self.last_header_left_rect = left_ui.min_rect().intersect(left_rect);
                     self.last_header_right_rect = right_used;
@@ -509,6 +513,9 @@ impl ServerConsoleApp {
                             .color(p.text_muted),
                     )
                     .on_hover_text("Clients auto-discover this address over UDP or can enter IP:Port manually");
+                    ui.separator();
+                    ui.label(RichText::new(format!("v{APP_VERSION}")).monospace().strong().color(p.accent))
+                        .on_hover_text("LanCafe Server version");
                 });
             });
 
@@ -670,8 +677,51 @@ pub fn run_setup_wizard(paths: DataPaths, exec_mode: LockExecutionMode) -> Wizar
     if res.is_err() {
         return WizardOutcome::Running;
     }
-    let out = *outcome_cell.lock();
+    let out = outcome_cell.lock().clone();
     out
+}
+
+pub fn run_uninstall_dialog(paths: DataPaths, cfg: AppConfig, exec_mode: LockExecutionMode) {
+    let _ = run_with_renderer_fallback("Uninstall LanCafe", [520.0, 260.0], move |cc| {
+        install_windows_system_fonts(&cc.egui_ctx);
+        Ok(Box::new(UninstallDialogApp::new(paths.clone(), cfg.clone(), exec_mode)))
+    });
+}
+
+/// Opens native Windows `IFileOpenDialog` filtered to `*.exe` for the 1-Click LAN Updater.
+pub fn pick_custom_exe_file() -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let res = (|| -> Option<std::path::PathBuf> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let name_w: Vec<u16> = "LanCafe Executable (*.exe)\0".encode_utf16().collect();
+            let spec_w: Vec<u16> = "*.exe\0".encode_utf16().collect();
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name_w.as_ptr()),
+                pszSpec: PCWSTR(spec_w.as_ptr()),
+            }];
+            let _ = dlg.SetFileTypes(&filters);
+            dlg.Show(None).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            s.map(std::path::PathBuf::from)
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 struct SetupWizardWrapper {
@@ -738,6 +788,8 @@ mod tests {
                     idle_since_utc_ms: now_utc_ms(),
                     ram_mb: 16,
                     unread_chat: 2,
+                    client_version: APP_VERSION.to_string(),
+                    update_status: None,
                     idle_shutdown_sent: false,
                     session: Some(ActiveSessionView {
                         id: "sess-1".into(),

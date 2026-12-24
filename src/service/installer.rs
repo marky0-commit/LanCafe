@@ -1,8 +1,7 @@
-use crate::config::{AppConfig, DataPaths, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
+use crate::config::{verify_password, AppConfig, AppRole, DataPaths, APP_VERSION, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::security::backup::PolicyBackupSnapshot;
-use crate::security::policies::{refresh_explorer_shell, restore_lockdown_policies};
+use crate::security::policies::{lift_all_lockdown_policies, refresh_explorer_shell};
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
 use crate::service::SERVICE_NAME;
 use serde::{Deserialize, Serialize};
@@ -15,6 +14,14 @@ pub const RUN_KEY_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE_SERVER: &str = "LanCafeServer";
 pub const RUN_VALUE_CLIENT_AGENT: &str = "LanCafeClientAgent";
 pub const UNINSTALL_KEY_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LanCafe";
+pub const TASK_NAME_SERVER: &str = r"LanCafe\LanCafeServer";
+pub const TASK_NAME_CLIENT: &str = r"LanCafe\LanCafeClient";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallDataChoice {
+    KeepData,
+    DeleteEverything,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallSpec {
@@ -120,13 +127,11 @@ pub fn sync_windows_computer_name(
         .collect();
     unsafe {
         let ok_dns = SetComputerNameExW(ComputerNamePhysicalDnsHostname, wide.as_ptr());
-        if ok_dns == 0 {
-            let ok_nb = SetComputerNameExW(ComputerNamePhysicalNetBIOS, wide.as_ptr());
-            if ok_nb == 0 {
-                return Err(AppError::Policy(format!(
-                    "Failed to rename Windows PC to '{sanitized}' (Administrator required)"
-                )));
-            }
+        let ok_nb = SetComputerNameExW(ComputerNamePhysicalNetBIOS, wide.as_ptr());
+        if ok_dns == 0 && ok_nb == 0 {
+            return Err(AppError::Policy(format!(
+                "Failed to rename Windows PC to '{sanitized}' (Administrator required)"
+            )));
         }
     }
 
@@ -337,18 +342,40 @@ pub fn remove_firewall_rules(exec_mode: LockExecutionMode) {
         .output();
 }
 
+fn clear_legacy_run_entries() {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_SET_VALUE};
+    use winreg::RegKey;
+    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) {
+        let _ = key.delete_value(RUN_VALUE_SERVER);
+        let _ = key.delete_value(RUN_VALUE_CLIENT_AGENT);
+    }
+}
+
+fn delete_scheduled_task(name: &str) {
+    let _ = Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).output();
+}
+
+fn create_high_privilege_logon_task(task_name: &str, exe_path: &Path, arg: &str) -> AppResult<()> {
+    let tr = format!("\"{}\" {arg}", exe_path.display());
+    let status = Command::new("schtasks")
+        .args(["/Create", "/TN", task_name, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])
+        .status()?;
+    if !status.success() {
+        return Err(AppError::Policy(format!(
+            "Failed to create elevated Scheduled Task '{task_name}' (Admin required)"
+        )));
+    }
+    Ok(())
+}
+
 pub fn register_server_autostart(exec_mode: LockExecutionMode, exe_path: &Path) -> AppResult<()> {
     if !exec_mode.is_live() {
         return Ok(());
     }
-    use winreg::enums::*;
-    use winreg::RegKey;
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (key, _) = hklm.create_subkey(RUN_KEY_PATH)?;
-    let cmd = format!("\"{}\" --server", exe_path.display());
-    key.set_value(RUN_VALUE_SERVER, &cmd)?;
-    let _ = key.delete_value(RUN_VALUE_CLIENT_AGENT);
-    Ok(())
+    // Clear legacy HKLM\...\Run entries (Windows blocks requireAdministrator binaries in Run)
+    clear_legacy_run_entries();
+    delete_scheduled_task(TASK_NAME_CLIENT);
+    create_high_privilege_logon_task(TASK_NAME_SERVER, exe_path, "--server")
 }
 
 pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) -> AppResult<()> {
@@ -375,14 +402,10 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
         .output();
     let _ = Command::new("sc").args(["start", SERVICE_NAME]).output();
 
-    // Also register interactive agent logon entry (guarded by Global\LanCafeClientInstance mutex)
-    use winreg::enums::*;
-    use winreg::RegKey;
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (key, _) = hklm.create_subkey(RUN_KEY_PATH)?;
-    let cmd = format!("\"{}\" --client-agent", exe_path.display());
-    key.set_value(RUN_VALUE_CLIENT_AGENT, &cmd)?;
-    let _ = key.delete_value(RUN_VALUE_SERVER);
+    // Elevated ONLOGON Scheduled Task guarantees launch even with requireAdministrator manifest
+    clear_legacy_run_entries();
+    delete_scheduled_task(TASK_NAME_SERVER);
+    let _ = create_high_privilege_logon_task(TASK_NAME_CLIENT, exe_path, "--client-agent");
     Ok(())
 }
 
@@ -394,7 +417,7 @@ pub fn register_uninstall_entry(exec_mode: LockExecutionMode, install_dir: &Path
     use winreg::RegKey;
     if let Ok((key, _)) = RegKey::predef(HKEY_LOCAL_MACHINE).create_subkey(UNINSTALL_KEY_PATH) {
         let _ = key.set_value("DisplayName", &"LanCafe");
-        let _ = key.set_value("DisplayVersion", &"1.1.0");
+        let _ = key.set_value("DisplayVersion", &APP_VERSION);
         let _ = key.set_value("Publisher", &"Mark Harvey Dolera");
         let _ = key.set_value("InstallLocation", &install_dir.to_string_lossy().as_ref());
         let _ = key.set_value("UninstallString", &format!("\"{}\" --uninstall", exe_path.display()));
@@ -506,29 +529,148 @@ pub fn spawn_elevated_install_and_wait(spec_path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-pub fn run_uninstall(exec_mode: LockExecutionMode, backup_path: &Path) -> AppResult<String> {
+/// Maintenance-Mode-Only Client Uninstall Gate (anti-tamper).
+/// Server installs and unconfigured setups can always uninstall freely.
+/// Installed Clients require either active Maintenance Mode (`maintenance_active.flag`)
+/// OR a valid Admin password (verified offline against `offline_admin_hash`).
+pub fn check_client_uninstall_authorized(
+    paths: &DataPaths,
+    cfg: &AppConfig,
+    admin_password_attempt: Option<&str>,
+) -> bool {
+    if cfg.role != AppRole::Client || !cfg.installed {
+        return true;
+    }
+    if paths.maintenance_flag_file().is_file() {
+        return true;
+    }
+    if let Some(pw) = admin_password_attempt {
+        if !cfg.offline_admin_hash.is_empty() && verify_password(pw, &cfg.offline_admin_hash) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn run_uninstall(
+    exec_mode: LockExecutionMode,
+    paths: &DataPaths,
+    cfg: &AppConfig,
+    choice: UninstallDataChoice,
+    admin_password_attempt: Option<&str>,
+) -> AppResult<String> {
+    if !check_client_uninstall_authorized(paths, cfg, admin_password_attempt) {
+        return Err(AppError::Auth(
+            "Client uninstall is blocked outside Maintenance Mode. Enable Maintenance Mode from the Server or enter the Admin password.".into(),
+        ));
+    }
+
     let journal = SecurityJournal::new();
+    let install_dir = if !cfg.install_dir.trim().is_empty() {
+        PathBuf::from(&cfg.install_dir)
+    } else {
+        paths.root.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+    };
+
     if exec_mode.is_live() {
         let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
         let _ = Command::new("sc").args(["delete", SERVICE_NAME]).output();
+        delete_scheduled_task(TASK_NAME_CLIENT);
+        delete_scheduled_task(TASK_NAME_SERVER);
         remove_firewall_rules(exec_mode);
-        if let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(RUN_KEY_PATH, winreg::enums::KEY_SET_VALUE)
-        {
-            let _ = key.delete_value(RUN_VALUE_SERVER);
-            let _ = key.delete_value(RUN_VALUE_CLIENT_AGENT);
-        }
+        clear_legacy_run_entries();
         let _ = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
             .delete_subkey_all(UNINSTALL_KEY_PATH);
         let _ = manage_role_shortcuts(exec_mode, false, Path::new("lancafe.exe"));
-        if let Some(snap) = PolicyBackupSnapshot::load(backup_path) {
-            let backend = WinRegBackend;
-            let _ = restore_lockdown_policies(&backend, &snap, &journal);
-            refresh_explorer_shell(exec_mode, true, &journal);
+
+        // Unconditionally clear every LanCafe HKLM + HKCU policy so Windows is 100% restored
+        let backend = WinRegBackend;
+        let _ = lift_all_lockdown_policies(&backend, &journal);
+        refresh_explorer_shell(exec_mode, true, &journal);
+
+        // Kill any OTHER running lancafe.exe instances
+        terminate_other_lancafe_processes();
+
+        let _ = std::fs::remove_file(paths.maintenance_flag_file());
+        if choice == UninstallDataChoice::DeleteEverything {
+            let _ = std::fs::remove_dir_all(&paths.root);
         }
-        Ok("LanCafe service, shortcuts, uninstall entry, firewall rules, and backed-up policies restored.".into())
+
+        // Schedule delayed self-delete for installed lancafe.exe (+ install_dir when purging everything)
+        let exe_path = install_dir.join("lancafe.exe");
+        let cmd_str = if choice == UninstallDataChoice::DeleteEverything {
+            format!(
+                "ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\" & rmdir /S /Q \"{}\"",
+                exe_path.display(),
+                install_dir.display()
+            )
+        } else {
+            format!("ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\"", exe_path.display())
+        };
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd.exe")
+            .args(["/C", &cmd_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+
+        Ok(match choice {
+            UninstallDataChoice::KeepData => {
+                "LanCafe uninstalled. Policies restored and database/config preserved.".into()
+            }
+            UninstallDataChoice::DeleteEverything => {
+                "LanCafe completely uninstalled. All policies restored and all files removed.".into()
+            }
+        })
     } else {
-        Ok("SimulatedHeadless uninstall completed cleanly (no OS state modified).".into())
+        // SimulatedHeadless: only touch files inside install_dir (used by unit tests inside .build_tmp)
+        let _ = std::fs::remove_file(install_dir.join("lancafe.exe"));
+        let _ = std::fs::remove_file(paths.maintenance_flag_file());
+        if choice == UninstallDataChoice::DeleteEverything {
+            let _ = std::fs::remove_dir_all(&paths.root);
+        }
+        Ok(format!(
+            "SimulatedHeadless uninstall ({choice:?}) completed cleanly (no OS state modified)."
+        ))
+    }
+}
+
+fn terminate_other_lancafe_processes() {
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        let self_pid = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                if pe.th32ProcessID != self_pid && pe.th32ProcessID > 4 {
+                    let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                    if name.eq_ignore_ascii_case("lancafe.exe") {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, pe.th32ProcessID);
+                        if !h.is_null() {
+                            let _ = TerminateProcess(h, 0);
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
     }
 }
 
@@ -584,5 +726,48 @@ mod tests {
         assert!(res.sanitized_hostname.len() <= 15);
         // Active dev machine hostname MUST remain untouched in SimulatedHeadless
         assert_eq!(crate::config::detect_hostname(), before);
+    }
+
+    #[test]
+    fn protected_client_uninstall_requires_maintenance_or_admin_password() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("uninst_gate_{}", crate::config::new_uuid_v4()));
+        let paths = DataPaths::from_root(dir.join("data"));
+        paths.ensure_dirs().unwrap();
+        let exe = dir.join("lancafe.exe");
+        std::fs::write(&exe, b"MZ-MOCK").unwrap();
+
+        let hash = crate::config::hash_password("ownerpass").unwrap();
+        let cfg = AppConfig {
+            role: AppRole::Client,
+            installed: true,
+            install_dir: dir.to_string_lossy().into_owned(),
+            offline_admin_hash: hash,
+            ..AppConfig::default()
+        };
+        paths.save_config(&cfg).unwrap();
+
+        // Locked Client without password or Maintenance flag -> DENIED
+        assert!(!check_client_uninstall_authorized(&paths, &cfg, None));
+        assert!(!check_client_uninstall_authorized(&paths, &cfg, Some("wrong")));
+        assert!(run_uninstall(LockExecutionMode::SimulatedHeadless, &paths, &cfg, UninstallDataChoice::KeepData, Some("wrong")).is_err());
+        assert!(exe.exists());
+
+        // Valid Admin password -> KeepData removes exe but preserves data/config.json
+        assert!(check_client_uninstall_authorized(&paths, &cfg, Some("ownerpass")));
+        run_uninstall(LockExecutionMode::SimulatedHeadless, &paths, &cfg, UninstallDataChoice::KeepData, Some("ownerpass")).unwrap();
+        assert!(!exe.exists());
+        assert!(paths.config_file.exists());
+
+        // Maintenance flag -> DeleteEverything purges data/ too
+        std::fs::write(&exe, b"MZ-MOCK").unwrap();
+        std::fs::write(paths.maintenance_flag_file(), b"1").unwrap();
+        assert!(check_client_uninstall_authorized(&paths, &cfg, None));
+        run_uninstall(LockExecutionMode::SimulatedHeadless, &paths, &cfg, UninstallDataChoice::DeleteEverything, None).unwrap();
+        assert!(!exe.exists());
+        assert!(!paths.root.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

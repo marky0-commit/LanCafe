@@ -10,7 +10,7 @@ mod service;
 mod ui_client;
 mod ui_server;
 
-use config::{acquire_client_single_instance, AppConfig, AppRole, DataPaths};
+use config::{acquire_client_single_instance, cleanup_old_update_binary, AppConfig, AppRole, DataPaths, APP_VERSION};
 use db::Database;
 use net::client::{current_process_ram_mb, LanClient};
 use net::protocol::StopReason;
@@ -28,17 +28,6 @@ fn attach_parent_console_if_present() {
     }
 }
 
-fn resolve_installed_data_paths(fallback: &DataPaths) -> DataPaths {
-    let cfg = fallback.load_config();
-    if cfg.installed && !cfg.install_dir.trim().is_empty() {
-        let p = DataPaths::from_root(PathBuf::from(&cfg.install_dir).join("data"));
-        if p.config_file.exists() {
-            return p;
-        }
-    }
-    fallback.clone()
-}
-
 fn enable_dpi_awareness() {
     unsafe {
         use windows_sys::Win32::UI::HiDpi::{
@@ -48,12 +37,36 @@ fn enable_dpi_awareness() {
     }
 }
 
+fn launch_installed_binary_and_exit(install_dir: &std::path::Path, role_arg: &str, exec_mode: LockExecutionMode) -> bool {
+    if !exec_mode.is_live() {
+        return false;
+    }
+    let target_exe = install_dir.join("lancafe.exe");
+    if !target_exe.is_file() {
+        return false;
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.to_string_lossy().eq_ignore_ascii_case(&target_exe.to_string_lossy()) {
+            return false;
+        }
+    }
+    let mut cmd = std::process::Command::new(&target_exe);
+    cmd.arg(role_arg).current_dir(install_dir);
+    if cmd.spawn().is_ok() {
+        return true;
+    }
+    false
+}
+
 fn main() {
     enable_dpi_awareness();
+    cleanup_old_update_binary();
     let args: Vec<String> = std::env::args().collect();
 
     let mut data_dir_override: Option<PathBuf> = None;
     let mut apply_install_spec: Option<PathBuf> = None;
+    let mut admin_pass_arg: Option<String> = None;
+    let mut uninstall_choice: Option<service::installer::UninstallDataChoice> = None;
     let mut mode_flag: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
@@ -68,6 +81,19 @@ fn main() {
                 i += 2;
                 continue;
             }
+            "--admin-pass" if i + 1 < args.len() => {
+                admin_pass_arg = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--uninstall-keep-data" => {
+                mode_flag = Some("--uninstall");
+                uninstall_choice = Some(service::installer::UninstallDataChoice::KeepData);
+            }
+            "--uninstall-purge-all" => {
+                mode_flag = Some("--uninstall");
+                uninstall_choice = Some(service::installer::UninstallDataChoice::DeleteEverything);
+            }
             "--setup" | "--server" | "--client" | "--client-agent" | "--client-service"
             | "--self-test" | "--uninstall" | "--help" | "--version" => {
                 mode_flag = Some(args[i].as_str());
@@ -77,8 +103,9 @@ fn main() {
         i += 1;
     }
 
+    let exec_mode = LockExecutionMode::resolve(false);
+
     if let Some(spec_path) = apply_install_spec {
-        let exec_mode = LockExecutionMode::resolve(false);
         let res = (|| -> Result<(), String> {
             let txt = std::fs::read_to_string(&spec_path).map_err(|e| e.to_string())?;
             let spec: service::installer::InstallSpec =
@@ -100,23 +127,29 @@ fn main() {
     }
 
     if mode_flag == Some("--version") {
-        println!("LanCafe 1.0.0 (Windows 10/11 Native Rust, single-exe)");
+        println!("LanCafe {APP_VERSION} (Windows 10/11 Native Rust, single-exe)");
         return;
     }
     if mode_flag == Some("--help") {
-        println!("LanCafe 1.0.0");
-        println!("  --setup            Run interactive Server/Client Setup Wizard");
-        println!("  --server           Launch Cashier Server Console");
-        println!("  --client           Launch Customer Client (Win32 GDI)");
-        println!("  --client-service   Run Session 0 Windows Service host");
-        println!("  --client-agent     Run interactive desktop Client agent");
-        println!("  --self-test        Run headless SimulatedHeadless verification & RAM check");
-        println!("  --uninstall        Restore backed-up policies & remove service/firewall");
-        println!("  --data-dir <path>  Override portable ./data directory");
+        println!("LanCafe {APP_VERSION}");
+        println!("  --setup                 Run interactive Server/Client Windows Installer Wizard");
+        println!("  --server                Launch Cashier Server Console");
+        println!("  --client                Launch Customer Client (Win32 GDI)");
+        println!("  --client-service        Run Session 0 Windows Service host");
+        println!("  --client-agent          Run interactive desktop Client agent");
+        println!("  --self-test             Run headless SimulatedHeadless verification & RAM check");
+        println!("  --uninstall             Protected uninstall dialog (Maintenance Mode / Admin password)");
+        println!("  --uninstall-keep-data   Non-interactive uninstall keeping data\\");
+        println!("  --uninstall-purge-all   Non-interactive uninstall removing 100% of files & data");
+        println!("  --data-dir <path>       Override canonical data directory");
         return;
     }
 
-    let paths = match DataPaths::resolve(data_dir_override.as_deref()) {
+    let paths = match DataPaths::resolve_for_mode(
+        data_dir_override.as_deref(),
+        exec_mode,
+        mode_flag == Some("--setup"),
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Fatal path error: {e}");
@@ -134,12 +167,36 @@ fn main() {
     }
 
     if mode_flag == Some("--uninstall") {
-        let exec_mode = LockExecutionMode::resolve(false);
-        match service::installer::run_uninstall(exec_mode, &paths.policy_backup_file) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("Uninstall failed: {e}");
-                std::process::exit(1);
+        let cfg = paths.load_config();
+        if let Some(choice) = uninstall_choice {
+            match service::installer::run_uninstall(
+                exec_mode,
+                &paths,
+                &cfg,
+                choice,
+                admin_pass_arg.as_deref(),
+            ) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("Uninstall failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else if exec_mode.is_live() {
+            ui_server::run_uninstall_dialog(paths, cfg, exec_mode);
+        } else {
+            match service::installer::run_uninstall(
+                exec_mode,
+                &paths,
+                &cfg,
+                service::installer::UninstallDataChoice::KeepData,
+                admin_pass_arg.as_deref(),
+            ) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("Uninstall failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         return;
@@ -150,23 +207,28 @@ fn main() {
         return;
     }
 
-    let exec_mode = LockExecutionMode::resolve(false);
     let mut cfg = paths.load_config();
 
     match mode_flag {
         Some("--setup") => {
             match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
-                WizardOutcome::LaunchServer => {
-                    let target_paths = resolve_installed_data_paths(&paths);
+                WizardOutcome::LaunchServer(install_dir) => {
+                    if launch_installed_binary_and_exit(&install_dir, "--server", exec_mode) {
+                        return;
+                    }
+                    let target_paths = DataPaths::from_root(install_dir.join("data"));
                     cfg = target_paths.load_config();
                     let _ = ui_server::run_server_gui(cfg, target_paths);
                 }
-                WizardOutcome::LaunchClient => {
+                WizardOutcome::LaunchClient(install_dir) => {
+                    if launch_installed_binary_and_exit(&install_dir, "--client-agent", exec_mode) {
+                        return;
+                    }
                     let _guard = match acquire_client_single_instance(exec_mode) {
                         Some(g) => g,
                         None => return,
                     };
-                    let target_paths = resolve_installed_data_paths(&paths);
+                    let target_paths = DataPaths::from_root(install_dir.join("data"));
                     cfg = target_paths.load_config();
                     let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
                 }
@@ -180,7 +242,6 @@ fn main() {
             let _ = ui_server::run_server_gui(cfg, paths);
         }
         Some("--client" | "--client-agent") => {
-            // Strict single-instance mutex prevents duplicates after Sign-Out / Sign-In
             let _guard = match acquire_client_single_instance(exec_mode) {
                 Some(g) => g,
                 None => return,
@@ -203,17 +264,23 @@ fn main() {
             }
             AppRole::Unconfigured => {
                 match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
-                    WizardOutcome::LaunchServer => {
-                        let target_paths = resolve_installed_data_paths(&paths);
+                    WizardOutcome::LaunchServer(install_dir) => {
+                        if launch_installed_binary_and_exit(&install_dir, "--server", exec_mode) {
+                            return;
+                        }
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
                         cfg = target_paths.load_config();
                         let _ = ui_server::run_server_gui(cfg, target_paths);
                     }
-                    WizardOutcome::LaunchClient => {
+                    WizardOutcome::LaunchClient(install_dir) => {
+                        if launch_installed_binary_and_exit(&install_dir, "--client-agent", exec_mode) {
+                            return;
+                        }
                         let _guard = match acquire_client_single_instance(exec_mode) {
                             Some(g) => g,
                             None => return,
                         };
-                        let target_paths = resolve_installed_data_paths(&paths);
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
                         cfg = target_paths.load_config();
                         let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
                     }
@@ -594,7 +661,7 @@ mod integration_tests {
         let scratch = test_scratch_dir("brownout");
         let db_path = scratch.join("cafe.db");
         let db1 = Database::open(&db_path).unwrap();
-        let term = db1.upsert_terminal_tofu("t1", "PC-01", "AA:BB:CC:DD:EE:01", "pk1", "127.0.0.1", 22631, true).unwrap();
+        let term = db1.upsert_terminal_tofu("t1", "PC-01", "AA:BB:CC:DD:EE:01", "pk1", "127.0.0.1", 22631, APP_VERSION, true).unwrap();
         let sess = db1.create_session_with_ledger(&term.id, None, Some(1), None, "prepaid", 360, 3600, 1000, "Guest", Some("prepaid_start"), None, "test").unwrap();
         db1.checkpoint_sessions_batch(&[(sess.id.clone(), 420, 1000, "active".into())]).unwrap();
         drop(db1);
@@ -680,6 +747,107 @@ mod integration_tests {
         server.update_live_streams(&std::collections::HashMap::new(), false);
         assert!(server.state.lock().active_streams.is_empty());
         assert!(server.state.lock().live_frames.is_empty());
+
+        client.stop();
+        server.stop();
+        drop(client);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn lan_push_update_queues_during_active_session_and_remote_rename_syncs() {
+        let scratch = test_scratch_dir("lan_upd_rename");
+        let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+        let cli_root = scratch.join("cli");
+        let cli_paths = DataPaths::from_root(cli_root.join("data"));
+        srv_paths.ensure_dirs().unwrap();
+        cli_paths.ensure_dirs().unwrap();
+
+        let cli_exe = cli_root.join("lancafe.exe");
+        std::fs::write(&cli_exe, b"MZ-OLD-CLIENT").unwrap();
+
+        let db = Database::open(&srv_paths.db_file).unwrap();
+        let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeUpd".into()).unwrap();
+        let cli_cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: "OLD-NAME".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        };
+        cli_paths.save_config(&cli_cfg).unwrap();
+
+        let client = LanClient::start_with_hw_salt(
+            cli_cfg,
+            cli_paths.clone(),
+            LockExecutionMode::SimulatedHeadless,
+            None,
+            SecurityJournal::new(),
+            Some("upd-hw-01".into()),
+        )
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..80 {
+            if server.list_stations_snapshot().iter().any(|s| s.connected) {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected);
+        let tid = server.list_stations_snapshot()[0].id.clone();
+        assert_eq!(server.list_stations_snapshot()[0].client_version, APP_VERSION);
+
+        // 1. Remote Rename Station syncs to Client config.json live
+        server.rename_station(&tid, "VIP-07").unwrap();
+        let mut renamed = false;
+        for _ in 0..60 {
+            if cli_paths.load_config().station_name == "VIP-07" {
+                renamed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(renamed, "Client config.json must reflect remote rename");
+
+        // 2. Push update during active paid session -> MUST queue, NOT swap mid-session
+        server.start_prepaid(&tid, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        let fake_upd = scratch.join("new_lancafe.exe");
+        let mut upd_bytes = vec![0u8; 80_000];
+        upd_bytes[0] = b'M';
+        upd_bytes[1] = b'Z';
+        upd_bytes[2] = 9;
+        std::fs::write(&fake_upd, &upd_bytes).unwrap();
+
+        assert_eq!(server.push_update_binary(&fake_upd, Some(tid.clone())).unwrap(), 1);
+        let mut queued = false;
+        for _ in 0..80 {
+            if let Some(u) = server.list_stations_snapshot()[0].update_status.as_deref() {
+                if u.contains("Queued") {
+                    queued = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(queued, "Update must queue while customer has an active paid session");
+        assert_eq!(std::fs::read(&cli_exe).unwrap(), b"MZ-OLD-CLIENT");
+
+        // 3. Ending session immediately swaps lancafe.exe -> lancafe.exe.old and installs new binary
+        let _ = server.stop_session(&tid, StopReason::CashierStop).unwrap();
+        let mut swapped = false;
+        for _ in 0..80 {
+            if std::fs::read(&cli_exe).ok().as_deref() == Some(upd_bytes.as_slice()) {
+                swapped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(swapped, "Queued update must swap atomically when session ends");
+        assert_eq!(std::fs::read(cli_root.join("lancafe.exe.old")).unwrap(), b"MZ-OLD-CLIENT");
 
         client.stop();
         server.stop();

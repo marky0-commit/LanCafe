@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -44,6 +44,15 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
    - `server_ui_zero_overlap_across_resolutions_and_tabs` verifies disjoint header rects across `1366×768`, `1600×900`, `1920×1080`, `960×640` at `100%`/`135%` zoom across all 8 tabs + `Live Screens` + Focus/Checkout/Transfer modals.
 8. **Release Build, Self-Test & Footprint Audit:**
    - `0` placeholders (`TODO`/`FIXME`/`todo!(`/`unimplemented!(`), `0` compiler warnings, embedded `requireAdministrator` manifest verified, `.\lancafe.exe --self-test` (with `__COMPAT_LAYER=RunAsInvoker`) exit code `0`, RAM `< 100 MB`, zero leftover `data/` or temp folders, and `BROKEN_LINKS: 0`.
+
+## Planned v1.3 Test Suite Additions
+
+- **Session-End Cleanup Shell Exclusion:** Asserts `enum_close_windows` filter skips `explorer.exe`, `Progman`, `Shell_TrayWnd`, `SecondaryTrayWnd`, `WorkerW`, and allowlisted apps so `NoClose=1` can never trigger a `"Restrictions"` popup.
+- **Poisoned-Backup-Immune Maintenance Lift:** Populates `InMemoryRegBackend` with locked values in both `HKLM` and `HKCU` **without** a clean `policy_backup.json`, invokes `lift_all_lockdown_policies`, and asserts every restriction & drive-hide key is unconditionally cleared in both hives.
+- **Canonical Path Resolution:** Verifies an uninstalled binary path resolves to `InstallLocation\data` (never creating `Downloads\data`).
+- **Chunked LAN Updater Verification & Queueing:** Transfers a mock binary over loopback in `64 KiB` encrypted chunks, verifies SHA-256 + Ed25519 signature rejection on tampering, and confirms active paid sessions queue the swap until session end.
+- **Protected Uninstaller Gate:** Verifies `--uninstall` refuses on a locked Client outside Maintenance Mode without valid Admin password, and succeeds when authorized (testing both `Keep Data` and `Delete Everything`).
+- **Idle Auto-Shutdown Countdown:** Verifies timeout triggers countdown only when Idle (never in Maintenance Mode or active session), and canceling resets the idle timer cleanly.
 
 ## Related Notes
 

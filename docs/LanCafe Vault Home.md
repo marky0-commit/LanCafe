@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -80,9 +80,21 @@ flowchart TD
 5. **1-Click `+ Add` / `− Subtract` Presets & Granular Settings Toggles:** Instant preset buttons with green `+ Add` / red `− Subtract` toggle (clamped at `0`) plus individual live-synced restriction toggles in Server Settings.
 6. **UI/UX Polish & Universal Hover Tooltips:** Responsive Server header/grid with zero clipping, native hover tooltips across every Server & Client control, minimal non-draggable hideable Client Timer Pill (`Ctrl+Shift+T` / System Tray), dark styled Lock Screen inputs with `Enter`-key submit, and polished Allowed Apps launcher.
 
+## v1.3 Diagnostic & Planned Fixes
+
+Based on real Windows VM testing, v1.3 targets six critical fixes and UX upgrades (documented before coding — awaiting `"GO"`):
+
+1. **Frozen `"Restrictions"` Modal Fixed:** `cleanup.rs` Stage 1 (`enum_close_windows`) sent `WM_CLOSE` to `explorer.exe`'s visible shell windows (`Progman`, `Shell_TrayWnd`, `WorkerW`), colliding with `NoClose=1`. Planned fix filters shell windows/protected processes and runs cleanup asynchronously (`250ms` grace). See [[Windows 10 & 11 Lockdown & Security]].
+2. **Maintenance Mode Lifts All Restrictions:** Unconditional dual-hive (`HKLM` + `HKCU`) `lift_all_lockdown_policies` fixes poisoned `policy_backup.json` snapshots and elevated `HKLM` precedence, refreshing Explorer immediately.
+3. **Bottom-Right Timer Pill, Time-Only Mode & Top-Right Auto-Fading Toast:** Anchored via `SPI_GETWORKAREA` above the taskbar with optional ultra-minimal time-only view; top-right `WS_EX_LAYERED` low-time warning fades out automatically after ~5 seconds. See [[UI & UX Specification]].
+4. **Auto-Start After Reboot & Computer/Local Name Sync:** Replaces UAC-blocked `CurrentVersion\Run` entries with a Scheduled Task (`ONLOGON`, `RunLevel Highest`) and fixes `LanCafeClientSvc` (`TokenSessionId` duplicated `SYSTEM` token) so elevated `lancafe.exe` launches reliably every boot, plus dual DNS + NetBIOS `SetComputerNameExW` rename. See [[Installer, Deployment & Operations]].
+5. **Canonical Data Path, 1-Click LAN Updater & Protected Uninstaller:** Eliminates `Downloads\data` pollution via Uninstall registry `InstallLocation`, adds chunked SHA-256 + Ed25519 LAN self-update (`lancafe.exe.old` swap, active-session queue), and blocks Client uninstall outside Maintenance Mode with `Keep Data` vs `Delete Everything`. See [[Network Protocol & LAN Discovery]].
+6. **Customizable Idle Auto-Shutdown:** ON/OFF toggle + `5 / 10 / 15 / 30 min` presets + custom timeout and a cancelable `20–30s` Lock Screen countdown (skipped during Maintenance Mode). See [[Database Schema]].
+
 ## Phase Roadmap
 
 - [x] **Phase 1:** Obsidian architecture vault (`docs/`)
 - [x] **Phase 2 (v1.0):** Full production Rust implementation, tests, standalone `lancafe.exe`
 - [x] **Phase 2 (v1.1):** Installer upgrade, offline/monotonic resilience, dual-hive drive fix, single-instance dedup, responsive UI polish & hover tooltips
-- [x] **Phase 2 (v1.2):** Structured dashboard alignment, on-demand Live Screen View (`Cards` / `Table` / `Live Screens` + 720p focus), embedded `requireAdministrator` manifest & icon, Client tray/`Ctrl+Alt+T` pill recovery, and Windows Device Name sync — see [[Testing Strategy & Dev Safety]]
+- [x] **Phase 2 (v1.2):** Structured dashboard alignment, on-demand Live Screen View (`Cards` / `Table` / `Live Screens` + 720p focus), embedded `requireAdministrator` manifest & icon, Client tray/`Ctrl+Alt+T` pill recovery, and Windows Device Name sync
+- [x] **Phase 2 (v1.3):** Eliminated `"Restrictions"` modal, unconditional Maintenance Mode unlock, bottom-right time-only timer pill + auto-fading toast with optional audio chime, `RunLevel Highest` auto-start + fixed `SYSTEM` token supervisor, canonical `<InstallDir>\data`, 1-click LAN updater, protected uninstaller, Idle Auto-Shutdown 20s countdown, version badges, maintenance banners, and remote station rename — see [[Testing Strategy & Dev Safety]]

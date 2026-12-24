@@ -1,12 +1,12 @@
 use crate::billing::format_rate_summary;
-use crate::config::AppConfig;
+use crate::config::{monotonic_ms, AppConfig, APP_VERSION};
 use crate::net::client::{ClientSessionSnapshot, ClientUiEvent, LanClient};
-use crate::net::protocol::{ClientPolicyPayload, WireMessage};
+use crate::net::protocol::{ClientPolicyPayload, PowerAction, WireMessage};
 use crate::security::backup::PolicyBackupSnapshot;
 use crate::security::kbd_hook::SharedHookState;
 use crate::security::os_detect::detect_windows_version;
 use crate::security::policies::{
-    apply_lockdown_policies, refresh_explorer_shell, restore_lockdown_policies, RestrictionConfig,
+    apply_lockdown_policies, lift_all_lockdown_policies, refresh_explorer_shell, RestrictionConfig,
 };
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
 use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
@@ -36,7 +36,9 @@ const IDC_BTN_SUBMIT: usize = 106;
 const IDC_BTN_ADMIN_OK: usize = 107;
 const IDC_BTN_ADMIN_CANCEL: usize = 108;
 const IDC_EDIT_ADMIN_PASS: usize = 109;
+const IDC_BTN_CANCEL_SHUTDOWN: usize = 110;
 const WM_TIMER_POLL: usize = 1;
+const IDLE_COUNTDOWN_SECS: u64 = 20;
 
 struct OverlayShared {
     cafe_name: String,
@@ -62,6 +64,7 @@ struct OverlayShared {
     edit_admin_pass: HWND,
     btn_admin_ok: HWND,
     btn_admin_cancel: HWND,
+    btn_cancel_shutdown: HWND,
     client: LanClient,
     hook_state: Arc<SharedHookState>,
     in_maint: Arc<AtomicBool>,
@@ -69,6 +72,9 @@ struct OverlayShared {
     allowlist: Arc<Mutex<String>>,
     backup: Option<PolicyBackupSnapshot>,
     backup_path: PathBuf,
+    maint_flag_path: PathBuf,
+    idle_since_mono_ms: u64,
+    shutdown_countdown_rem: Option<u64>,
     journal: SecurityJournal,
     hud: SessionHudWindow,
     font_title: HFONT,
@@ -91,6 +97,7 @@ pub fn run_win32_client_loop(
     allowlist: Arc<Mutex<String>>,
     backup: Option<PolicyBackupSnapshot>,
     backup_path: PathBuf,
+    maint_flag_path: PathBuf,
     journal: SecurityJournal,
 ) -> Result<(), String> {
     unsafe {
@@ -187,6 +194,7 @@ pub fn run_win32_client_loop(
         let edit_admin_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_PASSWORD as u32, cx - 155, cy + 20, 310, 34, primary_hwnd, IDC_EDIT_ADMIN_PASS as _, hinst, std::ptr::null());
         let btn_admin_ok = CreateWindowExW(0, btn_cls.as_ptr(), wide("Unlock Maintenance").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, cx - 155, cy + 68, 165, 36, primary_hwnd, IDC_BTN_ADMIN_OK as _, hinst, std::ptr::null());
         let btn_admin_cancel = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, cx + 18, cy + 68, 137, 36, primary_hwnd, IDC_BTN_ADMIN_CANCEL as _, hinst, std::ptr::null());
+        let btn_cancel_shutdown = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel — Keep PC On").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, cx - 120, cy + 292, 240, 38, primary_hwnd, IDC_BTN_CANCEL_SHUTDOWN as _, hinst, std::ptr::null());
 
         // Cue-banner placeholders for clean dark inputs
         SendMessageW(edit_user, EM_SETCUEBANNER, 1, wide("Username").as_ptr() as isize);
@@ -194,7 +202,7 @@ pub fn run_win32_client_loop(
         SendMessageW(edit_voucher, EM_SETCUEBANNER, 1, wide("6-Character Voucher Code").as_ptr() as isize);
         SendMessageW(edit_admin_pass, EM_SETCUEBANNER, 1, wide("Admin Password").as_ptr() as isize);
 
-        for h in [btn_tab_member, btn_tab_voucher, edit_user, edit_pass, edit_voucher, btn_submit, edit_admin_pass, btn_admin_ok, btn_admin_cancel] {
+        for h in [btn_tab_member, btn_tab_voucher, edit_user, edit_pass, edit_voucher, btn_submit, edit_admin_pass, btn_admin_ok, btn_admin_cancel, btn_cancel_shutdown] {
             SendMessageW(h, WM_SETFONT, font_body as usize, 1);
         }
 
@@ -234,6 +242,7 @@ pub fn run_win32_client_loop(
             edit_admin_pass,
             btn_admin_ok,
             btn_admin_cancel,
+            btn_cancel_shutdown,
             client,
             hook_state,
             in_maint,
@@ -241,6 +250,9 @@ pub fn run_win32_client_loop(
             allowlist,
             backup,
             backup_path,
+            maint_flag_path,
+            idle_since_mono_ms: monotonic_ms(),
+            shutdown_countdown_rem: None,
             journal,
             hud,
             font_title,
@@ -375,6 +387,7 @@ unsafe fn sync_control_visibility(s: &mut OverlayShared) {
     show(s.edit_admin_pass, admin);
     show(s.btn_admin_ok, admin);
     show(s.btn_admin_cancel, admin);
+    show(s.btn_cancel_shutdown, s.shutdown_countdown_rem.is_some());
 }
 
 unsafe fn set_overlay_visible(s: &mut OverlayShared, visible: bool) {
@@ -392,15 +405,20 @@ unsafe fn set_overlay_visible(s: &mut OverlayShared, visible: bool) {
 unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
     s.in_maint.store(enabled, Ordering::Relaxed);
     s.hook_state.in_maintenance.store(enabled, Ordering::Relaxed);
+    s.idle_since_mono_ms = monotonic_ms();
+    s.shutdown_countdown_rem = None;
     let backend = WinRegBackend;
     if enabled {
-        if let Some(ref snap) = s.backup {
-            let _ = restore_lockdown_policies(&backend, snap, &s.journal);
-            refresh_explorer_shell(LockExecutionMode::Live, true, &s.journal);
-        }
+        let _ = std::fs::write(&s.maint_flag_path, b"1");
+        // Unconditionally clear EVERY HKLM + HKCU restriction (immune to poisoned backups!)
+        let _ = lift_all_lockdown_policies(&backend, &s.journal);
+        refresh_explorer_shell(LockExecutionMode::Live, true, &s.journal);
         set_overlay_visible(s, false);
         s.hud.hide();
+        s.hud.set_maintenance_banner(true);
     } else {
+        let _ = std::fs::remove_file(&s.maint_flag_path);
+        s.hud.set_maintenance_banner(false);
         let cfg = *s.restrictions.lock();
         let tier = detect_windows_version().tier;
         if let Ok(snap) = apply_lockdown_policies(&backend, Some(&s.backup_path), cfg, tier, &s.journal) {
@@ -426,6 +444,43 @@ unsafe fn poll_events(s: &mut OverlayShared) {
 
     if s.hook_state.hud_toggle_requested.swap(false, Ordering::Relaxed) {
         s.hud.toggle_user_hidden();
+    }
+
+    // Idle Auto-Shutdown check (smart 20s cancelable Lock Screen countdown; skipped in Maintenance Mode)
+    let any_key = s.hook_state.user_activity_detected.swap(false, Ordering::Relaxed);
+    let (idle_enabled, idle_mins) = s
+        .policy
+        .as_ref()
+        .map(|p| (p.idle_shutdown_enabled, p.idle_shutdown_minutes))
+        .unwrap_or((false, 15));
+    let is_idle_locked = !s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) && !s.admin_modal_open;
+    if !idle_enabled || idle_mins <= 0 || !is_idle_locked || any_key {
+        let had_cd = s.shutdown_countdown_rem.is_some();
+        s.idle_since_mono_ms = monotonic_ms();
+        s.shutdown_countdown_rem = None;
+        if had_cd {
+            sync_control_visibility(s);
+            InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+        }
+    } else {
+        let elapsed_s = monotonic_ms().saturating_sub(s.idle_since_mono_ms) / 1000;
+        let trigger_s = (idle_mins as u64) * 60;
+        if elapsed_s >= trigger_s + IDLE_COUNTDOWN_SECS {
+            s.shutdown_countdown_rem = None;
+            s.idle_since_mono_ms = monotonic_ms();
+            crate::service::power::execute_power_action(
+                LockExecutionMode::Live,
+                PowerAction::Shutdown,
+                &s.journal,
+            );
+        } else if elapsed_s >= trigger_s {
+            let rem = IDLE_COUNTDOWN_SECS - (elapsed_s - trigger_s);
+            if s.shutdown_countdown_rem != Some(rem) {
+                s.shutdown_countdown_rem = Some(rem);
+                sync_control_visibility(s);
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+        }
     }
 
     // Refresh Server-synced clock once per second while Lock Overlay is visible,
@@ -480,17 +535,22 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                     apply_maintenance_toggle(s, snap.in_maintenance);
                 }
                 let allow_guest_end = s.policy.as_ref().map(|p| p.allow_guest_self_end).unwrap_or(false);
+                let time_only_mode = s.policy.as_ref().map(|p| p.timer_time_only_mode).unwrap_or(true);
                 let catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
                 s.session = snap.clone();
                 if !s.in_maint.load(Ordering::Relaxed) {
                     if locked {
+                        s.idle_since_mono_ms = monotonic_ms();
+                        s.shutdown_countdown_rem = None;
                         set_overlay_visible(s, true);
                         s.hud.hide();
                     } else {
+                        s.shutdown_countdown_rem = None;
                         set_overlay_visible(s, false);
                         s.hud.update(SessionHudState {
                             session: snap,
                             allow_guest_end,
+                            time_only_mode,
                             catalog,
                         });
                     }
@@ -498,7 +558,12 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                 InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
             }
             ClientUiEvent::LowTimeToast { remaining_seconds } => {
-                s.hud.on_low_time_warning(remaining_seconds);
+                let chime = s.policy.as_ref().map(|p| p.low_time_audio_chime).unwrap_or(true);
+                s.hud.on_low_time_warning(remaining_seconds, chime);
+            }
+            ClientUiEvent::StationRenamed(new_name) => {
+                s.station_name = new_name;
+                InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
             }
             ClientUiEvent::ChatReceived { sender, body } => {
                 s.hud.show_toast(&format!("{sender}: {body}"));
@@ -565,6 +630,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                     IDC_BTN_ADMIN_OK => submit_admin_unlock(s),
                     IDC_BTN_ADMIN_CANCEL => {
                         s.admin_modal_open = false;
+                        sync_control_visibility(s);
+                        InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+                    }
+                    IDC_BTN_CANCEL_SHUTDOWN => {
+                        s.idle_since_mono_ms = monotonic_ms();
+                        s.shutdown_countdown_rem = None;
                         sync_control_visibility(s);
                         InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
                     }
@@ -656,12 +727,32 @@ unsafe extern "system" fn overlay_wnd_proc(
                     );
                 }
 
+                if let Some(rem) = s.shutdown_countdown_rem {
+                    draw_centered(
+                        &format!("Idle Power Saver: shutting down in {rem}s (press any key to cancel)"),
+                        cy + 252,
+                        s.font_body,
+                        rgb(0xF5, 0x9E, 0x0B),
+                    );
+                }
+
                 draw_centered(
                     "Press Ctrl+Shift+Alt+U for Admin Maintenance",
                     rc.bottom - 38,
                     s.font_small,
                     rgb(0x64, 0x74, 0x8B),
                 );
+
+                // Subtle LanCafe version watermark in bottom-right corner
+                SelectObject(mem_dc, s.font_small);
+                SetTextColor(mem_dc, rgb(0x47, 0x55, 0x69));
+                let mut vr = RECT {
+                    left: rc.right - 160,
+                    top: rc.bottom - 34,
+                    right: rc.right - 20,
+                    bottom: rc.bottom - 12,
+                };
+                DrawTextW(mem_dc, wide(&format!("LanCafe v{APP_VERSION}")).as_ptr(), -1, &mut vr, DT_RIGHT | DT_SINGLELINE);
 
                 BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem_dc, 0, 0, SRCCOPY);
                 SelectObject(mem_dc, old_bmp);

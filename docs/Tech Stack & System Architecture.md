@@ -8,7 +8,7 @@ tags:
 aliases:
   - Architecture
   - Tech Stack
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -46,6 +46,19 @@ C:\Program Files\LanCafe\
 ```
 
 During development & automated tests (`--data-dir` / `LANCAFE_DEV_SAFE=1`), runtime files remain strictly inside the workspace folder with zero writes to `C:\Program Files`, `C:\ProgramData`, `%TEMP%`, or `%APPDATA%`. See [[Testing Strategy & Dev Safety]].
+
+## Planned v1.3 Architecture Fixes
+
+1. **Canonical `<InstallDir>\data` Resolution (Zero `Downloads\data` Pollution):**
+   - Running an uninstalled binary from `C:\Users\...\Downloads\lancafe.exe` must **never** create `data\` in `Downloads`.
+   - Resolution checks `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LanCafe\InstallLocation` when `current_exe()` is outside an installed directory.
+   - After installation writes `<InstallDir>\lancafe.exe` and `<InstallDir>\data\config.json`, the installer spawns `"<InstallDir>\lancafe.exe" --server` (or `--client-agent`) with `current_dir(<InstallDir>)` and exits immediately.
+2. **Elevated Auto-Start After Reboot (`requireAdministrator` Compatible):**
+   - Windows Explorer silently drops `HKLM\...\Run` and `HKCU\...\Run` entries pointing to executables with `requireAdministrator`, and `WTSQueryUserToken` returns a filtered non-elevated token (failing with `ERROR_ELEVATION_REQUIRED (740)`).
+   - Planned architecture uses **both** a Windows Scheduled Task (`\LanCafe\LanCafeClient` / `\LanCafe\LanCafeServer` with `ONLOGON` trigger and `RunLevel Highest`) **and** a fixed `LanCafeClientSvc` supervisor duplicating its own elevated `SYSTEM` token (`SecurityImpersonation`, `TokenPrimary`) with `SetTokenInformation(TokenSessionId, active_console_session_id)` targeting `winsta0\default`.
+3. **Atomic LAN Self-Updater Lifecycle:**
+   - Verified binary is staged as `<InstallDir>\lancafe.exe.new` (SHA-256 + Server Ed25519 signature check).
+   - Applied immediately when Idle/Maintenance or queued until session end if an active paid session is running: renames `lancafe.exe` → `lancafe.exe.old`, moves `lancafe.exe.new` → `lancafe.exe`, restarts cleanly, and removes `lancafe.exe.old` on boot while preserving `<InstallDir>\data\`.
 
 ## Single-Instance & Hardware Identity Architecture
 

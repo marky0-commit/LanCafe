@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -78,6 +78,26 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
 3. Removes `LanCafe Discovery (UDP-In)` and `LanCafe Control (TCP-In)` Firewall rules.
 4. Removes `HKLM\...\Run\LanCafeServer`, `HKLM\...\Run\LanCafeClientAgent`, and `HKLM\...\Uninstall\LanCafe`.
 5. Deletes `LanCafe Server.lnk` Desktop & Start Menu shortcuts.
+
+## Planned v1.3 Installer, Auto-Start, Updater & Uninstall Fixes
+
+### 1. Reboot Auto-Start Fix (`requireAdministrator` + Scheduled Task & `SYSTEM` Token)
+- **Root Cause:** `HKLM\...\Run` / `HKCU\...\Run` silently drop executables declaring `requireAdministrator` (`src/service/installer.rs:235–274`), and `LanCafeClientSvc` (`src/service/launcher.rs:58–99`) used `WTSQueryUserToken` (a UAC-filtered non-elevated token), failing `CreateProcessAsUserW` with `ERROR_ELEVATION_REQUIRED (740)`.
+- **Planned Fix:** Register Windows Scheduled Task `\LanCafe\LanCafeClient` / `\LanCafe\LanCafeServer` with `ONLOGON` trigger and **`RunLevel Highest` (`/RL HIGHEST`)**, remove blocked `CurrentVersion\Run` entries, and update `launcher.rs` to duplicate its elevated `SYSTEM` token (`SecurityImpersonation`, `TokenPrimary`) with `SetTokenInformation(TokenSessionId, active_console_session_id)`.
+
+### 2. Computer Name & Local/Display Name Sync
+- Update **both** `ComputerNamePhysicalDnsHostname` **and** `ComputerNamePhysicalNetBIOS` via `SetComputerNameExW` during Client setup, and persist the display label inside the **canonical installed** `<InstallDir>\data\config.json` (never `Downloads\data`).
+
+### 3. 1-Click LAN Auto-Updater (No Uninstall Needed)
+- Server streams a new `lancafe.exe` over encrypted TCP `49871` in `64 KiB` chunks with SHA-256 hash + Server Ed25519 signature.
+- Client verifies integrity, stages `lancafe.exe.new`, queues until session end if a paid session is active (or applies immediately if Idle/Maintenance), swaps `lancafe.exe` → `lancafe.exe.old`, restarts cleanly, and deletes `.old` on startup. All `<InstallDir>\data\` configs/keys stay intact.
+
+### 4. Protected Client Uninstaller (`Keep Data` vs `Delete Everything`)
+- Blocks manual Client uninstall unless **Maintenance Mode** is ON (or Admin password is verified offline if Server is unreachable).
+- When authorized, removes Scheduled Tasks, `LanCafeClientSvc`, Firewall rules, Uninstall entry, shortcuts, and unconditionally lifts all `HKLM`+`HKCU` policies (`lift_all_lockdown_policies`), offering **Keep Database/Config** or **Delete Everything Completely** (self-deleting cleanup helper).
+
+### 5. Customizable Idle Auto-Shutdown Countdown
+- Server Settings ON/OFF switch (`idle_shutdown_enabled`), quick presets (`5`, `10`, `15`, `30 min`), and custom timeout. Idle/locked PCs (not in Maintenance Mode) show a `20–30s` cancelable Lock Screen countdown banner before shutting down cleanly.
 
 ## Related Notes
 

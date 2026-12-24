@@ -18,6 +18,7 @@ use crate::net::protocol::{
 };
 use crate::net::PROTO_VERSION;
 use crate::service::power::send_wol_magic_packet;
+use crate::service::updater::{build_update_signing_transcript, sha256_hex, UPDATE_CHUNK_SIZE};
 use crossbeam_channel::{unbounded, Sender};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -115,6 +116,10 @@ impl ServerState {
             block_alt_tab_when_active: p.block_alt_tab_when_active,
             allow_guest_self_end: p.allow_guest_self_end,
             close_launchers_on_end: p.close_launchers_on_end,
+            timer_time_only_mode: p.timer_time_only_mode,
+            low_time_audio_chime: p.low_time_audio_chime,
+            idle_shutdown_enabled: p.idle_shutdown_enabled,
+            idle_shutdown_minutes: p.idle_shutdown_minutes,
             disconnect_grace_seconds: p.disconnect_grace_seconds,
             seconds_per_peso: t.as_ref().map(|x| x.seconds_per_peso).unwrap_or(360),
             min_open_pesos: t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1),
@@ -164,6 +169,7 @@ pub struct LanServer {
     pub tcp_port: u16,
     pub udp_port: u16,
     pub pubkey_fp: String,
+    server_identity: Arc<IdentityKey>,
     stop: Arc<AtomicBool>,
 }
 
@@ -209,6 +215,8 @@ impl LanServer {
                     idle_since_utc_ms: now,
                     ram_mb: 0,
                     unread_chat: 0,
+                    client_version: t.client_version,
+                    update_status: None,
                     session: None,
                     idle_shutdown_sent: false,
                 },
@@ -304,6 +312,7 @@ impl LanServer {
         let state_accept = state.clone();
         let stop_accept = stop.clone();
         let id_arc = Arc::new(identity);
+        let id_accept = id_arc.clone();
         thread::Builder::new()
             .name("lancafe-tcp-accept".into())
             .spawn(move || {
@@ -312,7 +321,7 @@ impl LanServer {
                         Ok((stream, addr)) => {
                             let st_c = state_accept.clone();
                             let stop_c = stop_accept.clone();
-                            let id_c = id_arc.clone();
+                            let id_c = id_accept.clone();
                             let _ = thread::Builder::new()
                                 .name("lancafe-client-conn".into())
                                 .spawn(move || {
@@ -361,6 +370,7 @@ impl LanServer {
             tcp_port: actual_tcp_port,
             udp_port: actual_udp_port,
             pubkey_fp,
+            server_identity: id_arc,
             stop,
         })
     }
@@ -845,6 +855,128 @@ impl LanServer {
         }
     }
 
+    pub fn rename_station(&self, terminal_id: &str, new_name: &str) -> AppResult<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Billing("Station name cannot be empty".into()));
+        }
+        let db = self.state.lock().db.clone();
+        db.rename_terminal(terminal_id, trimmed)?;
+        let mut st = self.state.lock();
+        let old_name = st
+            .stations
+            .get(terminal_id)
+            .map(|r| r.display_name.clone())
+            .unwrap_or_default();
+        if let Some(rt) = st.stations.get_mut(terminal_id) {
+            rt.display_name = trimmed.to_string();
+        }
+        st.send_to(
+            terminal_id,
+            WireMessage::RenameStation {
+                new_display_name: trimmed.to_string(),
+                sync_windows_hostname: true,
+            },
+        );
+        st.log(format!("Renamed '{old_name}' → '{trimmed}' (Windows hostname sync queued)"), false);
+        Ok(())
+    }
+
+    /// Streams a signed `lancafe.exe` update over encrypted TCP in `64 KiB` chunks.
+    /// If `target_tid` is `None`, pushes to all currently connected stations.
+    pub fn push_update_binary(&self, exe_path: &std::path::Path, target_tid: Option<String>) -> AppResult<usize> {
+        let bytes = std::fs::read(exe_path)?;
+        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+            return Err(AppError::Net("Selected file is not a valid Windows PE executable (.exe)".into()));
+        }
+        if bytes.len() > crate::service::updater::MAX_UPDATE_BYTES {
+            return Err(AppError::Net("Update executable exceeds 32 MiB limit".into()));
+        }
+        let total_size = bytes.len() as u32;
+        let hash = sha256_hex(&bytes);
+        let version = crate::config::APP_VERSION.to_string();
+        let transcript = build_update_signing_transcript(&version, total_size, &hash);
+        let sig = self.server_identity.sign(&transcript).to_vec();
+        let update_id = crate::config::new_uuid_v4();
+
+        let targets: Vec<(String, Sender<WireMessage>)> = {
+            let mut st = self.state.lock();
+            let list: Vec<(String, Sender<WireMessage>)> = st
+                .tx_map
+                .iter()
+                .filter(|(id, _)| target_tid.as_deref().map(|t| t == id.as_str()).unwrap_or(true))
+                .map(|(id, tx)| (id.clone(), tx.clone()))
+                .collect();
+            for (id, _) in &list {
+                if let Some(rt) = st.stations.get_mut(id) {
+                    rt.update_status = Some("Sending 0%".into());
+                }
+            }
+            if !list.is_empty() {
+                st.log(
+                    format!(
+                        "Pushing update v{version} ({:.2} MB) to {} client(s)...",
+                        bytes.len() as f64 / 1_048_576.0,
+                        list.len()
+                    ),
+                    false,
+                );
+            }
+            list
+        };
+
+        let count = targets.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let payload = Arc::new(bytes);
+        for (tid, tx) in targets {
+            let data = payload.clone();
+            let uid = update_id.clone();
+            let ver = version.clone();
+            let h = hash.clone();
+            let s = sig.clone();
+            let st_arc = self.state.clone();
+            let _ = thread::Builder::new()
+                .name("lancafe-push-upd".into())
+                .spawn(move || {
+                    if tx
+                        .send(WireMessage::UpdateOffer {
+                            update_id: uid.clone(),
+                            version: ver,
+                            total_size,
+                            sha256_hex: h,
+                            server_sig: s,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut offset: usize = 0;
+                    for chunk in data.chunks(UPDATE_CHUNK_SIZE) {
+                        if tx
+                            .send(WireMessage::UpdateChunk {
+                                update_id: uid.clone(),
+                                offset: offset as u32,
+                                data: chunk.to_vec(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        offset += chunk.len();
+                        let pct = ((offset as u64 * 100) / data.len() as u64).min(99) as u8;
+                        if let Some(rt) = st_arc.lock().stations.get_mut(&tid) {
+                            rt.update_status = Some(format!("Sending {pct}%"));
+                        }
+                    }
+                    let _ = tx.send(WireMessage::UpdateComplete { update_id: uid });
+                });
+        }
+        Ok(count)
+    }
+
     pub fn set_maintenance(&self, terminal_id: &str, enabled: bool) {
         let mut st = self.state.lock();
         if let Some(rt) = st.stations.get_mut(terminal_id) {
@@ -978,13 +1110,9 @@ impl LanServer {
 fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
     let mut all_events = Vec::new();
     let mut offline_detected = Vec::new();
-    let mut idle_shutdown_ids = Vec::new();
     let now = now_utc_ms();
 
-    let (idle_shutdown_min, db) = {
-        let st = state.lock();
-        (st.db.load_global_policies().idle_shutdown_minutes, st.db.clone())
-    };
+    let db = state.lock().db.clone();
 
     {
         let mut st = state.lock();
@@ -994,15 +1122,6 @@ fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
                 offline_detected.push(rt.display_name.clone());
             }
             all_events.extend(tick_station_one_second(rt));
-
-            if idle_shutdown_min > 0
-                && rt.state() == StationState::Idle
-                && !rt.idle_shutdown_sent
-                && now - rt.idle_since_utc_ms >= idle_shutdown_min * 60_000
-            {
-                rt.idle_shutdown_sent = true;
-                idle_shutdown_ids.push(rt.id.clone());
-            }
         }
         for name in offline_detected {
             st.log(format!("{name}: Offline (heartbeat timeout)"), true);
@@ -1063,15 +1182,6 @@ fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
                 let _ = db.set_session_state(&session_id, "completed", elapsed_s, 0);
             }
             state.lock().log(format!("{name}: Time expired — locked & cleaned up"), true);
-        }
-    }
-
-    for id in idle_shutdown_ids {
-        let mut st = state.lock();
-        st.send_to(&id, WireMessage::PowerCmd(PowerAction::Shutdown));
-        if let Some(rt) = st.stations.get(&id) {
-            let n = rt.display_name.clone();
-            st.log(format!("{n}: Idle auto-shutdown triggered"), false);
         }
     }
 
@@ -1143,6 +1253,7 @@ fn handle_client_connection(
         &pubkey_hex,
         &peer_ip,
         hello.os_build as i64,
+        &hello.client_version,
         auto_approve,
     ) else {
         let _ = db.log_audit(None, Some(stable_id), "TOFU_PUBKEY_MISMATCH", &serde_json::json!({ "ip": peer_ip }).to_string());
@@ -1199,6 +1310,8 @@ fn handle_client_connection(
                 idle_since_utc_ms: now_utc_ms(),
                 ram_mb: 0,
                 unread_chat: 0,
+                client_version: hello.client_version.clone(),
+                update_status: None,
                 session: None,
                 idle_shutdown_sent: false,
             });
@@ -1207,6 +1320,7 @@ fn handle_client_connection(
             entry.connected = true;
             entry.last_ip = peer_ip.clone();
             entry.os_build = hello.os_build as i64;
+            entry.client_version = hello.client_version.clone();
             entry.last_seen_utc_ms = now_utc_ms();
             entry.approved = term_rec.approved;
             entry.display_name.clone()
@@ -1543,6 +1657,30 @@ fn process_client_message(
                 rt.unread_chat += 1;
                 let n = rt.display_name.clone();
                 st.log(format!("Chat ← {n}: {body}"), true);
+            }
+        }
+        WireMessage::UpdateStatus {
+            version,
+            state: upd_state,
+            progress_pct,
+            message,
+        } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                let name = rt.display_name.clone();
+                if upd_state == "applied" || upd_state == "up_to_date" {
+                    rt.client_version = version;
+                }
+                rt.update_status = Some(match upd_state.as_str() {
+                    "queued" => "Queued (after session)".into(),
+                    "applying" => "Restarting...".into(),
+                    "downloading" => format!("Downloading {progress_pct}%"),
+                    "error" => format!("Err: {message}"),
+                    _ => message.clone(),
+                });
+                if upd_state == "queued" || upd_state == "applying" || upd_state == "error" {
+                    st.log(format!("{name}: Update [{upd_state}] — {message}"), upd_state == "error");
+                }
             }
         }
         WireMessage::ScreenFrame {

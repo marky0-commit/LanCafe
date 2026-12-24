@@ -27,6 +27,7 @@ pub struct ClientHello {
     pub display_name: String,
     pub mac_address: String,
     pub os_build: u32,
+    pub client_version: String,
     pub client_ed_pub: [u8; 32],
     pub client_x_pub: [u8; 32],
 }
@@ -76,6 +77,10 @@ pub struct ClientPolicyPayload {
     pub block_alt_tab_when_active: bool,
     pub allow_guest_self_end: bool,
     pub close_launchers_on_end: bool,
+    pub timer_time_only_mode: bool,
+    pub low_time_audio_chime: bool,
+    pub idle_shutdown_enabled: bool,
+    pub idle_shutdown_minutes: i64,
     pub disconnect_grace_seconds: i64,
     pub seconds_per_peso: i64,
     pub min_open_pesos: i64,
@@ -197,6 +202,31 @@ pub enum WireMessage {
         height: u16,
         jpeg_bytes: Vec<u8>,
         captured_utc_ms: i64,
+    },
+    RenameStation {
+        new_display_name: String,
+        sync_windows_hostname: bool,
+    },
+    UpdateOffer {
+        update_id: String,
+        version: String,
+        total_size: u32,
+        sha256_hex: String,
+        server_sig: Vec<u8>,
+    },
+    UpdateChunk {
+        update_id: String,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    UpdateComplete {
+        update_id: String,
+    },
+    UpdateStatus {
+        version: String,
+        state: String,
+        progress_pct: u8,
+        message: String,
     },
     Heartbeat {
         ram_mb: u32,

@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -59,3 +59,19 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
 - [[Billing & Session Engine]]
 - [[Windows 10 & 11 Lockdown & Security]]
 - [[Installer, Deployment & Operations]]
+
+## v1.3 UI & UX Upgrades
+
+1. **Bottom-Right Timer Pill & Time-Only Minimal Mode:**
+   - Default placement moves from top-right to **bottom-right** of `SystemParametersInfoW(SPI_GETWORKAREA)` (`work_rect.right - pill_w - 12, work_rect.bottom - pill_h - 8`), sitting neatly above the Windows taskbar and clear of game minimaps.
+   - **Time-Only Minimal Mode (ON by default, toggleable in Server Settings):** `~104 × 28 px`, hides `[≡]` and `[–]` buttons completely, displaying only remaining/elapsed time; right-clicking the pill or System Tray icon opens `Allowed Apps` & `Message Cashier`.
+2. **Top-Right Auto-Fading Low-Time Warning Toast + Soft Audio Chime:**
+   - Rendered in the **top-right** corner (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`) when remaining time hits `5m` / `1m`, fading out smoothly via `SetLayeredWindowAttributes` and hiding automatically after ~4.8 seconds, with optional soft `MessageBeep` chime (`low_time_audio_chime`, ON by default).
+3. **Server `"Push Update to Clients"` Panel, `v1.3.0` Badges & Maintenance Banner:**
+   - 1-click **"Push This Server's `lancafe.exe` to All Clients"** AND **"Select Custom `lancafe.exe`..."** (native `IFileOpenDialog`), live per-client update status (`sending`, `queued`, `applying`), **`v1.3.0`** displayed on Server status bar, Client lock screen corner, and Station cards/table with `"Update Available"` badge.
+   - Prominent **`MAINTENANCE MODE (UNRESTRICTED)`** banner on both Client (bottom-right) and Server (alert bar with `[Re-Lock All]`).
+   - Remote **`Rename Station`** input + button in Server Sidebar (live label + Windows Computer Name sync).
+4. **Idle Auto-Shutdown Settings & 20s Cancelable Lock Screen Countdown:**
+   - ON/OFF toggle, quick preset buttons (`5m`, `10m`, `15m`, `30m`), and custom minutes input in Server **Settings**; Client Lock Screen displays a sleek `20s` countdown banner where anyone walking up can click `[Cancel — Keep PC On]` or press any key.
+5. **Protected Client Uninstall Dialog:**
+   - Explains why uninstall is blocked outside **Maintenance Mode** (with offline Admin password fallback) and, once authorized, lets the admin choose **Keep Database/Config** or **Delete Everything Completely**.

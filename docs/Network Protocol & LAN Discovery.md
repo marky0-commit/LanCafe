@@ -9,7 +9,7 @@ aliases:
   - Networking
   - LAN Discovery
   - Wire Protocol
-status: phase-2-v1.1
+status: phase-2-v1.3
 updated: 2026-12-24
 ---
 
@@ -71,6 +71,23 @@ On `ServerWelcome`, `SessionSync`, `SessionStart`, `SessionPause`, `SessionTimeA
 - **Lightweight GDI Capture (`src/net/screen_capture.rs`):** Uses `StretchBlt(HALFTONE)` into a top-down 32-bpp `CreateDIBSection`, releases all GDI handles immediately, and JPEG-encodes (`quality 55–65`) via `image::codecs::jpeg::JpegEncoder`. In `SimulatedHeadless`, synthesizes a gradient frame without touching `GetDC`.
 
 See [[Tech Stack & System Architecture]] for framing layout (`[len: u32][seq: u64][AEAD ciphertext + 16B tag]`) and [[Billing & Session Engine]] for rounding rules.
+
+## Planned v1.3 Protocol Extensions (LAN Updater & Policy Sync)
+
+| Message | Direction | Purpose |
+| :--- | :--- | :--- |
+| `UpdateOffer` | S → C | Announces new `lancafe.exe` version, total byte size, SHA-256 digest, and Server Ed25519 signature |
+| `UpdateChunk` | S → C | Transfers `64 KiB` encrypted binary chunk (`offset`, `bytes`) over TCP `49871` |
+| `UpdateComplete` | S → C | Finalizes staged `lancafe.exe.new` after full chunk transfer |
+| `UpdateStatus` | C → S | Reports progress/state (`downloading`, `queued_until_session_end`, `applying`, `verified`, `error`) |
+
+Planned `ClientPolicyPayload` additions:
+- `timer_time_only_mode: bool` — switches Client bottom-right timer pill to ultra-minimal time-only readout (ON by default).
+- `low_time_audio_chime: bool` — plays soft `MessageBeep` chime alongside top-right auto-fading `5m`/`1m` toast (ON by default).
+- `idle_shutdown_enabled: bool` — explicit ON/OFF power-saver switch.
+- `idle_shutdown_minutes: i64` — idle timeout before `20s` cancelable countdown starts (`5`, `10`, `15`, `30`, or custom).
+- `RenameStation` — live Server-to-Client station rename with Windows Computer Name sync.
+- `ClientHello.client_version` — reports installed binary version for Server `"Update Available"` tracking.
 
 ## Related Notes
 

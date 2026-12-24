@@ -18,6 +18,9 @@ pub struct GlobalPolicies {
     pub cancel_grace_seconds: i64,
     pub allow_guest_self_end: bool,
     pub close_launchers_on_end: bool,
+    pub timer_time_only_mode: bool,
+    pub low_time_audio_chime: bool,
+    pub idle_shutdown_enabled: bool,
     pub idle_shutdown_minutes: i64,
     pub auto_approve_clients: bool,
     pub app_allowlist_csv: String,
@@ -63,6 +66,7 @@ pub struct TerminalRecord {
     pub approved: bool,
     pub last_state: String,
     pub last_seen_utc_ms: i64,
+    pub client_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,7 +212,10 @@ impl Database {
             cancel_grace_seconds: self.get_setting("cancel_grace_seconds", "30").parse().unwrap_or(30),
             allow_guest_self_end: self.get_setting("allow_guest_self_end", "0") == "1",
             close_launchers_on_end: self.get_setting("close_launchers_on_end", "1") == "1",
-            idle_shutdown_minutes: self.get_setting("idle_shutdown_minutes", "0").parse().unwrap_or(0),
+            timer_time_only_mode: self.get_setting("timer_time_only_mode", "1") == "1",
+            low_time_audio_chime: self.get_setting("low_time_audio_chime", "1") == "1",
+            idle_shutdown_enabled: self.get_setting("idle_shutdown_enabled", "0") == "1",
+            idle_shutdown_minutes: self.get_setting("idle_shutdown_minutes", "15").parse().unwrap_or(15),
             auto_approve_clients: self.get_setting("auto_approve_clients", "1") == "1",
             app_allowlist_csv: self.get_setting("app_allowlist_csv", ""),
         }
@@ -226,7 +233,10 @@ impl Database {
         self.set_setting("cancel_grace_seconds", &p.cancel_grace_seconds.max(0).to_string())?;
         self.set_setting("allow_guest_self_end", if p.allow_guest_self_end { "1" } else { "0" })?;
         self.set_setting("close_launchers_on_end", if p.close_launchers_on_end { "1" } else { "0" })?;
-        self.set_setting("idle_shutdown_minutes", &p.idle_shutdown_minutes.max(0).to_string())?;
+        self.set_setting("timer_time_only_mode", if p.timer_time_only_mode { "1" } else { "0" })?;
+        self.set_setting("low_time_audio_chime", if p.low_time_audio_chime { "1" } else { "0" })?;
+        self.set_setting("idle_shutdown_enabled", if p.idle_shutdown_enabled { "1" } else { "0" })?;
+        self.set_setting("idle_shutdown_minutes", &p.idle_shutdown_minutes.max(1).to_string())?;
         self.set_setting("auto_approve_clients", if p.auto_approve_clients { "1" } else { "0" })?;
         self.set_setting("app_allowlist_csv", &p.app_allowlist_csv)?;
         self.log_audit(None, None, "POLICY_UPDATED", &serde_json::json!({
@@ -559,7 +569,7 @@ impl Database {
     pub fn list_terminals(&self) -> AppResult<Vec<TerminalRecord>> {
         let conn = self.inner.lock();
         conn.query_all(
-            "SELECT id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms \
+            "SELECT id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms, client_version \
              FROM terminals ORDER BY display_name ASC",
             &[],
             |r| TerminalRecord {
@@ -572,6 +582,7 @@ impl Database {
                 approved: r.get_bool(6),
                 last_state: r.get_string(7),
                 last_seen_utc_ms: r.get_i64(8),
+                client_version: r.get_string(9),
             },
         )
     }
@@ -625,6 +636,7 @@ impl Database {
         pubkey_hex: &str,
         ip: &str,
         os_build: i64,
+        client_version: &str,
         auto_approve: bool,
     ) -> AppResult<TerminalRecord> {
         let now = now_utc_ms();
@@ -634,35 +646,41 @@ impl Database {
             // Rebind existing PC by hardware ID, pubkey, or real MAC (prevents duplicate cards after Sign-Out/Sign-In or reinstall)
             let existing = if mac_valid {
                 c.query_opt(
-                    "SELECT id FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 OR mac_address = ?3 LIMIT 1",
+                    "SELECT id, display_name, name_locked_by_server FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 OR mac_address = ?3 LIMIT 1",
                     &[SqlParam::from(id), SqlParam::from(pubkey_hex), SqlParam::from(mac)],
-                    |r| r.get_string(0),
+                    |r| (r.get_string(0), r.get_string(1), r.get_bool(2)),
                 )?
             } else {
                 c.query_opt(
-                    "SELECT id FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 LIMIT 1",
+                    "SELECT id, display_name, name_locked_by_server FROM terminals WHERE id = ?1 OR pubkey_hex = ?2 LIMIT 1",
                     &[SqlParam::from(id), SqlParam::from(pubkey_hex)],
-                    |r| r.get_string(0),
+                    |r| (r.get_string(0), r.get_string(1), r.get_bool(2)),
                 )?
             };
-            let target_id = if let Some(eid) = existing {
+            let target_id = if let Some((eid, old_name, locked)) = existing {
+                let effective_name = if locked && !old_name.trim().is_empty() {
+                    old_name
+                } else {
+                    display_name.to_string()
+                };
                 c.execute(
-                    "UPDATE terminals SET pubkey_hex = ?1, display_name = ?2, mac_address = ?3, last_ip = ?4, os_build = ?5, last_seen_utc_ms = ?6 WHERE id = ?7",
+                    "UPDATE terminals SET pubkey_hex = ?1, display_name = ?2, mac_address = ?3, last_ip = ?4, os_build = ?5, last_seen_utc_ms = ?6, client_version = ?7 WHERE id = ?8",
                     &[
                         SqlParam::from(pubkey_hex),
-                        SqlParam::from(display_name),
+                        SqlParam::from(effective_name.as_str()),
                         SqlParam::from(mac),
                         SqlParam::from(ip),
                         SqlParam::Int(os_build),
                         SqlParam::Int(now),
+                        SqlParam::from(client_version),
                         SqlParam::from(eid.as_str()),
                     ],
                 )?;
                 eid
             } else {
                 c.execute(
-                    "INSERT INTO terminals (id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'Idle', ?8)",
+                    "INSERT INTO terminals (id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms, client_version, name_locked_by_server) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'Idle', ?8, ?9, 0)",
                     &[
                         SqlParam::from(id),
                         SqlParam::from(display_name),
@@ -672,12 +690,13 @@ impl Database {
                         SqlParam::Int(os_build),
                         SqlParam::from(auto_approve),
                         SqlParam::Int(now),
+                        SqlParam::from(client_version),
                     ],
                 )?;
                 id.to_string()
             };
             c.query_opt(
-                "SELECT id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms \
+                "SELECT id, display_name, mac_address, pubkey_hex, last_ip, os_build, approved, last_state, last_seen_utc_ms, client_version \
                  FROM terminals WHERE id = ?1",
                 &[SqlParam::from(target_id.as_str())],
                 |r| TerminalRecord {
@@ -690,6 +709,7 @@ impl Database {
                     approved: r.get_bool(6),
                     last_state: r.get_string(7),
                     last_seen_utc_ms: r.get_i64(8),
+                    client_version: r.get_string(9),
                 },
             )?
             .ok_or_else(|| AppError::Db("Failed to load upserted terminal".into()))
@@ -705,11 +725,10 @@ impl Database {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn rename_terminal(&self, id: &str, name: &str) -> AppResult<()> {
         let conn = self.inner.lock();
         conn.execute(
-            "UPDATE terminals SET display_name = ?1 WHERE id = ?2",
+            "UPDATE terminals SET display_name = ?1, name_locked_by_server = 1 WHERE id = ?2",
             &[SqlParam::from(name.trim()), SqlParam::from(id)],
         )?;
         Ok(())

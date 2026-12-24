@@ -75,6 +75,7 @@ pub struct SharedHookState {
     pub in_maintenance: AtomicBool,
     pub admin_modal_requested: AtomicBool,
     pub hud_toggle_requested: AtomicBool,
+    pub user_activity_detected: AtomicBool,
 }
 
 impl Default for SharedHookState {
@@ -86,6 +87,7 @@ impl Default for SharedHookState {
             in_maintenance: AtomicBool::new(false),
             admin_modal_requested: AtomicBool::new(false),
             hud_toggle_requested: AtomicBool::new(false),
+            user_activity_detected: AtomicBool::new(false),
         }
     }
 }
@@ -148,6 +150,7 @@ unsafe extern "system" fn ll_keyboard_proc(
     if code == HC_ACTION as i32 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
         if !GLOBAL_HOOK_STATE.is_null() {
             let st = &*GLOBAL_HOOK_STATE;
+            st.user_activity_detected.store(true, Ordering::Relaxed);
             let kb = *(lparam as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode;
             let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
