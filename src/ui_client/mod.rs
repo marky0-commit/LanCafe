@@ -21,7 +21,7 @@ use std::sync::Arc;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HFONT, PS_SOLID, TRANSPARENT,
+    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, TTTOOLINFOW, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTF_IDISHWND,
@@ -42,6 +42,36 @@ pub enum ClientBtnStyle {
 
 const fn c_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Returns the active Windows DPI scale factor (`1.0` at 96 DPI, `1.25` at 120 DPI, `1.5` at 144 DPI, etc.).
+pub unsafe fn system_dpi_scale() -> f32 {
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem();
+    if dpi >= 96 {
+        (dpi as f32 / 96.0).clamp(1.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+/// Scales a 96-DPI logical pixel dimension by `scale`.
+#[inline]
+pub fn dip(px: i32, scale: f32) -> i32 {
+    (px as f32 * scale).round() as i32
+}
+
+/// Paints a sleek modern Obsidian rounded dark input container (`#161E2B` fill, `#2B3748` border)
+/// behind a borderless Win32 `EDIT` control (eliminating bright gray 1998 `WS_EX_CLIENTEDGE` bevels).
+pub unsafe fn draw_dark_input_frame(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) {
+    let br = CreateSolidBrush(c_rgb(0x16, 0x1E, 0x2B));
+    let pen = CreatePen(PS_SOLID, 1, c_rgb(0x2B, 0x37, 0x48));
+    let old_br = SelectObject(hdc, br);
+    let old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, left, top, right, bottom, 8, 8);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
 }
 
 /// Renders a crisp, modern Obsidian-dark flat Win32 owner-drawn button (`0.00% GPU`)

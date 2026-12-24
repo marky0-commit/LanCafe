@@ -748,12 +748,15 @@ impl ServerConsoleApp {
             }
         }
 
-        // Zone 2: Direct Zero-Scroll Left Station Inspector
+        // Zone 2: Direct Zero-Scroll Left Station Inspector (dynamically adapts to screen width, height & DPI!)
         if self.active_tab == ServerTab::Stations {
+            let screen_w = ctx.screen_rect().width().max(800.0);
+            let default_w = (screen_w * 0.245).clamp(306.0, 356.0);
+            let max_w = (screen_w * 0.32).clamp(336.0, 420.0);
             egui::SidePanel::left("station_inspector")
                 .resizable(true)
-                .default_width(316.0)
-                .width_range(296.0..=380.0)
+                .default_width(default_w)
+                .width_range(296.0..=max_w)
                 .frame(
                     egui::Frame::none()
                         .fill(p.bg_panel)
@@ -1106,6 +1109,305 @@ mod tests {
             let _ = ctx.run(raw2, |c| app.render_ui(c));
             assert!(server.state.lock().active_streams.is_empty());
             assert!(app.live_textures.is_empty());
+        }
+
+        drop(app);
+        server.stop();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Headless software rasterizer for `egui::FullOutput` (zero GPU/window needed!)
+    /// Used when `LANCAFE_DUMP_SHOTS=1` to inspect pixel-accurate PNGs of every Server tab.
+    fn rasterize_egui_to_png(
+        ctx: &Context,
+        full_output: egui::FullOutput,
+        tex_store: &mut HashMap<egui::TextureId, (usize, usize, Vec<[u8; 4]>)>,
+        width: u32,
+        height: u32,
+        out_path: &std::path::Path,
+    ) {
+        for (id, delta) in &full_output.textures_delta.set {
+            let (iw, ih, pixels): (usize, usize, Vec<[u8; 4]>) = match &delta.image {
+                egui::ImageData::Color(ci) => (
+                    ci.size[0],
+                    ci.size[1],
+                    ci.pixels.iter().map(|c| c.to_array()).collect(),
+                ),
+                egui::ImageData::Font(fi) => (
+                    fi.size[0],
+                    fi.size[1],
+                    fi.srgba_pixels(None).map(|c| c.to_array()).collect(),
+                ),
+            };
+            if let Some(pos) = delta.pos {
+                if let Some((tw, th, buf)) = tex_store.get_mut(id) {
+                    for y in 0..ih {
+                        let dy = pos[1] + y;
+                        if dy >= *th {
+                            continue;
+                        }
+                        for x in 0..iw {
+                            let dx = pos[0] + x;
+                            if dx < *tw {
+                                buf[dy * *tw + dx] = pixels[y * iw + x];
+                            }
+                        }
+                    }
+                }
+            } else {
+                tex_store.insert(*id, (iw, ih, pixels));
+            }
+        }
+
+        let mut img = image::RgbaImage::from_pixel(width, height, image::Rgba([0x0B, 0x0F, 0x15, 0xFF]));
+        let prims = ctx.tessellate(full_output.shapes, 1.0);
+
+        let edge = |ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32| -> f32 {
+            (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+        };
+
+        for prim in prims {
+            let clip = prim.clip_rect;
+            let egui::epaint::Primitive::Mesh(mesh) = prim.primitive else {
+                continue;
+            };
+            let tex = tex_store.get(&mesh.texture_id);
+            let min_cx = (clip.min.x.floor() as i32).max(0);
+            let min_cy = (clip.min.y.floor() as i32).max(0);
+            let max_cx = (clip.max.x.ceil() as i32).min(width as i32 - 1);
+            let max_cy = (clip.max.y.ceil() as i32).min(height as i32 - 1);
+
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let area = edge(v0.pos.x, v0.pos.y, v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y);
+                if area.abs() < 1e-4 {
+                    continue;
+                }
+                let x0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(min_cx);
+                let y0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(min_cy);
+                let x1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(max_cx);
+                let y1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(max_cy);
+                if x0 > x1 || y0 > y1 {
+                    continue;
+                }
+                let c0 = v0.color.to_array();
+                let inv_area = 1.0 / area;
+
+                for py in y0..=y1 {
+                    let fy = py as f32 + 0.5;
+                    for px in x0..=x1 {
+                        let fx = px as f32 + 0.5;
+                        let w0 = edge(v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y, fx, fy) * inv_area;
+                        let w1 = edge(v2.pos.x, v2.pos.y, v0.pos.x, v0.pos.y, fx, fy) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                            let (sr, sg, sb, sa) = if let Some((tw, th, tbuf)) = tex {
+                                let u = (v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2).clamp(0.0, 1.0);
+                                let v = (v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2).clamp(0.0, 1.0);
+                                let tx = ((u * (*tw as f32 - 1.0)).round() as usize).min(*tw - 1);
+                                let ty = ((v * (*th as f32 - 1.0)).round() as usize).min(*th - 1);
+                                let tp = tbuf[ty * *tw + tx];
+                                (
+                                    (c0[0] as u32 * tp[0] as u32) / 255,
+                                    (c0[1] as u32 * tp[1] as u32) / 255,
+                                    (c0[2] as u32 * tp[2] as u32) / 255,
+                                    (c0[3] as u32 * tp[3] as u32) / 255,
+                                )
+                            } else {
+                                (c0[0] as u32, c0[1] as u32, c0[2] as u32, c0[3] as u32)
+                            };
+                            if sa == 0 {
+                                continue;
+                            }
+                            let dst = img.get_pixel_mut(px as u32, py as u32);
+                            if sa == 255 {
+                                *dst = image::Rgba([sr as u8, sg as u8, sb as u8, 255]);
+                            } else {
+                                let inv_a = 255 - sa;
+                                dst[0] = ((sr * sa + dst[0] as u32 * inv_a) / 255) as u8;
+                                dst[1] = ((sg * sa + dst[1] as u32 * inv_a) / 255) as u8;
+                                dst[2] = ((sb * sa + dst[2] as u32 * inv_a) / 255) as u8;
+                                dst[3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = img.save(out_path);
+    }
+
+    #[test]
+    fn verify_all_tabs_bounds_and_optional_visual_snapshots() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("ui_verify_{}", crate::config::new_uuid_v4()));
+        let paths = DataPaths::from_root(dir.join("data"));
+        paths.ensure_dirs().unwrap();
+        let db = Database::open(&paths.db_file).unwrap();
+        let _ = db.create_user("marky", "pass1234", "member", "Marky", 2500);
+        let _ = db.generate_voucher_batch(3, 1000, 3600, None, true);
+        let _ = db.create_promo_code("CHRISTMAS2026", "Holiday Bonus", "minutes", 30, true, 50, 1, None, None);
+        let _ = db.add_app_catalog_entry("VALORANT", "Game", r"C:\Riot Games\VALORANT\valorant.exe", "");
+        let _ = db.add_app_catalog_entry("Microsoft Word", "Office", r"C:\Program Files\Microsoft Office\WINWORD.EXE", "");
+        let server = LanServer::start(db.clone(), paths, "127.0.0.1", 0, 0, "LanCafe".into()).unwrap();
+
+        let pc1 = "hw-pc-01".to_string();
+        let pc2 = "hw-pc-02".to_string();
+        {
+            let mut st = server.state.lock();
+            st.stations.insert(
+                pc1.clone(),
+                StationRuntime {
+                    id: pc1.clone(),
+                    display_name: "PC-01".into(),
+                    mac_address: "AA:BB:CC:DD:EE:01".into(),
+                    last_ip: "192.168.1.101".into(),
+                    os_build: 22631,
+                    approved: true,
+                    connected: true,
+                    in_maintenance: false,
+                    last_seen_utc_ms: now_utc_ms(),
+                    idle_since_utc_ms: now_utc_ms(),
+                    ram_mb: 9,
+                    unread_chat: 0,
+                    client_version: APP_VERSION.to_string(),
+                    client_build_id: String::new(),
+                    update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
+                    idle_shutdown_sent: false,
+                    net_config: None,
+                    session: None,
+                },
+            );
+            st.stations.insert(
+                pc2.clone(),
+                StationRuntime {
+                    id: pc2.clone(),
+                    display_name: "PC-02".into(),
+                    mac_address: "AA:BB:CC:DD:EE:02".into(),
+                    last_ip: "192.168.1.102".into(),
+                    os_build: 19045,
+                    approved: true,
+                    connected: true,
+                    in_maintenance: false,
+                    last_seen_utc_ms: now_utc_ms(),
+                    idle_since_utc_ms: now_utc_ms(),
+                    ram_mb: 11,
+                    unread_chat: 1,
+                    client_version: APP_VERSION.to_string(),
+                    client_build_id: String::new(),
+                    update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
+                    idle_shutdown_sent: false,
+                    net_config: None,
+                    session: Some(ActiveSessionView {
+                        id: "sess-pc2".into(),
+                        mode: "prepaid".into(),
+                        user_id: None,
+                        tariff_id: Some(1),
+                        rate_seconds_per_peso: 360,
+                        min_open_pesos: 5,
+                        allocated_seconds: 7200,
+                        elapsed_seconds: 1200,
+                        billed_centavos: 2000,
+                        display_label: "Guest".into(),
+                        started_utc_ms: now_utc_ms() - 1_200_000,
+                        paused: false,
+                        warned_5m: false,
+                        warned_1m: false,
+                        recovered_from_crash: false,
+                    }),
+                },
+            );
+        }
+        // Record sample ledger sale so Reports daily bar chart + station revenue show real data
+        let _ = db.create_session_with_ledger(
+            &pc2,
+            None,
+            Some(1),
+            None,
+            "prepaid",
+            360,
+            7200,
+            2000,
+            "Guest",
+            Some("prepaid_start"),
+            None,
+            "Prepaid 2h",
+        );
+
+        let mut app = ServerConsoleApp::new(server.clone());
+        let ctx = Context::default();
+        install_windows_system_fonts(&ctx);
+        let dump_shots = std::env::var("LANCAFE_DUMP_SHOTS").map(|v| v == "1").unwrap_or(false);
+        let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".build_tmp").join("ui_shots");
+        if dump_shots {
+            let _ = std::fs::create_dir_all(&shots_dir);
+        }
+        let mut tex_store: HashMap<egui::TextureId, (usize, usize, Vec<[u8; 4]>)> = HashMap::new();
+
+        let scenarios: Vec<(&str, ServerTab, u8, Option<String>, f32, f32)> = vec![
+            ("01_stations_idle_1366x768", ServerTab::Stations, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("02_stations_active_1366x768", ServerTab::Stations, 0, Some(pc2.clone()), 1366.0, 768.0),
+            ("03_stations_active_1920x1080", ServerTab::Stations, 0, Some(pc2.clone()), 1920.0, 1080.0),
+            ("04_settings_general_1366x768", ServerTab::Settings, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, Some(pc1.clone()), 1366.0, 768.0),
+            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, Some(pc1.clone()), 1366.0, 768.0),
+            ("07_reports_daily_1366x768", ServerTab::Reports, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("08_shift_1366x768", ServerTab::Shift, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("09_rates_1366x768", ServerTab::Rates, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("10_members_1366x768", ServerTab::Members, 0, Some(pc1.clone()), 1366.0, 768.0),
+            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, Some(pc1.clone()), 1366.0, 768.0),
+        ];
+
+        for (name, tab, sub, sel_id, w, h) in scenarios {
+            app.active_tab = tab;
+            app.settings_section = sub;
+            app.selected_terminal_id = sel_id;
+            app.selected_terminal_ids.clear();
+            if let Some(ref s) = app.selected_terminal_id {
+                app.selected_terminal_ids.insert(s.clone());
+            }
+            // Run 2 layout passes so egui settles responsive measurements cleanly
+            let mut last_out = None;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))),
+                    ..Default::default()
+                };
+                last_out = Some(ctx.run(raw, |c| app.render_ui(c)));
+            }
+            let out = last_out.unwrap();
+            // Automated geometry check: verify nothing overflows far outside the right edge!
+            let max_mesh_x = out
+                .shapes
+                .iter()
+                .map(|cs| cs.shape.visual_bounding_rect().max.x)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_mesh_x <= w + 24.0,
+                "Horizontal overflow detected in {name}: max_x={max_mesh_x:.1} > viewport_w={w:.1}"
+            );
+            if dump_shots {
+                rasterize_egui_to_png(
+                    &ctx,
+                    out,
+                    &mut tex_store,
+                    w as u32,
+                    h as u32,
+                    &shots_dir.join(format!("{name}.png")),
+                );
+            }
         }
 
         drop(app);

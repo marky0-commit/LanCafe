@@ -5,7 +5,8 @@ use crate::net::protocol::{AppCatalogEntry, WireMessage};
 use crate::service::launcher::spawn_as_interactive_user;
 use crate::ui_client::client_hub::send_end_or_logout_with_confirm;
 use crate::ui_client::{
-    attach_win32_tooltip, create_tooltip_host, draw_modern_button, wide, ClientBtnStyle,
+    attach_win32_tooltip, create_tooltip_host, dip, draw_modern_button, system_dpi_scale, wide,
+    ClientBtnStyle,
 };
 use std::path::Path;
 use std::ptr::null_mut;
@@ -301,8 +302,8 @@ impl SessionHudWindow {
         attach_win32_tooltip(tip_desk, desk_hwnd, btn_desk_hub, "Open LanCafe Games Client Hub (Games, Promo Codes & Chat)");
         attach_win32_tooltip(tip_desk, desk_hwnd, btn_desk_end, "Log out (Members save balance) or End Session (with confirmation)");
 
-        let btn_menu = CreateWindowExW(0, btn_cls.as_ptr(), wide("≡").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, PILL_FULL_W - 50, 4, 22, 24, hwnd, IDC_PILL_MENU as _, hinst, std::ptr::null());
-        let btn_hide = CreateWindowExW(0, btn_cls.as_ptr(), wide("–").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, PILL_FULL_W - 26, 4, 22, 24, hwnd, IDC_PILL_HIDE as _, hinst, std::ptr::null());
+        let btn_menu = CreateWindowExW(0, btn_cls.as_ptr(), wide("≡").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, PILL_FULL_W - 50, 4, 22, 24, hwnd, IDC_PILL_MENU as _, hinst, std::ptr::null());
+        let btn_hide = CreateWindowExW(0, btn_cls.as_ptr(), wide("–").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, PILL_FULL_W - 26, 4, 22, 24, hwnd, IDC_PILL_HIDE as _, hinst, std::ptr::null());
         SendMessageW(btn_menu, WM_SETFONT, font_ui as usize, 1);
         SendMessageW(btn_hide, WM_SETFONT, font_ui as usize, 1);
 
@@ -310,12 +311,13 @@ impl SessionHudWindow {
         attach_win32_tooltip(tip, hwnd, btn_menu, "Menu: Allowed Apps, Message Cashier, or End Session");
         attach_win32_tooltip(tip, hwnd, btn_hide, "Hide timer pill to System Tray (Ctrl+Alt+T or click tray icon to show)");
 
-        let b_apps_close = CreateWindowExW(0, btn_cls.as_ptr(), wide("×").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 286, 8, 26, 24, apps_hwnd, IDC_APPS_CLOSE as _, hinst, std::ptr::null());
+        let b_apps_close = CreateWindowExW(0, btn_cls.as_ptr(), wide("×").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 286, 8, 26, 24, apps_hwnd, IDC_APPS_CLOSE as _, hinst, std::ptr::null());
         SendMessageW(b_apps_close, WM_SETFONT, font_ui as usize, 1);
 
-        let b_chat_close = CreateWindowExW(0, btn_cls.as_ptr(), wide("×").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 286, 8, 26, 24, chat_hwnd, IDC_CHAT_CLOSE as _, hinst, std::ptr::null());
+        let b_chat_close = CreateWindowExW(0, btn_cls.as_ptr(), wide("×").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 286, 8, 26, 24, chat_hwnd, IDC_CHAT_CLOSE as _, hinst, std::ptr::null());
         let chat_edit = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 14, 48, 292, 30, chat_hwnd, IDC_CHAT_EDIT as _, hinst, std::ptr::null());
-        let b_chat_send = CreateWindowExW(0, btn_cls.as_ptr(), wide("Send Message").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 14, 88, 292, 30, chat_hwnd, IDC_CHAT_SEND as _, hinst, std::ptr::null());
+        let b_chat_send = CreateWindowExW(0, btn_cls.as_ptr(), wide("Send Message").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 14, 88, 292, 30, chat_hwnd, IDC_CHAT_SEND as _, hinst, std::ptr::null());
+        let _ = (dip(1, system_dpi_scale()),);
         SendMessageW(chat_edit, EM_SETCUEBANNER, 1, wide("Type a message for the Cashier...").as_ptr() as isize);
         for h in [b_chat_close, chat_edit, b_chat_send] {
             SendMessageW(h, WM_SETFONT, font_ui as usize, 1);
@@ -736,6 +738,13 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_CLOSE => 0,
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                return draw_modern_button(lparam, ClientBtnStyle::Secondary, s.font_ui, rgb(0x11, 0x18, 0x22));
+            }
+            0
+        }
         WM_NCHITTEST => HTCLIENT as isize, // Fixed position — NON-DRAGGABLE!
         WM_APP_OPEN_HUB => {
             if !HUD_PTR.is_null() {
@@ -746,18 +755,6 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_RBUTTONUP | WM_CONTEXTMENU => {
             if !HUD_PTR.is_null() {
                 show_pill_or_tray_menu(hwnd, &mut *HUD_PTR);
-            }
-            0
-        }
-        WM_DRAWITEM => {
-            if !HUD_PTR.is_null() {
-                let s = &*HUD_PTR;
-                let style = match wparam & 0xFFFF {
-                    IDC_DESK_OPEN_HUB => ClientBtnStyle::Primary,
-                    IDC_DESK_END_SESSION => ClientBtnStyle::Danger,
-                    _ => ClientBtnStyle::Secondary,
-                };
-                return draw_modern_button(lparam, style, s.font_ui, rgb(0x11, 0x17, 0x22));
             }
             0
         }
@@ -847,6 +844,13 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 unsafe extern "system" fn maint_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => 0,
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                return draw_modern_button(lparam, ClientBtnStyle::Secondary, s.font_ui, rgb(0x11, 0x18, 0x22));
+            }
+            0
+        }
         WM_NCHITTEST => HTCLIENT as isize,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -1013,6 +1017,18 @@ unsafe extern "system" fn apps_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             ShowWindow(hwnd, SW_HIDE);
             0
         }
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                let style = if (wparam & 0xFFFF) == IDC_CHAT_SEND {
+                    ClientBtnStyle::Primary
+                } else {
+                    ClientBtnStyle::Secondary
+                };
+                return draw_modern_button(lparam, style, s.font_ui, rgb(0x13, 0x1A, 0x24));
+            }
+            0
+        }
         WM_COMMAND => {
             if !HUD_PTR.is_null() {
                 let s = &*HUD_PTR;
@@ -1061,6 +1077,18 @@ unsafe extern "system" fn chat_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                let style = if (wparam & 0xFFFF) == IDC_CHAT_SEND {
+                    ClientBtnStyle::Primary
+                } else {
+                    ClientBtnStyle::Secondary
+                };
+                return draw_modern_button(lparam, style, s.font_ui, rgb(0x13, 0x1A, 0x24));
+            }
             0
         }
         WM_CTLCOLOREDIT => {

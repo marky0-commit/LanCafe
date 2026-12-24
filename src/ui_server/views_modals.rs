@@ -750,22 +750,35 @@ pub fn render_shift_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
             ("Expected Drawer", format_pesos(z.expected_drawer_centavos), p.prepaid),
         ];
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-            for (label, value, color) in metrics {
-                egui::Frame::none()
-                    .fill(p.bg_card)
-                    .stroke(Stroke::new(p.border_width, p.border))
-                    .rounding(8.0)
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(156.0);
-                        ui.label(RichText::new(label).size(11.5).color(p.text_muted));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(value).size(19.0).strong().color(color));
-                    });
-            }
-        });
+        let avail_w = ui.available_width().max(360.0);
+        let cols = if avail_w >= 760.0 { 4usize } else { 2usize };
+        let gap = 12.0_f32;
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(150.0);
+
+        egui::Grid::new("shift_metrics_grid")
+            .spacing([gap, gap])
+            .show(ui, |ui| {
+                for (i, (label, value, color)) in metrics.iter().enumerate() {
+                    egui::Frame::none()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(p.border_width, p.border))
+                        .rounding(8.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                let inner_w = (card_w - 24.0).max(110.0);
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.label(RichText::new(*label).size(11.5).color(p.text_muted));
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(value).size(19.0).strong().color(*color));
+                            });
+                        });
+                    if (i + 1) % cols == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
     });
 }
 
@@ -940,11 +953,14 @@ pub fn render_reports_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 .rounding(8.0)
                 .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                 .show(ui, |ui| {
-                    ui.set_min_width(kpi_w - 24.0);
-                    ui.set_max_width(kpi_w - 24.0);
-                    ui.label(RichText::new(lbl).size(11.0).color(p.text_muted));
-                    ui.label(RichText::new(val).size(18.0).strong().color(col));
-                    ui.label(RichText::new(sub).size(10.5).color(p.text_muted));
+                    ui.vertical(|ui| {
+                        let cw = (kpi_w - 24.0).max(96.0);
+                        ui.set_min_width(cw);
+                        ui.set_max_width(cw);
+                        ui.label(RichText::new(lbl).size(11.0).color(p.text_muted));
+                        ui.label(RichText::new(val).size(18.0).strong().color(col));
+                        ui.label(RichText::new(sub).size(10.5).color(p.text_muted));
+                    });
                 });
         }
     });
@@ -1333,67 +1349,74 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     ui.add_space(8.0);
 
     let total_w = ui.available_width().max(520.0);
-    let nav_w = 186.0_f32;
-    let body_w = (total_w - nav_w - 12.0).max(300.0);
+    let nav_w = (total_w * 0.22).clamp(192.0, 232.0);
+    let body_w = (total_w - nav_w - 14.0).max(300.0);
 
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+        ui.spacing_mut().item_spacing = egui::vec2(14.0, 0.0);
 
-        // Left Category Rail
+        // Left Category Rail (explicit ui.vertical so items stack vertically!)
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
             .rounding(8.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
-                ui.set_min_width(nav_w - 16.0);
-                ui.set_max_width(nav_w - 16.0);
-                let sections = [
-                    (0u8, "General & Billing", "Cafe name, Open Time min"),
-                    (1, "Client Restrictions", "TaskMgr, Drives, Shells"),
-                    (2, "Client Hub & Timer", "Pill, Widget, Chime"),
-                    (3, "Power Saver", "Idle auto-shutdown"),
-                    (4, "LAN Auto-Updater", "Push client updates"),
-                ];
-                for (idx, title, desc) in sections {
-                    let active = app.settings_section == idx;
-                    let fill = if active { p.accent.linear_multiply(0.18) } else { Color32::TRANSPARENT };
-                    let stroke = if active { Stroke::new(1.0_f32, p.accent) } else { Stroke::NONE };
-                    let resp = egui::Frame::none()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .rounding(6.0)
-                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(nav_w - 38.0);
-                            ui.label(
-                                RichText::new(title)
-                                    .strong()
-                                    .size(12.5)
-                                    .color(if active { p.accent } else { p.text_primary }),
-                            );
-                            ui.label(RichText::new(desc).size(10.5).color(p.text_muted));
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        app.settings_section = idx;
+                ui.vertical(|ui| {
+                    let rail_inner = (nav_w - 16.0).max(160.0);
+                    ui.set_min_width(rail_inner);
+                    ui.set_max_width(rail_inner);
+                    let sections = [
+                        (0u8, "General & Billing", "Cafe name, Open Time min"),
+                        (1, "Client Restrictions", "TaskMgr, Drives, Shells"),
+                        (2, "Client Hub & Timer", "Pill, Widget, Chime"),
+                        (3, "Power Saver", "Idle auto-shutdown"),
+                        (4, "LAN Auto-Updater", "Push client updates"),
+                    ];
+                    for (idx, title, desc) in sections {
+                        let active = app.settings_section == idx;
+                        let fill = if active { p.accent.linear_multiply(0.18) } else { Color32::TRANSPARENT };
+                        let stroke = if active { Stroke::new(1.0_f32, p.accent) } else { Stroke::NONE };
+                        let resp = egui::Frame::none()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .rounding(6.0)
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width((rail_inner - 20.0).max(120.0));
+                                    ui.label(
+                                        RichText::new(title)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(if active { p.accent } else { p.text_primary }),
+                                    );
+                                    ui.label(RichText::new(desc).size(11.0).color(p.text_muted));
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() {
+                            app.settings_section = idx;
+                        }
+                        ui.add_space(4.0);
                     }
-                    ui.add_space(4.0);
-                }
+                });
             });
 
-        // Right Direct Settings Pane
+        // Right Direct Settings Pane (explicit ui.vertical so content stacks cleanly & fills pane!)
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
             .rounding(8.0)
             .inner_margin(16.0)
             .show(ui, |ui| {
-                ui.set_min_width(body_w - 32.0);
-                ui.set_max_width(body_w - 32.0);
+                ui.vertical(|ui| {
+                    let pane_inner = (body_w - 32.0).max(260.0);
+                    ui.set_min_width(pane_inner);
+                    ui.set_max_width(pane_inner);
 
-                match app.settings_section {
+                    match app.settings_section {
                     0 => {
                         ui.label(RichText::new("General Cafe & Open Time Billing").strong().size(15.0));
                         ui.add_space(10.0);
@@ -1717,6 +1740,7 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         });
                     }
                 }
+                });
             });
     });
 

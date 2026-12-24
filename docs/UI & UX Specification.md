@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.7.0
+status: phase-2-v1.7.1-beta
 updated: 2026-12-24
 ---
 
@@ -107,12 +107,12 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 ## Refined Minimalist UI, Zero-Scroll Inspector, Executive Reports & Client Redesign
 
 - **Obsidian Minimalist Palette (Server + Client Unified):** Deeper obsidian canvas (`#0B0F15`), elevated chrome panels (`#111722`), crisp cards (`#161E2B`), refined `1px` hairlines (`#243042`), high-contrast slate text (`#F1F5F9`), and custom drawn toggle switches in Settings (`Clean Light` and `High-Contrast` themes preserved).
-- **Direct Zero-Scroll Left Station Inspector (`src/ui_server/views_inspector.rs`):** Compact station header (with inline `[Rename]` modal trigger), compact `3×2` Quick Time preset grid (`+₱5•30m` through `+₱50•5h`), `Free ₱0` Comp/Bonus toggle (adds time at `₱0` cash without inflating Shift Z-Reading totals), single-line Custom `[min] [₱] [Apply]` row, and always-visible `Pause` / `Move` / `Give` + `Stop & Checkout` actions — fits directly on screen with zero vertical scrolling at `1366×768` and above.
+- **Direct Zero-Scroll Left Station Inspector (`src/ui_server/views_inspector.rs`):** Dynamically scales button heights (`27–42px`), spacing, and typography from `ui.available_height()` and Windows DPI so the compact header (`[Rename]` modal trigger), spacious **`2×3` Quick Time preset grid** (`+₱5 / 30m` through `+₱50 / 300m`), **`Free ₱0` Comp/Bonus** toggle, single-line Custom `[min] [₱] [Apply]` row, and always-visible `Pause` / `Move` / `Give` + `Stop & Checkout` actions fit cleanly at `1366×768`, `1600×900`, and `1920×1080` with zero scrolling and zero bottom clipping.
 - **Double-Click Active/Paused PC → End Session (`src/ui_server/views_grid.rs`):** Double-clicking an **Idle** PC starts Open Time; double-clicking an **Active Open Time** PC stops & opens Checkout immediately; double-clicking an **Active/Paused Prepaid or Member** PC opens a crisp 1-click confirmation modal (`Enter` to confirm, `Esc` to cancel).
 - **Server Quick Hotkeys:** `Esc` closes open modals / clears multi-select; `Space` pauses/resumes the selected PC.
 - **Executive Reports & Daily Tracking (`src/ui_server/views_modals.rs` + `src/db/repo.rs`):** Date range selector (`Today` | `Yesterday` | `7 Days` | `30 Days` | `This Month` | `All Time`), 4 KPI summary cards, pure-`egui` daily revenue bar chart, clickable **Daily Summary** day-by-day table (click any date to drill into its transactions), searchable/filterable **Transactions** with formatted local timestamps, **By Station** revenue & usage hours ranking, **Shift History** with Over/Short cash variance, and Daily / Ledger / Promo CSV exports.
 - **Organized 2-Pane Zero-Scroll Settings:** Left category rail (`General & Billing`, `Client Restrictions`, `Client Hub & Timer`, `Power Saver`, `LAN Auto-Updater`) paired with a direct right settings pane using modern pill toggle switches and live Client sync.
-- **Client UI Redesign (Pure Win32 GDI, `0.00% GPU`, `< 15 MB` RAM):** Shared `BS_OWNERDRAW` flat modern button renderer (`draw_modern_button` in `src/ui_client/mod.rs`) replacing legacy Windows-classic gray buttons across the **Lock Screen** (rounded dark card, active tab pills, Accent Blue primary CTA), **Client Hub** (highlighted active category filters, Accent Blue `Redeem`/`Send`, obsidian-crimson `End Session`), and **Desktop Widget**.
+- **Client UI Redesign & DPI Adaptation (Pure Win32 GDI, `0.00% GPU`, `< 15 MB` RAM):** Shared `BS_OWNERDRAW` flat modern button renderer (`draw_modern_button`) + custom flat dark rounded input containers (`draw_dark_input_frame`, eliminating legacy 3D `WS_EX_CLIENTEDGE` gray bevels) + automatic `GetDpiForSystem()` scaling across the **Lock Screen**, **Client Hub** (clamped cleanly to `92%` of work area), **Desktop Widget**, and **Timer Pill**.
 
 ## Related Notes
 

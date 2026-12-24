@@ -4,7 +4,8 @@ use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::{AppCatalogEntry, WireMessage};
 use crate::service::launcher::spawn_as_interactive_user;
 use crate::ui_client::{
-    attach_win32_tooltip, create_tooltip_host, draw_modern_button, wide, ClientBtnStyle,
+    attach_win32_tooltip, create_tooltip_host, dip, draw_dark_input_frame, draw_modern_button,
+    system_dpi_scale, wide, ClientBtnStyle,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -202,6 +203,7 @@ struct HubShared {
     font_bold: HFONT,
     font_small: HFONT,
     br_input: HBRUSH,
+    dpi_scale: f32,
 }
 
 static mut HUB_PTR: *mut HubShared = null_mut();
@@ -242,12 +244,24 @@ impl ClientHubWindow {
             &mut work as *mut RECT as *mut core::ffi::c_void,
             0,
         );
-        let wx = work.left + ((work.right - work.left) - HUB_W) / 2;
-        let wy = work.top + ((work.bottom - work.top) - HUB_H) / 2;
+        let work_w = (work.right - work.left).max(800);
+        let work_h = (work.bottom - work.top).max(600);
+        let sys_scale = system_dpi_scale();
+        // Adapt dynamically to monitor DPI & resolution while staying cleanly inside 92% of the screen!
+        let scale = ((work_w as f32 * 0.92) / HUB_W as f32)
+            .min((work_h as f32 * 0.90) / HUB_H as f32)
+            .min(sys_scale)
+            .clamp(0.85, 1.75);
+        let d = |v: i32| dip(v, scale);
+
+        let scaled_w = d(HUB_W);
+        let scaled_h = d(HUB_H);
+        let wx = work.left + (work_w - scaled_w) / 2;
+        let wy = work.top + (work_h - scaled_h) / 2;
 
         // Standard framed non-topmost app window so games/browsers can cover it naturally
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut win_rc = RECT { left: 0, top: 0, right: HUB_W, bottom: HUB_H };
+        let mut win_rc = RECT { left: 0, top: 0, right: scaled_w, bottom: scaled_h };
         AdjustWindowRectEx(&mut win_rc, style, 0, 0);
         let full_w = win_rc.right - win_rc.left;
         let full_h = win_rc.bottom - win_rc.top;
@@ -269,80 +283,80 @@ impl ClientHubWindow {
 
         let btn_cls = wide("BUTTON");
         let edit_cls = wide("EDIT");
-        let font_brand = CreateFontW(22, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        let font_h2 = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        let font_timer = CreateFontW(28, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Consolas").as_ptr());
-        let font_body = CreateFontW(14, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        let font_bold = CreateFontW(14, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
-        let font_small = CreateFontW(12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let font_brand = CreateFontW(d(22), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let font_h2 = CreateFontW(d(15), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let font_timer = CreateFontW(d(28), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Consolas").as_ptr());
+        let font_body = CreateFontW(d(14), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let font_bold = CreateFontW(d(14), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
+        let font_small = CreateFontW(d(12), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let br_input = CreateSolidBrush(COL_INPUT);
 
         // Header controls (modern flat owner-drawn buttons!)
         let btn_widget_toggle = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Timer: Compact Pill").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            HUB_W - 294, 14, 166, 30, hwnd, IDC_HUB_WIDGET_TOGGLE as _, hinst, std::ptr::null(),
+            d(HUB_W - 294), d(14), d(166), d(30), hwnd, IDC_HUB_WIDGET_TOGGLE as _, hinst, std::ptr::null(),
         );
         let btn_hide = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Hide to Tray").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            HUB_W - 120, 14, 104, 30, hwnd, IDC_HUB_HIDE as _, hinst, std::ptr::null(),
+            d(HUB_W - 120), d(14), d(104), d(30), hwnd, IDC_HUB_HIDE as _, hinst, std::ptr::null(),
         );
 
-        // Category pills (All | Games | Office | Browsers | Tools) + Search + Scan button
-        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT, 76, 48, 30, hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
-        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 54, 76, 66, 30, hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
-        let btn_office = CreateWindowExW(0, btn_cls.as_ptr(), wide("Office").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 126, 76, 62, 30, hwnd, IDC_HUB_CAT_OFFICE as _, hinst, std::ptr::null());
-        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 194, 76, 76, 30, hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
-        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 276, 76, 56, 30, hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
+        // Category pills (All | Games | Office | Browsers | Tools) + borderless Search + Scan button
+        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT), d(76), d(48), d(30), hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
+        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT + 54), d(76), d(66), d(30), hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
+        let btn_office = CreateWindowExW(0, btn_cls.as_ptr(), wide("Office").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT + 126), d(76), d(62), d(30), hwnd, IDC_HUB_CAT_OFFICE as _, hinst, std::ptr::null());
+        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT + 194), d(76), d(76), d(30), hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
+        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT + 276), d(76), d(56), d(30), hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
         let edit_search = CreateWindowExW(
-            WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(),
+            0, edit_cls.as_ptr(), wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-            GRID_LEFT + 340, 76, GRID_W - 410, 30, hwnd, IDC_HUB_SEARCH as _, hinst, std::ptr::null(),
+            d(GRID_LEFT + 346), d(82), d(GRID_W - 422), d(18), hwnd, IDC_HUB_SEARCH as _, hinst, std::ptr::null(),
         );
         SendMessageW(edit_search, EM_SETCUEBANNER, 1, wide("Search games & Office...").as_ptr() as isize);
         let btn_scan = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Scan").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            GRID_LEFT + GRID_W - 64, 76, 64, 30, hwnd, IDC_HUB_SCAN_APPS as _, hinst, std::ptr::null(),
+            d(GRID_LEFT + GRID_W - 64), d(76), d(64), d(30), hwnd, IDC_HUB_SCAN_APPS as _, hinst, std::ptr::null(),
         );
 
         // Pagination footer below game grid
         let page_y = GRID_TOP + (ROWS as i32) * (CARD_H + CARD_GAP) + 8;
-        let btn_prev_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("‹ Prev").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT, page_y, 78, 28, hwnd, IDC_HUB_PREV_PAGE as _, hinst, std::ptr::null());
-        let btn_next_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("Next ›").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + GRID_W - 78, page_y, 78, 28, hwnd, IDC_HUB_NEXT_PAGE as _, hinst, std::ptr::null());
+        let btn_prev_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("‹ Prev").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT), d(page_y), d(78), d(28), hwnd, IDC_HUB_PREV_PAGE as _, hinst, std::ptr::null());
+        let btn_next_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("Next ›").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, d(GRID_LEFT + GRID_W - 78), d(page_y), d(78), d(28), hwnd, IDC_HUB_NEXT_PAGE as _, hinst, std::ptr::null());
 
         // Sidebar Card 1: Session End / Logout button
         let btn_end_session = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("End Session").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            SIDEBAR_X + 14, 180, SIDEBAR_W - 28, 34, hwnd, IDC_HUB_END_SESSION as _, hinst, std::ptr::null(),
+            d(SIDEBAR_X + 14), d(180), d(SIDEBAR_W - 28), d(34), hwnd, IDC_HUB_END_SESSION as _, hinst, std::ptr::null(),
         );
 
         // Sidebar Card 2: Redeem Promo / Voucher
         let edit_promo = CreateWindowExW(
-            WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(),
+            0, edit_cls.as_ptr(), wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_UPPERCASE as u32 | ES_AUTOHSCROLL as u32,
-            SIDEBAR_X + 14, 276, SIDEBAR_W - 104, 30, hwnd, IDC_HUB_PROMO_EDIT as _, hinst, std::ptr::null(),
+            d(SIDEBAR_X + 20), d(282), d(SIDEBAR_W - 116), d(18), hwnd, IDC_HUB_PROMO_EDIT as _, hinst, std::ptr::null(),
         );
         SendMessageW(edit_promo, EM_SETCUEBANNER, 1, wide("e.g. CHRISTMAS2026").as_ptr() as isize);
         let btn_redeem = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Redeem").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            SIDEBAR_X + SIDEBAR_W - 84, 276, 70, 30, hwnd, IDC_HUB_PROMO_REDEEM as _, hinst, std::ptr::null(),
+            d(SIDEBAR_X + SIDEBAR_W - 84), d(276), d(70), d(30), hwnd, IDC_HUB_PROMO_REDEEM as _, hinst, std::ptr::null(),
         );
 
         // Sidebar Card 3: Cashier Chat
         let edit_chat = CreateWindowExW(
-            WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(),
+            0, edit_cls.as_ptr(), wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-            SIDEBAR_X + 14, HUB_H - 62, SIDEBAR_W - 86, 30, hwnd, IDC_HUB_CHAT_EDIT as _, hinst, std::ptr::null(),
+            d(SIDEBAR_X + 20), d(HUB_H - 56), d(SIDEBAR_W - 98), d(18), hwnd, IDC_HUB_CHAT_EDIT as _, hinst, std::ptr::null(),
         );
         SendMessageW(edit_chat, EM_SETCUEBANNER, 1, wide("Message Cashier...").as_ptr() as isize);
         let btn_chat_send = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Send").as_ptr(),
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-            SIDEBAR_X + SIDEBAR_W - 66, HUB_H - 62, 52, 30, hwnd, IDC_HUB_CHAT_SEND as _, hinst, std::ptr::null(),
+            d(SIDEBAR_X + SIDEBAR_W - 66), d(HUB_H - 62), d(52), d(30), hwnd, IDC_HUB_CHAT_SEND as _, hinst, std::ptr::null(),
         );
 
         for h in [
@@ -403,6 +417,7 @@ impl ClientHubWindow {
             font_bold,
             font_small,
             br_input,
+            dpi_scale: scale,
         }));
 
         Self { hwnd }
@@ -672,22 +687,22 @@ unsafe fn get_or_extract_exe_icon(s: &mut HubShared, exe_path: &str) -> HICON {
     icon
 }
 
-fn card_rect(slot: usize) -> RECT {
+fn card_rect_scaled(slot: usize, scale: f32) -> RECT {
     let col = (slot % COLS) as i32;
     let row = (slot / COLS) as i32;
-    let x = GRID_LEFT + col * (CARD_W + CARD_GAP);
-    let y = GRID_TOP + row * (CARD_H + CARD_GAP);
+    let x = dip(GRID_LEFT + col * (CARD_W + CARD_GAP), scale);
+    let y = dip(GRID_TOP + row * (CARD_H + CARD_GAP), scale);
     RECT {
         left: x,
         top: y,
-        right: x + CARD_W,
-        bottom: y + CARD_H,
+        right: x + dip(CARD_W, scale),
+        bottom: y + dip(CARD_H, scale),
     }
 }
 
-unsafe fn hit_test_card(pt_x: i32, pt_y: i32, visible_count: usize) -> Option<usize> {
+unsafe fn hit_test_card(pt_x: i32, pt_y: i32, visible_count: usize, scale: f32) -> Option<usize> {
     for slot in 0..visible_count {
-        let r = card_rect(slot);
+        let r = card_rect_scaled(slot, scale);
         if pt_x >= r.left && pt_x < r.right && pt_y >= r.top && pt_y < r.bottom {
             return Some(slot);
         }
@@ -812,7 +827,7 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let filtered_len = filter_hub_catalog(&s.catalog, &s.category_filter, &s.search_query).len();
                 let start = s.page * PER_PAGE;
                 let visible = filtered_len.saturating_sub(start).min(PER_PAGE);
-                let hit = hit_test_card(x, y, visible);
+                let hit = hit_test_card(x, y, visible, s.dpi_scale);
                 if hit != s.hover_card_idx {
                     s.hover_card_idx = hit;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -840,7 +855,7 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let filtered = filter_hub_catalog(&s.catalog, &s.category_filter, &s.search_query);
                     let start = s.page * PER_PAGE;
                     let visible = filtered.len().saturating_sub(start).min(PER_PAGE);
-                    hit_test_card(x, y, visible).and_then(|slot| filtered.get(start + slot).copied().cloned())
+                    hit_test_card(x, y, visible, s.dpi_scale).and_then(|slot| filtered.get(start + slot).copied().cloned())
                 };
                 if let Some(app) = app_opt {
                     let _ = spawn_as_interactive_user(Path::new(&app.exe_path), &app.args, None);
@@ -944,17 +959,20 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
                 let old_bmp = SelectObject(mem, bmp);
 
+                let sc = s.dpi_scale;
+                let d = |v: i32| dip(v, sc);
+
                 let bg_br = CreateSolidBrush(COL_BG);
                 FillRect(mem, &rc, bg_br);
                 DeleteObject(bg_br);
 
                 // Header band
-                let hdr_rc = RECT { left: 0, top: 0, right: rc.right, bottom: HEADER_H };
+                let hdr_rc = RECT { left: 0, top: 0, right: rc.right, bottom: d(HEADER_H) };
                 let h_br = CreateSolidBrush(COL_HEADER);
                 FillRect(mem, &hdr_rc, h_br);
                 DeleteObject(h_br);
                 let div_br = CreateSolidBrush(COL_BORDER);
-                FillRect(mem, &RECT { left: 0, top: HEADER_H - 1, right: rc.right, bottom: HEADER_H }, div_br);
+                FillRect(mem, &RECT { left: 0, top: d(HEADER_H) - 1, right: rc.right, bottom: d(HEADER_H) }, div_br);
                 DeleteObject(div_br);
 
                 SetBkMode(mem, TRANSPARENT as i32);
@@ -962,20 +980,23 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 // Brand + Station + Status
                 SelectObject(mem, s.font_brand);
                 SetTextColor(mem, COL_ACCENT);
-                let mut br_rc = RECT { left: 18, top: 12, right: 160, bottom: 46 };
+                let mut br_rc = RECT { left: d(18), top: d(12), right: d(160), bottom: d(46) };
                 DrawTextW(mem, wide(&s.cafe_name).as_ptr(), -1, &mut br_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 SelectObject(mem, s.font_bold);
                 SetTextColor(mem, COL_TEXT);
                 let badge_txt = format!("{}  •  {}", s.station_name, s.session.display_user);
-                let mut st_rc = RECT { left: 168, top: 14, right: 540, bottom: 42 };
+                let mut st_rc = RECT { left: d(168), top: d(14), right: d(500), bottom: d(42) };
                 DrawTextW(mem, wide(&badge_txt).as_ptr(), -1, &mut st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 SelectObject(mem, s.font_small);
                 SetTextColor(mem, if s.connected { COL_GREEN } else { COL_AMBER });
                 let conn_txt = if s.connected { "● LAN Connected" } else { "● Offline (Session Active)" };
-                let mut cn_rc = RECT { left: 460, top: 14, right: HUB_W - 306, bottom: 42 };
+                let mut cn_rc = RECT { left: d(440), top: d(14), right: d(HUB_W - 306), bottom: d(42) };
                 DrawTextW(mem, wide(conn_txt).as_ptr(), -1, &mut cn_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+                // Sleek flat dark rounded input frame behind Search box
+                draw_dark_input_frame(mem, d(GRID_LEFT + 340), d(76), d(GRID_LEFT + GRID_W - 70), d(106));
 
                 // Section label above pagination
                 let filtered: Vec<AppCatalogEntry> = filter_hub_catalog(&s.catalog, &s.category_filter, &s.search_query)
@@ -992,18 +1013,19 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
                 // Game / App Cards Grid (with real .exe icons + category fallback!)
                 if filtered.is_empty() {
-                    let empty_rc = RECT { left: GRID_LEFT, top: GRID_TOP, right: GRID_LEFT + GRID_W, bottom: GRID_TOP + 220 };
-                    fill_rounded_rect(mem, &empty_rc, COL_CARD, COL_BORDER, 10);
+                    let empty_rc = RECT { left: d(GRID_LEFT), top: d(GRID_TOP), right: d(GRID_LEFT + GRID_W), bottom: d(GRID_TOP + 220) };
+                    fill_rounded_rect(mem, &empty_rc, COL_CARD, COL_BORDER, d(10));
                     SelectObject(mem, s.font_h2);
                     SetTextColor(mem, COL_MUTED);
                     let mut er = empty_rc;
                     DrawTextW(mem, wide("No matching games or apps found.").as_ptr(), -1, &mut er, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else {
                     for (slot, entry) in filtered[start..end].iter().enumerate() {
-                        let r = card_rect(slot);
+                        let r = card_rect_scaled(slot, sc);
                         let is_hover = s.hover_card_idx == Some(slot);
                         let cat_col = match entry.category.as_str() {
                             "Game" => COL_ACCENT,
+                            "Office" => COL_PURPLE,
                             "Browser" => COL_GREEN,
                             _ => COL_AMBER,
                         };
@@ -1012,17 +1034,18 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             &r,
                             if is_hover { COL_CARD_HOVER } else { COL_CARD },
                             if is_hover { COL_ACCENT } else { COL_BORDER },
-                            10,
+                            d(10),
                         );
 
                         let icon = get_or_extract_exe_icon(s, &entry.exe_path);
-                        let ix = r.left + 14;
-                        let iy = r.top + 18;
+                        let ix = r.left + d(14);
+                        let iy = r.top + d(18);
+                        let icon_sz = d(36);
                         if !icon.is_null() {
-                            DrawIconEx(mem, ix, iy, icon, 36, 36, 0, null_mut(), DI_NORMAL);
+                            DrawIconEx(mem, ix, iy, icon, icon_sz, icon_sz, 0, null_mut(), DI_NORMAL);
                         } else {
-                            let badge = RECT { left: ix, top: iy, right: ix + 36, bottom: iy + 36 };
-                            fill_rounded_rect(mem, &badge, rgb(0x1F, 0x2A, 0x3A), cat_col, 8);
+                            let badge = RECT { left: ix, top: iy, right: ix + icon_sz, bottom: iy + icon_sz };
+                            fill_rounded_rect(mem, &badge, rgb(0x1A, 0x23, 0x32), cat_col, d(8));
                             SelectObject(mem, s.font_h2);
                             SetTextColor(mem, cat_col);
                             let ch = entry.category.chars().next().unwrap_or('A').to_string();
@@ -1033,18 +1056,18 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         // Name & category tag
                         SelectObject(mem, s.font_bold);
                         SetTextColor(mem, COL_TEXT);
-                        let mut nr = RECT { left: r.left + 60, top: r.top + 16, right: r.right - 12, bottom: r.top + 40 };
+                        let mut nr = RECT { left: r.left + d(60), top: r.top + d(16), right: r.right - d(12), bottom: r.top + d(40) };
                         DrawTextW(mem, wide(&entry.name).as_ptr(), -1, &mut nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                         SelectObject(mem, s.font_small);
                         SetTextColor(mem, cat_col);
-                        let mut cr = RECT { left: r.left + 60, top: r.top + 38, right: r.right - 12, bottom: r.top + 56 };
+                        let mut cr = RECT { left: r.left + d(60), top: r.top + d(38), right: r.right - d(12), bottom: r.top + d(56) };
                         DrawTextW(mem, wide(&entry.category).as_ptr(), -1, &mut cr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                         // Footer hint
                         SelectObject(mem, s.font_small);
                         SetTextColor(mem, if is_hover { COL_TEXT } else { COL_DIM });
-                        let mut lr = RECT { left: r.left + 14, top: r.bottom - 30, right: r.right - 14, bottom: r.bottom - 10 };
+                        let mut lr = RECT { left: r.left + d(14), top: r.bottom - d(30), right: r.right - d(14), bottom: r.bottom - d(10) };
                         DrawTextW(
                             mem,
                             wide(if is_hover { "Click to Launch →" } else { "1-Click Launch" }).as_ptr(),
@@ -1059,15 +1082,15 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let page_y = GRID_TOP + (ROWS as i32) * (CARD_H + CARD_GAP) + 8;
                 SelectObject(mem, s.font_small);
                 SetTextColor(mem, COL_MUTED);
-                let mut pr = RECT { left: GRID_LEFT + 86, top: page_y, right: GRID_LEFT + GRID_W - 86, bottom: page_y + 28 };
+                let mut pr = RECT { left: d(GRID_LEFT + 86), top: d(page_y), right: d(GRID_LEFT + GRID_W - 86), bottom: d(page_y + 28) };
                 let page_lbl = format!("Category: {}  •  Page {} of {}  ({} item{})", s.category_filter, s.page + 1, total_pages, total, if total == 1 { "" } else { "s" });
                 DrawTextW(mem, wide(&page_lbl).as_ptr(), -1, &mut pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 EnableWindow(s.btn_prev_page, if s.page > 0 { 1 } else { 0 });
                 EnableWindow(s.btn_next_page, if s.page + 1 < total_pages { 1 } else { 0 });
 
                 // Sidebar Card 1: Session & Account
-                let c1 = RECT { left: SIDEBAR_X, top: 76, right: SIDEBAR_X + SIDEBAR_W, bottom: 228 };
-                fill_rounded_rect(mem, &c1, COL_CARD, COL_BORDER, 10);
+                let c1 = RECT { left: d(SIDEBAR_X), top: d(76), right: d(SIDEBAR_X + SIDEBAR_W), bottom: d(228) };
+                fill_rounded_rect(mem, &c1, COL_CARD, COL_BORDER, d(10));
                 let mode_col = match s.session.mode.as_str() {
                     "open_time" => COL_AMBER,
                     "member" => COL_PURPLE,
@@ -1080,7 +1103,7 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     "member" => "MEMBER ACCOUNT",
                     _ => "PREPAID SESSION",
                 };
-                let mut mtr = RECT { left: c1.left + 14, top: c1.top + 10, right: c1.right - 14, bottom: c1.top + 32 };
+                let mut mtr = RECT { left: c1.left + d(14), top: c1.top + d(10), right: c1.right - d(14), bottom: c1.top + d(32) };
                 DrawTextW(mem, wide(mode_title).as_ptr(), -1, &mut mtr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 let timer_txt = if s.session.mode == "open_time" {
@@ -1090,7 +1113,7 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 };
                 SelectObject(mem, s.font_timer);
                 SetTextColor(mem, if s.session.mode != "open_time" && s.session.remaining_seconds() <= 300 { COL_RED } else { COL_TEXT });
-                let mut tmr = RECT { left: c1.left + 14, top: c1.top + 34, right: c1.right - 14, bottom: c1.top + 72 };
+                let mut tmr = RECT { left: c1.left + d(14), top: c1.top + d(34), right: c1.right - d(14), bottom: c1.top + d(72) };
                 DrawTextW(mem, wide(&timer_txt).as_ptr(), -1, &mut tmr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 let sub_txt = if s.session.mode == "open_time" {
@@ -1107,65 +1130,67 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 };
                 SelectObject(mem, s.font_small);
                 SetTextColor(mem, COL_MUTED);
-                let mut subr = RECT { left: c1.left + 14, top: c1.top + 74, right: c1.right - 14, bottom: c1.top + 96 };
+                let mut subr = RECT { left: c1.left + d(14), top: c1.top + d(74), right: c1.right - d(14), bottom: c1.top + d(96) };
                 DrawTextW(mem, wide(&sub_txt).as_ptr(), -1, &mut subr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 // Sidebar Card 2: Redeem Promo / Voucher Code
-                let c2 = RECT { left: SIDEBAR_X, top: 242, right: SIDEBAR_X + SIDEBAR_W, bottom: 344 };
-                fill_rounded_rect(mem, &c2, COL_CARD, COL_BORDER, 10);
+                let c2 = RECT { left: d(SIDEBAR_X), top: d(242), right: d(SIDEBAR_X + SIDEBAR_W), bottom: d(344) };
+                fill_rounded_rect(mem, &c2, COL_CARD, COL_BORDER, d(10));
                 SelectObject(mem, s.font_h2);
                 SetTextColor(mem, COL_TEXT);
-                let mut p2t = RECT { left: c2.left + 14, top: c2.top + 10, right: c2.right - 14, bottom: c2.top + 32 };
+                let mut p2t = RECT { left: c2.left + d(14), top: c2.top + d(10), right: c2.right - d(14), bottom: c2.top + d(32) };
                 DrawTextW(mem, wide("Redeem Promo / Voucher").as_ptr(), -1, &mut p2t, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_dark_input_frame(mem, d(SIDEBAR_X + 14), d(276), d(SIDEBAR_X + SIDEBAR_W - 90), d(306));
 
                 if !s.promo_feedback_msg.is_empty() {
                     SelectObject(mem, s.font_small);
                     SetTextColor(mem, if s.promo_feedback_ok { COL_GREEN } else { COL_RED });
-                    let mut fbr = RECT { left: c2.left + 14, top: 312, right: c2.right - 14, bottom: c2.bottom - 6 };
+                    let mut fbr = RECT { left: c2.left + d(14), top: d(312), right: c2.right - d(14), bottom: c2.bottom - d(6) };
                     DrawTextW(mem, wide(&s.promo_feedback_msg).as_ptr(), -1, &mut fbr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
 
                 // Sidebar Card 3: Cashier Chat (with unread badge!)
-                let c3 = RECT { left: SIDEBAR_X, top: 358, right: SIDEBAR_X + SIDEBAR_W, bottom: HUB_H - 18 };
-                fill_rounded_rect(mem, &c3, COL_CARD, COL_BORDER, 10);
+                let c3 = RECT { left: d(SIDEBAR_X), top: d(358), right: d(SIDEBAR_X + SIDEBAR_W), bottom: d(HUB_H - 18) };
+                fill_rounded_rect(mem, &c3, COL_CARD, COL_BORDER, d(10));
                 SelectObject(mem, s.font_h2);
                 SetTextColor(mem, COL_TEXT);
-                let mut c3t = RECT { left: c3.left + 14, top: c3.top + 10, right: c3.right - 88, bottom: c3.top + 32 };
+                let mut c3t = RECT { left: c3.left + d(14), top: c3.top + d(10), right: c3.right - d(88), bottom: c3.top + d(32) };
                 DrawTextW(mem, wide("Message Cashier").as_ptr(), -1, &mut c3t, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_dark_input_frame(mem, d(SIDEBAR_X + 14), d(HUB_H - 62), d(SIDEBAR_X + SIDEBAR_W - 72), d(HUB_H - 32));
                 if s.unread_chat > 0 {
-                    let badge_rc = RECT { left: c3.right - 82, top: c3.top + 10, right: c3.right - 14, bottom: c3.top + 30 };
-                    fill_rounded_rect(mem, &badge_rc, COL_RED, COL_RED, 6);
+                    let badge_rc = RECT { left: c3.right - d(82), top: c3.top + d(10), right: c3.right - d(14), bottom: c3.top + d(30) };
+                    fill_rounded_rect(mem, &badge_rc, COL_RED, COL_RED, d(6));
                     SelectObject(mem, s.font_small);
                     SetTextColor(mem, COL_TEXT);
                     let mut ubr = badge_rc;
                     DrawTextW(mem, wide(&format!("NEW {}", s.unread_chat)).as_ptr(), -1, &mut ubr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
 
-                let mut cy_msg = c3.top + 40;
-                let max_msg_y = HUB_H - 72;
+                let mut cy_msg = c3.top + d(40);
+                let max_msg_y = d(HUB_H - 72);
                 SelectObject(mem, s.font_small);
                 if s.chat_lines.is_empty() {
                     SetTextColor(mem, COL_DIM);
-                    let mut empty_c = RECT { left: c3.left + 14, top: cy_msg, right: c3.right - 14, bottom: cy_msg + 24 };
+                    let mut empty_c = RECT { left: c3.left + d(14), top: cy_msg, right: c3.right - d(14), bottom: cy_msg + d(24) };
                     DrawTextW(mem, wide("Ask the Cashier for top-ups or help.").as_ptr(), -1, &mut empty_c, DT_LEFT | DT_SINGLELINE);
                 } else {
                     for line in s.chat_lines.iter().rev().take(6).rev() {
-                        if cy_msg + 24 > max_msg_y {
+                        if cy_msg + d(24) > max_msg_y {
                             break;
                         }
                         SetTextColor(mem, if line.from_cashier { COL_AMBER } else { COL_ACCENT });
                         let prefix = if line.from_cashier { format!("{}: ", line.sender) } else { "You: ".into() };
                         let full = format!("{prefix}{}", line.body);
-                        let mut mr = RECT { left: c3.left + 14, top: cy_msg, right: c3.right - 14, bottom: cy_msg + 22 };
+                        let mut mr = RECT { left: c3.left + d(14), top: cy_msg, right: c3.right - d(14), bottom: cy_msg + d(22) };
                         DrawTextW(mem, wide(&full).as_ptr(), -1, &mut mr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                        cy_msg += 23;
+                        cy_msg += d(23);
                     }
                 }
 
                 // Bottom-left version footer
                 SelectObject(mem, s.font_small);
                 SetTextColor(mem, COL_DIM);
-                let mut vf = RECT { left: GRID_LEFT, top: HUB_H - 36, right: GRID_LEFT + GRID_W, bottom: HUB_H - 16 };
+                let mut vf = RECT { left: d(GRID_LEFT), top: d(HUB_H - 36), right: d(GRID_LEFT + GRID_W), bottom: d(HUB_H - 16) };
                 DrawTextW(
                     mem,
                     wide(&format!("LanCafe v{APP_VERSION}  •  Closing hides to System Tray (Ctrl+Alt+T toggles timer)")).as_ptr(),

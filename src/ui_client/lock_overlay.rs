@@ -14,7 +14,8 @@ use crossbeam_channel::Sender;
 use crate::ui_client::client_hub::{ClientHubSnapshot, ClientHubWindow};
 use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
 use crate::ui_client::{
-    attach_win32_tooltip, create_tooltip_host, draw_modern_button, wide, ClientBtnStyle,
+    attach_win32_tooltip, create_tooltip_host, dip, draw_dark_input_frame, draw_modern_button,
+    system_dpi_scale, wide, ClientBtnStyle,
 };
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ struct OverlayShared {
     font_body: HFONT,
     font_small: HFONT,
     br_dark_edit: HBRUSH,
+    dpi_scale: f32,
     last_clock_sec: i64,
 }
 
@@ -147,10 +149,11 @@ pub fn run_win32_client_loop(
             });
         }
 
-        let font_title = make_font(34, 700);
-        let font_station = make_font(24, 600);
-        let font_body = make_font(16, 600);
-        let font_small = make_font(13, 400);
+        let scale = system_dpi_scale();
+        let font_title = make_font(dip(34, scale), 700);
+        let font_station = make_font(dip(24, scale), 600);
+        let font_body = make_font(dip(16, scale), 600);
+        let font_small = make_font(dip(13, scale), 400);
         let br_dark_edit = CreateSolidBrush(rgb(0x16, 0x1E, 0x2B));
 
         let primary_rect = monitors[0];
@@ -195,20 +198,22 @@ pub fn run_win32_client_loop(
 
         let cx = pw / 2;
         let cy = ph / 2;
+        let d = |v: i32| dip(v, scale);
         let edit_cls = wide("EDIT");
         let btn_cls = wide("BUTTON");
 
-        let btn_tab_member = CreateWindowExW(0, btn_cls.as_ptr(), wide("Member Login").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx - 170, cy - 12, 166, 36, primary_hwnd, IDC_TAB_MEMBER as _, hinst, std::ptr::null());
-        let btn_tab_voucher = CreateWindowExW(0, btn_cls.as_ptr(), wide("Voucher / Promo").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx + 4, cy - 12, 166, 36, primary_hwnd, IDC_TAB_VOUCHER as _, hinst, std::ptr::null());
-        let edit_user = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, cx - 170, cy + 40, 340, 34, primary_hwnd, IDC_EDIT_USER as _, hinst, std::ptr::null());
-        let edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, cx - 170, cy + 84, 340, 34, primary_hwnd, IDC_EDIT_PASS as _, hinst, std::ptr::null());
-        let edit_voucher = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_UPPERCASE as u32 | ES_AUTOHSCROLL as u32, cx - 170, cy + 56, 340, 38, primary_hwnd, IDC_EDIT_VOUCHER as _, hinst, std::ptr::null());
-        let btn_submit = CreateWindowExW(0, btn_cls.as_ptr(), wide("Login & Start").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx - 170, cy + 132, 340, 40, primary_hwnd, IDC_BTN_SUBMIT as _, hinst, std::ptr::null());
+        let btn_tab_member = CreateWindowExW(0, btn_cls.as_ptr(), wide("Member Login").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx - d(170), cy - d(12), d(166), d(36), primary_hwnd, IDC_TAB_MEMBER as _, hinst, std::ptr::null());
+        let btn_tab_voucher = CreateWindowExW(0, btn_cls.as_ptr(), wide("Voucher / Promo").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx + d(4), cy - d(12), d(166), d(36), primary_hwnd, IDC_TAB_VOUCHER as _, hinst, std::ptr::null());
+        // Borderless dark EDIT controls inset cleanly inside custom-painted rounded dark frames!
+        let edit_user = CreateWindowExW(0, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, cx - d(162), cy + d(47), d(324), d(22), primary_hwnd, IDC_EDIT_USER as _, hinst, std::ptr::null());
+        let edit_pass = CreateWindowExW(0, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, cx - d(162), cy + d(93), d(324), d(22), primary_hwnd, IDC_EDIT_PASS as _, hinst, std::ptr::null());
+        let edit_voucher = CreateWindowExW(0, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_UPPERCASE as u32 | ES_AUTOHSCROLL as u32, cx - d(162), cy + d(65), d(324), d(24), primary_hwnd, IDC_EDIT_VOUCHER as _, hinst, std::ptr::null());
+        let btn_submit = CreateWindowExW(0, btn_cls.as_ptr(), wide("Login & Start").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, cx - d(170), cy + d(136), d(340), d(42), primary_hwnd, IDC_BTN_SUBMIT as _, hinst, std::ptr::null());
 
-        let edit_admin_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_PASSWORD as u32, cx - 155, cy + 20, 310, 34, primary_hwnd, IDC_EDIT_ADMIN_PASS as _, hinst, std::ptr::null());
-        let btn_admin_ok = CreateWindowExW(0, btn_cls.as_ptr(), wide("Unlock Maintenance").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx - 155, cy + 68, 168, 36, primary_hwnd, IDC_BTN_ADMIN_OK as _, hinst, std::ptr::null());
-        let btn_admin_cancel = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx + 21, cy + 68, 134, 36, primary_hwnd, IDC_BTN_ADMIN_CANCEL as _, hinst, std::ptr::null());
-        let btn_cancel_shutdown = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel — Keep PC On").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx - 120, cy + 292, 240, 38, primary_hwnd, IDC_BTN_CANCEL_SHUTDOWN as _, hinst, std::ptr::null());
+        let edit_admin_pass = CreateWindowExW(0, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_PASSWORD as u32, cx - d(147), cy + d(27), d(294), d(22), primary_hwnd, IDC_EDIT_ADMIN_PASS as _, hinst, std::ptr::null());
+        let btn_admin_ok = CreateWindowExW(0, btn_cls.as_ptr(), wide("Unlock Maintenance").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx - d(155), cy + d(72), d(168), d(38), primary_hwnd, IDC_BTN_ADMIN_OK as _, hinst, std::ptr::null());
+        let btn_admin_cancel = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx + d(21), cy + d(72), d(134), d(38), primary_hwnd, IDC_BTN_ADMIN_CANCEL as _, hinst, std::ptr::null());
+        let btn_cancel_shutdown = CreateWindowExW(0, btn_cls.as_ptr(), wide("Cancel — Keep PC On").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, cx - d(125), cy + d(296), d(250), d(40), primary_hwnd, IDC_BTN_CANCEL_SHUTDOWN as _, hinst, std::ptr::null());
 
         // Cue-banner placeholders for clean dark inputs
         SendMessageW(edit_user, EM_SETCUEBANNER, 1, wide("Username").as_ptr() as isize);
@@ -295,6 +300,7 @@ pub fn run_win32_client_loop(
             font_body,
             font_small,
             br_dark_edit,
+            dpi_scale: scale,
             last_clock_sec: 0,
         });
         OVERLAY_PTR = Box::into_raw(shared);
@@ -872,54 +878,67 @@ unsafe extern "system" fn overlay_wnd_proc(
 
                 let cx = rc.right / 2;
                 let cy = rc.bottom / 2;
+                let d = |v: i32| dip(v, s.dpi_scale);
                 let card = RECT {
-                    left: cx - 224,
-                    top: cy - 184,
-                    right: cx + 224,
-                    bottom: cy + 234,
+                    left: cx - d(224),
+                    top: cy - d(184),
+                    right: cx + d(224),
+                    bottom: cy + d(238),
                 };
                 let card_br = CreateSolidBrush(rgb(0x11, 0x17, 0x22));
                 let border_pen = CreatePen(PS_SOLID, 1, rgb(0x24, 0x30, 0x42));
                 let old_pen = SelectObject(mem_dc, border_pen);
                 let old_br = SelectObject(mem_dc, card_br);
-                RoundRect(mem_dc, card.left, card.top, card.right, card.bottom, 16, 16);
+                RoundRect(mem_dc, card.left, card.top, card.right, card.bottom, d(16), d(16));
                 SelectObject(mem_dc, old_pen);
                 SelectObject(mem_dc, old_br);
                 DeleteObject(border_pen);
                 DeleteObject(card_br);
 
+                // Sleek flat dark rounded frames behind active EDIT inputs (zero 3D gray borders!)
+                if s.admin_modal_open {
+                    draw_dark_input_frame(mem_dc, cx - d(155), cy + d(20), cx + d(155), cy + d(56));
+                } else if !s.session.paused {
+                    if s.voucher_mode {
+                        draw_dark_input_frame(mem_dc, cx - d(170), cy + d(56), cx + d(170), cy + d(96));
+                    } else {
+                        draw_dark_input_frame(mem_dc, cx - d(170), cy + d(40), cx + d(170), cy + d(76));
+                        draw_dark_input_frame(mem_dc, cx - d(170), cy + d(86), cx + d(170), cy + d(122));
+                    }
+                }
+
                 let draw_centered = |txt: &str, y: i32, font: HFONT, color: COLORREF| {
                     SelectObject(mem_dc, font);
                     SetTextColor(mem_dc, color);
                     let mut tr = RECT {
-                        left: card.left + 14,
+                        left: card.left + d(14),
                         top: y,
-                        right: card.right - 14,
-                        bottom: y + 46,
+                        right: card.right - d(14),
+                        bottom: y + d(46),
                     };
                     let w = wide(txt);
                     DrawTextW(mem_dc, w.as_ptr(), -1, &mut tr, DT_CENTER | DT_SINGLELINE);
                 };
 
-                draw_centered(&s.cafe_name, cy - 156, s.font_title, rgb(0x3B, 0x82, 0xF6));
-                draw_centered(&s.station_name, cy - 106, s.font_station, rgb(0xEE, 0xF2, 0xF7));
+                draw_centered(&s.cafe_name, cy - d(156), s.font_title, rgb(0x3B, 0x82, 0xF6));
+                draw_centered(&s.station_name, cy - d(106), s.font_station, rgb(0xF1, 0xF5, 0xF9));
                 draw_centered(
                     &format!("{}  •  {}", s.rate_label, if s.connected { "Connected" } else { &s.conn_label }),
-                    cy - 60,
+                    cy - d(60),
                     s.font_small,
                     if s.connected { rgb(0x22, 0xC5, 0x5E) } else { rgb(0xF5, 0x9E, 0x0B) },
                 );
 
                 if s.admin_modal_open {
-                    draw_centered("Admin Maintenance Unlock", cy - 20, s.font_body, rgb(0xFF, 0xD4, 0x00));
+                    draw_centered("Admin Maintenance Unlock", cy - d(20), s.font_body, rgb(0xFF, 0xD4, 0x00));
                 } else if s.session.paused {
-                    draw_centered("SESSION PAUSED — Please see Cashier", cy + 50, s.font_body, rgb(0xA8, 0x55, 0xF7));
+                    draw_centered("SESSION PAUSED — Please see Cashier", cy + d(50), s.font_body, rgb(0xA8, 0x55, 0xF7));
                 }
 
                 if !s.feedback_msg.is_empty() {
                     draw_centered(
                         &s.feedback_msg,
-                        cy + 186,
+                        cy + d(190),
                         s.font_small,
                         if s.feedback_ok { rgb(0x22, 0xC5, 0x5E) } else { rgb(0xEF, 0x44, 0x44) },
                     );
@@ -928,7 +947,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Some(rem) = s.shutdown_countdown_rem {
                     draw_centered(
                         &format!("Idle Power Saver: shutting down in {rem}s (press any key to cancel)"),
-                        cy + 252,
+                        cy + d(256),
                         s.font_body,
                         rgb(0xF5, 0x9E, 0x0B),
                     );
