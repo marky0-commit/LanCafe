@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -60,6 +60,14 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
 - **Unified Maintenance Atomic State:** Verifies local unlock updates the single shared `Arc<AtomicBool>` so 1 Hz ticker events and `SessionSync` reconnects never silently re-lock Maintenance Mode.
 - **Custom Promo & Event Codes:** Tests case-insensitive matching (`christmas2026` / `CHRISTMAS2026`), `members_only` rejection for Guests, `max_total_uses`, `max_uses_per_member`, `expires_utc_ms`, 24-hour Guest PC cooldown, mid-session live time credit, Member bonus persistence on logout, and `₱0` non-cash Shift Z-Reading accuracy.
 - **Client Hub, Desktop-Only Widget & `--open-hub` IPC:** Verifies Hub category/search filtering, `Desktop-Only Mode` toggle state, and `Global\LanCafeShowHubEvent` signaling safely inside `SimulatedHeadless`.
+
+## v1.4.1 Regression & Security Audit Tests
+
+- **Single-Instance & Stale-PID Lockfile:** Verifies duplicate acquisition fails across simulated process boundaries, stale PID files are cleaned up automatically, and valid live PIDs prevent double launch.
+- **Push-Update Reconciliation & Timeout:** Verifies `StationRuntime` clears `"Restarting..."` immediately upon Client reconnect (both automatic and manual restart) when `client_version` + `build_id` match, and transitions stalled pushes to `Failed (Timeout)` after the timeout window.
+- **Upgrade / Repair Installer Detection:** Verifies running from a separate path over an existing simulated install triggers Upgrade/Repair mode, preserves `data/config.json` & `lancafe.db`, replaces `lancafe.exe`, and rejects `install_dir` paths containing shell metacharacters.
+- **Update Payload Security:** Verifies non-`x86_64` PE headers, truncated binaries, path-traversal target names, and invalid signatures/checksums are all rejected cleanly before staging.
+- **Async Non-Blocking Startup:** Verifies background policy/shell worker executes off the UI thread and cold boot skips redundant Explorer restarts when `NoDrives` already matches.
 
 ## Related Notes
 

@@ -9,7 +9,7 @@ aliases:
   - Networking
   - LAN Discovery
   - Wire Protocol
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -96,6 +96,18 @@ Planned `ClientPolicyPayload` additions:
 - **`ClientPolicyPayload` Additions:**
   - `client_desktop_widget_mode: bool` — default Desktop-Only non-topmost session widget preference (`HWND_BOTTOM`).
   - `client_auto_open_hub: bool` — auto-open **LanCafe Client Hub** when a session starts.
+
+## v1.4.1 Push-Update Handshake & State Reconciliation
+
+- **Root Cause (`src/net/server.rs:1305–1312`, `src/service/updater.rs:116–139`, `src/ui_server/views_grid.rs:338`):**
+  1. `handle_client_connection` updated `entry.client_version` on reconnect but **never cleared `entry.update_status`**, leaving `"Restarting..."` or `"Update"` stuck indefinitely in the Server UI even after a manual restart updated the Client locally.
+  2. `apply_staged_update` spawned the new binary **before** releasing `Global\LanCafeClientInstance` (causing the new process to exit immediately on mutex contention), failed silently if `lancafe.exe.old` was still locked by `LanCafeClientSvc`, skipped `NIM_DELETE` via `std::process::exit(0)` (leaving a ghost tray icon), and had zero Server-side timeout or retry fallback.
+- **Planned Protocol & State Machine Fix (preserving `PROTO_VERSION = 2` compatibility):**
+  - Append `ClientBuildReport { version: String, build_id: String, update_state: String, error_code: Option<String> }` (sent right after `ClientReconcile` on connect by `v1.4.1+` Clients; `build_id` = first 16 hex chars of the running executable's SHA-256).
+  - Track structured per-station update state on Server (`Idle`, `Sending`, `Queued`, `Restarting`, `Succeeded`, `Failed(err)` + `target_version` + `target_build_id` + `started_mono_ms`).
+  - Whenever any Client reconnects (automatic or manual restart), reconcile immediately against `client_version` + `build_id` + `update_state`, clearing pending update flags cleanly to `Succeeded` / `Idle` (or surfacing `Failed + error_code` with a `[Retry]` button).
+  - Enforce a **`60s` Server timeout** on `Sending` / `Restarting` so stalled pushes never hang forever.
+  - Rotate locked `lancafe.exe.old.<ts>` during swap, clean up all `lancafe.exe.old*` on startup, remove the tray icon + release the mutex cleanly before exiting, and support `--wait-pid <old_pid>` fallback when `LanCafeClientSvc` is not managing the respawn.
 
 ## Related Notes
 

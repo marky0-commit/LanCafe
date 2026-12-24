@@ -5,13 +5,11 @@ use crate::config::{
 };
 use crate::net::client::{ClientSessionSnapshot, ClientUiEvent, LanClient};
 use crate::net::protocol::{ClientPolicyPayload, PowerAction, WireMessage};
-use crate::security::backup::PolicyBackupSnapshot;
-use crate::security::kbd_hook::SharedHookState;
+use crate::security::kbd_hook::{install_keyboard_hook, SharedHookState};
 use crate::security::os_detect::detect_windows_version;
-use crate::security::policies::{
-    apply_lockdown_policies, lift_all_lockdown_policies, refresh_explorer_shell, RestrictionConfig,
-};
-use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
+use crate::security::policies::{PolicyWorkItem, RestrictionConfig};
+use crate::security::{LockExecutionMode, SecurityJournal};
+use crossbeam_channel::Sender;
 use crate::ui_client::client_hub::{ClientHubSnapshot, ClientHubWindow};
 use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
 use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};
@@ -74,9 +72,10 @@ struct OverlayShared {
     in_maint: Arc<AtomicBool>,
     restrictions: Arc<Mutex<RestrictionConfig>>,
     allowlist: Arc<Mutex<String>>,
-    backup: Option<PolicyBackupSnapshot>,
+    policy_tx: Sender<PolicyWorkItem>,
     backup_path: PathBuf,
     maint_flag_path: PathBuf,
+    restart_update_target: Option<PathBuf>,
     idle_since_mono_ms: u64,
     shutdown_countdown_rem: Option<u64>,
     journal: SecurityJournal,
@@ -105,11 +104,11 @@ pub fn run_win32_client_loop(
     in_maint: Arc<AtomicBool>,
     restrictions: Arc<Mutex<RestrictionConfig>>,
     allowlist: Arc<Mutex<String>>,
-    backup: Option<PolicyBackupSnapshot>,
+    policy_tx: Sender<PolicyWorkItem>,
     backup_path: PathBuf,
     maint_flag_path: PathBuf,
     journal: SecurityJournal,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
         let cls_name = wide("LanCafeGdiLockOverlay");
@@ -260,9 +259,10 @@ pub fn run_win32_client_loop(
             in_maint,
             restrictions,
             allowlist,
-            backup,
+            policy_tx,
             backup_path,
             maint_flag_path,
+            restart_update_target: None,
             idle_since_mono_ms: monotonic_ms(),
             shutdown_countdown_rem: None,
             journal,
@@ -286,6 +286,13 @@ pub fn run_win32_client_loop(
         ShowWindow(primary_hwnd, SW_SHOW);
         UpdateWindow(primary_hwnd);
 
+        // Install WH_KEYBOARD_LL strictly AFTER all window init right before pumping messages (prevents boot freeze!)
+        let _ = install_keyboard_hook(
+            LockExecutionMode::Live,
+            (*OVERLAY_PTR).hook_state.clone(),
+            &(*OVERLAY_PTR).journal,
+        );
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // Support Enter-key submission directly inside Lock Screen & Client Hub inputs
@@ -306,9 +313,12 @@ pub fn run_win32_client_loop(
             DispatchMessageW(&msg);
         }
 
+        let mut restart_target = None;
         if !OVERLAY_PTR.is_null() {
-            let b = Box::from_raw(OVERLAY_PTR);
+            let mut b = Box::from_raw(OVERLAY_PTR);
             OVERLAY_PTR = null_mut();
+            restart_target = b.restart_update_target.take();
+            b.hud.remove_tray_icon_now();
             close_open_hub_event(b.open_hub_event);
             let _ = DeleteObject(b.font_title);
             let _ = DeleteObject(b.font_station);
@@ -316,8 +326,8 @@ pub fn run_win32_client_loop(
             let _ = DeleteObject(b.font_small);
             let _ = DeleteObject(b.br_dark_edit);
         }
+        return Ok(restart_target);
     }
-    Ok(())
 }
 
 unsafe fn submit_lock_form(s: &mut OverlayShared) {
@@ -431,12 +441,12 @@ unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
     s.session.in_maintenance = enabled;
     s.idle_since_mono_ms = monotonic_ms();
     s.shutdown_countdown_rem = None;
-    let backend = WinRegBackend;
     if enabled {
         let _ = std::fs::write(&s.maint_flag_path, b"1");
-        // Unconditionally clear EVERY HKLM + HKCU + HKEY_USERS\S-1-5-21-* restriction!
-        let _ = lift_all_lockdown_policies(&backend, &s.journal);
-        refresh_explorer_shell(LockExecutionMode::Live, true, &s.journal);
+        // Dispatch off UI thread so WH_KEYBOARD_LL / Win32 message pump never stalls!
+        let _ = s.policy_tx.send(PolicyWorkItem::LiftAll {
+            journal: s.journal.clone(),
+        });
         set_overlay_visible(s, false);
         s.hud.hide();
         s.hub.hide();
@@ -446,10 +456,13 @@ unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
         s.hud.set_maintenance_banner(false);
         let cfg = *s.restrictions.lock();
         let tier = detect_windows_version().tier;
-        if let Ok(snap) = apply_lockdown_policies(&backend, Some(&s.backup_path), cfg, tier, &s.journal) {
-            s.backup = Some(snap);
-            refresh_explorer_shell(LockExecutionMode::Live, cfg.effective_drives_mask() > 0, &s.journal);
-        }
+        let _ = s.policy_tx.send(PolicyWorkItem::Apply {
+            backup_path: s.backup_path.clone(),
+            cfg,
+            tier,
+            restart_explorer_if_mask_changed: true,
+            journal: s.journal.clone(),
+        });
         if !s.session.active || s.session.paused {
             set_overlay_visible(s, true);
         } else {
@@ -544,6 +557,7 @@ unsafe fn poll_events(s: &mut OverlayShared) {
             crate::service::power::execute_power_action(
                 LockExecutionMode::Live,
                 PowerAction::Shutdown,
+                "",
                 &s.journal,
             );
         } else if elapsed_s >= trigger_s {
@@ -592,11 +606,15 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                     .store(p.block_task_manager, Ordering::Relaxed);
                 *s.allowlist.lock() = p.app_allowlist_csv.clone();
                 if !s.in_maint.load(Ordering::Relaxed) {
-                    let backend = WinRegBackend;
                     let tier = detect_windows_version().tier;
-                    let _ = apply_lockdown_policies(&backend, Some(&s.backup_path), new_r, tier, &s.journal);
                     let mask_changed = new_r.effective_drives_mask() != old_mask;
-                    refresh_explorer_shell(LockExecutionMode::Live, mask_changed, &s.journal);
+                    let _ = s.policy_tx.send(PolicyWorkItem::Apply {
+                        backup_path: s.backup_path.clone(),
+                        cfg: new_r,
+                        tier,
+                        restart_explorer_if_mask_changed: mask_changed,
+                        journal: s.journal.clone(),
+                    });
                 }
                 s.policy = Some(p);
                 if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
@@ -690,6 +708,14 @@ unsafe fn poll_events(s: &mut OverlayShared) {
             }
             ClientUiEvent::MaintenanceChanged(enabled) => {
                 apply_maintenance_toggle(s, enabled);
+            }
+            ClientUiEvent::RestartForUpdate(target_exe) => {
+                s.restart_update_target = Some(target_exe);
+                s.hud.hide();
+                s.hub.hide();
+                s.hud.remove_tray_icon_now();
+                PostQuitMessage(0);
+                return;
             }
         }
     }

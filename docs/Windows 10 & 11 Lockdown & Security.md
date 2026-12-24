@@ -10,7 +10,7 @@ aliases:
   - Security & Lockdown
   - Lockdown
   - NoDrives
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -88,6 +88,22 @@ Real Windows VM testing of `v1.3.0` showed Task Manager (`DisableTaskMgr`), Cont
 3. **Tertiary Root Cause — `SYSTEM`-Context Explorer/App Launch & Drive Change Notification:**
    - `restart_current_session_explorer` (`src/security/policies.rs`) fell back to `Command::new("explorer.exe").spawn()` after `500ms`, and `session_hud.rs` launched catalog apps with `Command::new(&app.exe_path).spawn()`. Under a `SYSTEM`-token agent, child shells and apps must be launched with the **interactive logged-in user's token** (`WTSQueryUserToken` → `DuplicateTokenEx` → `CreateEnvironmentBlock` → `CreateProcessAsUserW`).
    - Broadcast `WM_SETTINGCHANGE` (`"Policy"` + `"ShellState"`) via `SendMessageTimeoutW`, `SHChangeNotify(SHCNE_ASSOCCHANGED)`, and per-drive `SHChangeNotify(SHCNE_DRIVEADD` / `SHCNE_DRIVEREMOVED)` so Task Manager, Control Panel, Regedit, and Explorer drives unlock immediately without a reboot.
+
+## v1.4.1 Pre-Release Bug & Vulnerability Audit
+
+Comprehensive code audit prior to `v1.4.1` identified **8 High/Critical release-gate fixes** and **2 Low deferred items**:
+
+| Severity | Finding & Location | Planned `v1.4.1` Resolution |
+| :--- | :--- | :--- |
+| **Critical / High** | Over-permissive `icacls *S-1-5-32-545:(OI)(CI)M` grants `BUILTIN\Users` Modify access to `<InstallDir>\data\` (`src/service/installer.rs:460–469`), allowing customers to forge `maintenance_active.flag` or tamper with `config.json` / `last_server.json` | Lock `<InstallDir>\data\` NTFS ACLs to `SYSTEM` + `BUILTIN\Administrators` Full Control only (`/inheritance:r`) |
+| **High** | `Global\LanCafeClientInstance` created with `NULL` DACL & ignored `ERROR_ACCESS_DENIED` (`src/config.rs:413–423`), bypassing single-instance lock across `SYSTEM`/User boundary | Explicit SDDL DACL, treat `ERROR_ACCESS_DENIED` as already running, add `<InstallDir>\data\client.pid` stale-PID check |
+| **High** | `Global\LanCafeShowHubEvent` created with wide-open `NULL` DACL (`src/config.rs:574`) | Scoped SDDL granting `IU` only `EVENT_MODIFY_STATE \| SYNCHRONIZE` and `SY`/`BA` Full Control |
+| **High** | `sc create binPath=` quoting fragility (unquoted service path hijacking risk) & `cmd.exe /C` uninstall shell interpolation (`src/service/installer.rs:394, 584`) | Native SCM / verified quoted `ImagePath` + strict validation rejecting shell metacharacters (`&\|<>^%!"`) in `install_dir` |
+| **High** | Hardcoded `"admin123"` pre-fill in Setup Wizard (`src/ui_server/setup_wizard.rs:64`) | Leave password blank and require deliberate entry (`≥ 6` chars) on fresh installs; preserve existing hash on Update/Repair |
+| **High** | LAN updater path/PE validation & custom binary version reporting (`src/service/updater.rs`, `src/net/server.rs:880`) | Enforce canonical `lancafe.exe` filename (no traversal), verify PE `PE\0\0` + `x86_64` (`0x8664`) header, bind `build_id` SHA-256 prefix |
+| **High** | `CloseAllApps` executes synchronously on network thread with empty allowlist (`src/service/power.rs:42`) | Dispatch asynchronously via `spawn_session_end_cleanup` using active `app_allowlist_csv` |
+| **Medium** | Plaintext `admin_pass` written to temporary install spec when non-elevated (`src/ui_server/setup_wizard.rs:155`) & static Win32 teardown guards | Hash password before temp spec serialization + add null/re-entrancy guards on Client window teardown |
+| **Low (Deferred)** | Commercial Authenticode EV/OV code signing (SmartScreen) & SQLCipher DB encryption at rest | Recommended deferral to `v1.5.0` (LAN updates already Ed25519 + SHA-256 authenticated; DB protected by `SYSTEM`+`Admins` ACL) |
 
 ## Related Notes
 

@@ -11,8 +11,9 @@ mod ui_client;
 mod ui_server;
 
 use config::{
-    acquire_client_single_instance, cleanup_old_update_binary, signal_open_client_hub, AppConfig,
-    AppRole, DataPaths, APP_VERSION,
+    acquire_client_single_instance, cleanup_old_update_binary, detect_existing_installation,
+    is_running_from_install_dir, signal_open_client_hub, store_active_client_guard,
+    wait_for_pid_exit, AppConfig, AppRole, DataPaths, APP_VERSION,
 };
 use db::Database;
 use net::client::{current_process_ram_mb, LanClient};
@@ -69,6 +70,7 @@ fn main() {
     let mut data_dir_override: Option<PathBuf> = None;
     let mut apply_install_spec: Option<PathBuf> = None;
     let mut admin_pass_arg: Option<String> = None;
+    let mut wait_pid_arg: Option<u32> = None;
     let mut uninstall_choice: Option<service::installer::UninstallDataChoice> = None;
     let mut mode_flag: Option<&str> = None;
     let mut i = 1;
@@ -86,6 +88,11 @@ fn main() {
             }
             "--admin-pass" if i + 1 < args.len() => {
                 admin_pass_arg = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--wait-pid" if i + 1 < args.len() => {
+                wait_pid_arg = args[i + 1].parse::<u32>().ok();
                 i += 2;
                 continue;
             }
@@ -107,6 +114,11 @@ fn main() {
     }
 
     let exec_mode = LockExecutionMode::resolve(false);
+
+    if let Some(old_pid) = wait_pid_arg {
+        wait_for_pid_exit(old_pid, 5_000);
+        cleanup_old_update_binary();
+    }
 
     if let Some(spec_path) = apply_install_spec {
         let res = (|| -> Result<(), String> {
@@ -220,10 +232,14 @@ fn main() {
             return;
         }
         // If no Client instance is running yet, fall through to launch Client agent cleanly
-        let _guard = match acquire_client_single_instance(exec_mode) {
+        let guard = match acquire_client_single_instance(exec_mode, Some(&paths.client_pid_file())) {
             Some(g) => g,
-            None => return,
+            None => {
+                let _ = signal_open_client_hub(exec_mode);
+                return;
+            }
         };
+        store_active_client_guard(guard);
         let mut c = paths.load_config();
         if c.role == AppRole::Unconfigured {
             c.role = AppRole::Client;
@@ -232,11 +248,59 @@ fn main() {
         return;
     }
 
+    // Bug #3 Fix: When double-clicked from outside InstallLocation (e.g., Downloads\) on a PC
+    // that already has LanCafe installed, open the Update / Repair / Change Role / Uninstall wizard
+    // instead of silently launching the new binary directly!
+    if mode_flag.is_none() && data_dir_override.is_none() {
+        if let Some(existing) = detect_existing_installation(exec_mode) {
+            if !is_running_from_install_dir(&existing.install_dir) {
+                let existing_paths = DataPaths::from_root(existing.install_dir.join("data"));
+                match ui_server::run_setup_wizard(existing_paths.clone(), exec_mode, Some(existing)) {
+                    WizardOutcome::LaunchServer(install_dir) => {
+                        if launch_installed_binary_and_exit(&install_dir, "--server", exec_mode) {
+                            return;
+                        }
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
+                        let c = target_paths.load_config();
+                        let _ = ui_server::run_server_gui(c, target_paths);
+                    }
+                    WizardOutcome::LaunchClient(install_dir) => {
+                        if launch_installed_binary_and_exit(&install_dir, "--client-agent", exec_mode) {
+                            return;
+                        }
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
+                        let guard = match acquire_client_single_instance(
+                            exec_mode,
+                            Some(&target_paths.client_pid_file()),
+                        ) {
+                            Some(g) => g,
+                            None => {
+                                let _ = signal_open_client_hub(exec_mode);
+                                return;
+                            }
+                        };
+                        store_active_client_guard(guard);
+                        let c = target_paths.load_config();
+                        let _ = ui_client::run_client_ui(c, target_paths, exec_mode);
+                    }
+                    WizardOutcome::OpenUninstall(install_dir) => {
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
+                        let c = target_paths.load_config();
+                        ui_server::run_uninstall_dialog(target_paths, c, exec_mode);
+                    }
+                    WizardOutcome::Running => {}
+                }
+                return;
+            }
+        }
+    }
+
     let mut cfg = paths.load_config();
 
     match mode_flag {
         Some("--setup") => {
-            match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
+            let existing = detect_existing_installation(exec_mode);
+            match ui_server::run_setup_wizard(paths.clone(), exec_mode, existing) {
                 WizardOutcome::LaunchServer(install_dir) => {
                     if launch_installed_binary_and_exit(&install_dir, "--server", exec_mode) {
                         return;
@@ -249,13 +313,25 @@ fn main() {
                     if launch_installed_binary_and_exit(&install_dir, "--client-agent", exec_mode) {
                         return;
                     }
-                    let _guard = match acquire_client_single_instance(exec_mode) {
-                        Some(g) => g,
-                        None => return,
-                    };
                     let target_paths = DataPaths::from_root(install_dir.join("data"));
+                    let guard = match acquire_client_single_instance(
+                        exec_mode,
+                        Some(&target_paths.client_pid_file()),
+                    ) {
+                        Some(g) => g,
+                        None => {
+                            let _ = signal_open_client_hub(exec_mode);
+                            return;
+                        }
+                    };
+                    store_active_client_guard(guard);
                     cfg = target_paths.load_config();
                     let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
+                }
+                WizardOutcome::OpenUninstall(install_dir) => {
+                    let target_paths = DataPaths::from_root(install_dir.join("data"));
+                    let c = target_paths.load_config();
+                    ui_server::run_uninstall_dialog(target_paths, c, exec_mode);
                 }
                 WizardOutcome::Running => {}
             }
@@ -267,10 +343,14 @@ fn main() {
             let _ = ui_server::run_server_gui(cfg, paths);
         }
         Some("--client" | "--client-agent") => {
-            let _guard = match acquire_client_single_instance(exec_mode) {
+            let guard = match acquire_client_single_instance(exec_mode, Some(&paths.client_pid_file())) {
                 Some(g) => g,
-                None => return,
+                None => {
+                    let _ = signal_open_client_hub(exec_mode);
+                    return;
+                }
             };
+            store_active_client_guard(guard);
             if cfg.role == AppRole::Unconfigured {
                 cfg.role = AppRole::Client;
             }
@@ -281,14 +361,18 @@ fn main() {
                 let _ = ui_server::run_server_gui(cfg, paths);
             }
             AppRole::Client => {
-                let _guard = match acquire_client_single_instance(exec_mode) {
+                let guard = match acquire_client_single_instance(exec_mode, Some(&paths.client_pid_file())) {
                     Some(g) => g,
-                    None => return,
+                    None => {
+                        let _ = signal_open_client_hub(exec_mode);
+                        return;
+                    }
                 };
+                store_active_client_guard(guard);
                 let _ = ui_client::run_client_ui(cfg, paths, exec_mode);
             }
             AppRole::Unconfigured => {
-                match ui_server::run_setup_wizard(paths.clone(), exec_mode) {
+                match ui_server::run_setup_wizard(paths.clone(), exec_mode, None) {
                     WizardOutcome::LaunchServer(install_dir) => {
                         if launch_installed_binary_and_exit(&install_dir, "--server", exec_mode) {
                             return;
@@ -301,13 +385,25 @@ fn main() {
                         if launch_installed_binary_and_exit(&install_dir, "--client-agent", exec_mode) {
                             return;
                         }
-                        let _guard = match acquire_client_single_instance(exec_mode) {
-                            Some(g) => g,
-                            None => return,
-                        };
                         let target_paths = DataPaths::from_root(install_dir.join("data"));
+                        let guard = match acquire_client_single_instance(
+                            exec_mode,
+                            Some(&target_paths.client_pid_file()),
+                        ) {
+                            Some(g) => g,
+                            None => {
+                                let _ = signal_open_client_hub(exec_mode);
+                                return;
+                            }
+                        };
+                        store_active_client_guard(guard);
                         cfg = target_paths.load_config();
                         let _ = ui_client::run_client_ui(cfg, target_paths, exec_mode);
+                    }
+                    WizardOutcome::OpenUninstall(install_dir) => {
+                        let target_paths = DataPaths::from_root(install_dir.join("data"));
+                        let c = target_paths.load_config();
+                        ui_server::run_uninstall_dialog(target_paths, c, exec_mode);
                     }
                     WizardOutcome::Running => {}
                 }
@@ -841,10 +937,7 @@ mod integration_tests {
         std::thread::sleep(Duration::from_millis(200));
 
         let fake_upd = scratch.join("new_lancafe.exe");
-        let mut upd_bytes = vec![0u8; 80_000];
-        upd_bytes[0] = b'M';
-        upd_bytes[1] = b'Z';
-        upd_bytes[2] = 9;
+        let upd_bytes = service::updater::make_mock_pe_x64_bytes(80_000);
         std::fs::write(&fake_upd, &upd_bytes).unwrap();
 
         assert_eq!(server.push_update_binary(&fake_upd, Some(tid.clone())).unwrap(), 1);
@@ -1048,6 +1141,8 @@ mod integration_tests {
         server.stop();
         drop(server);
         drop(db);
+        // Allow background TCP accept thread to exit and release fixed_tcp cleanly
+        std::thread::sleep(Duration::from_millis(300));
 
         let db2 = Database::open(&srv_paths.db_file).unwrap();
         let server2 = LanServer::start(db2, srv_paths, "127.0.0.1", 0, fixed_tcp, "PromoCafe".into()).unwrap();
@@ -1067,6 +1162,120 @@ mod integration_tests {
         server2.stop();
         drop(client);
         drop(server2);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn push_update_reconciles_on_reconnect_and_times_out_stalled_push() {
+        let scratch = test_scratch_dir("upd_reconcile_v141");
+        let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+        let cli_root = scratch.join("cli");
+        let cli_paths = DataPaths::from_root(cli_root.join("data"));
+        srv_paths.ensure_dirs().unwrap();
+        cli_paths.ensure_dirs().unwrap();
+
+        let db = Database::open(&srv_paths.db_file).unwrap();
+        let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeReconcileUpd".into()).unwrap();
+        let cli_cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: "UPD-PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        };
+        cli_paths.save_config(&cli_cfg).unwrap();
+
+        let client1 = LanClient::start_with_hw_salt(
+            cli_cfg.clone(),
+            cli_paths.clone(),
+            LockExecutionMode::SimulatedHeadless,
+            None,
+            SecurityJournal::new(),
+            Some("upd-reconcile-hw-01".into()),
+        )
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..80 {
+            let snaps = server.list_stations_snapshot();
+            if snaps.iter().any(|s| s.connected && !s.client_build_id.is_empty()) {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected);
+        let tid = server.list_stations_snapshot()[0].id.clone();
+
+        // 1. Simulate a stalled push stuck in "Restarting..." (started > 60s ago for a new target build)
+        {
+            let mut st = server.state.lock();
+            let entry = st.stations.get_mut(&tid).unwrap();
+            entry.update_status = Some("Restarting...".into());
+            entry.update_target_version = Some(APP_VERSION.into());
+            entry.update_target_build_id = Some("deadbeef00000000".into());
+            entry.update_started_mono_ms = Some(config::monotonic_ms().saturating_sub(65_000));
+            entry.update_failed = false;
+        }
+        // Server 1s tick must detect timeout and flip to Failed: Timeout (enabling Retry button)
+        let mut timed_out = false;
+        for _ in 0..40 {
+            let snap = server.list_stations_snapshot();
+            if snap[0].update_failed
+                && snap[0].update_status.as_deref() == Some("Failed: Timeout")
+            {
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(timed_out, "Stalled update > 60s must transition to Failed: Timeout");
+
+        // 2. Simulate manual/automatic Client restart -> reconnect + ClientBuildReport clears stale state!
+        client1.stop();
+        drop(client1);
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Put station back into pending "Restarting..." right before client2 reconnects
+        {
+            let mut st = server.state.lock();
+            let entry = st.stations.get_mut(&tid).unwrap();
+            entry.update_status = Some("Restarting...".into());
+            entry.update_target_version = Some(APP_VERSION.into());
+            entry.update_target_build_id = Some(config::compute_self_build_id());
+            entry.update_started_mono_ms = Some(config::monotonic_ms());
+            entry.update_failed = false;
+        }
+
+        let client2 = LanClient::start_with_hw_salt(
+            cli_cfg,
+            cli_paths,
+            LockExecutionMode::SimulatedHeadless,
+            None,
+            SecurityJournal::new(),
+            Some("upd-reconcile-hw-01".into()),
+        )
+        .unwrap();
+
+        let mut cleared = false;
+        for _ in 0..80 {
+            let snap = server.list_stations_snapshot();
+            if snap.len() == 1
+                && snap[0].connected
+                && snap[0].update_status.is_none()
+                && !snap[0].update_failed
+                && !snap[0].client_build_id.is_empty()
+            {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(cleared, "Client reconnect + ClientBuildReport must immediately clear pending update_status");
+
+        client2.stop();
+        server.stop();
+        drop(client2);
+        drop(server);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

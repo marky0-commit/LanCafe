@@ -103,7 +103,33 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
         if let Some(ref upd) = st.update_status {
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Update: {upd}")).size(11.0).color(p.open_time));
+            if st.update_failed {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Update: {upd}")).size(11.0).strong().color(p.offline));
+                    if st.connected
+                        && ui
+                            .small_button("Retry")
+                            .on_hover_text("Retry pushing the update binary to this Client")
+                            .clicked()
+                    {
+                        let path_opt = app
+                            .server
+                            .state
+                            .lock()
+                            .last_push_exe_path
+                            .clone()
+                            .or_else(|| std::env::current_exe().ok());
+                        if let Some(exe) = path_opt {
+                            match app.server.push_update_binary(&exe, Some(st.id.clone())) {
+                                Ok(_) => app.toast_info = Some(format!("Retrying update on {}...", st.display_name)),
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                });
+            } else {
+                ui.label(RichText::new(format!("Update: {upd}")).size(11.0).color(p.open_time));
+            }
         } else if st.connected && !st.client_version.is_empty() && st.client_version != APP_VERSION {
             ui.add_space(6.0);
             if ui

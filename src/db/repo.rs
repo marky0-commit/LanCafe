@@ -496,6 +496,10 @@ impl Database {
 
     pub fn ensure_admin_password(&self, username: &str, password: &str) -> AppResult<String> {
         let hash = hash_password(password)?;
+        self.ensure_admin_password_hash(username, &hash)
+    }
+
+    pub fn ensure_admin_password_hash(&self, username: &str, hash: &str) -> AppResult<String> {
         let now = now_utc_ms();
         let conn = self.inner.lock();
         let existing = conn.query_opt(
@@ -506,16 +510,16 @@ impl Database {
         if let Some(id) = existing {
             conn.execute(
                 "UPDATE users SET password_hash = ?1, role = 'admin', is_active = 1 WHERE id = ?2",
-                &[SqlParam::from(hash.clone()), SqlParam::Int(id)],
+                &[SqlParam::from(hash.to_string()), SqlParam::Int(id)],
             )?;
         } else {
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, balance_centavos, display_name, is_active, created_utc_ms) \
                  VALUES (?1, ?2, 'admin', 0, 'Administrator', 1, ?3)",
-                &[SqlParam::from(username.trim()), SqlParam::from(hash.clone()), SqlParam::Int(now)],
+                &[SqlParam::from(username.trim()), SqlParam::from(hash.to_string()), SqlParam::Int(now)],
             )?;
         }
-        Ok(hash)
+        Ok(hash.to_string())
     }
 
     pub fn verify_user_login(&self, username: &str, password: &str, required_role: Option<&str>) -> AppResult<Option<UserRecord>> {

@@ -120,7 +120,12 @@ pub struct StationRuntime {
     pub ram_mb: u32,
     pub unread_chat: i64,
     pub client_version: String,
+    pub client_build_id: String,
     pub update_status: Option<String>,
+    pub update_target_version: Option<String>,
+    pub update_target_build_id: Option<String>,
+    pub update_started_mono_ms: Option<u64>,
+    pub update_failed: bool,
     pub session: Option<ActiveSessionView>,
     pub idle_shutdown_sent: bool,
 }

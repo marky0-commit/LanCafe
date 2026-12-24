@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -98,6 +98,17 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
 
 ### 5. Customizable Idle Auto-Shutdown Countdown
 - Server Settings ON/OFF switch (`idle_shutdown_enabled`), quick presets (`5`, `10`, `15`, `30 min`), and custom timeout. Idle/locked PCs (not in Maintenance Mode) show a `20–30s` cancelable Lock Screen countdown banner before shutting down cleanly.
+
+## v1.4.1 Upgrade / Repair Installer Flow & Hardening
+
+- **Root Cause (`src/main.rs:146–155, 258–269`, `src/config.rs:111–137`, `src/service/installer.rs:437–441`):**
+  1. Launching a newly downloaded `lancafe.exe` (e.g., `v1.4.0` from `Downloads\`) on a PC with `v1.3.0` installed resolved `InstallLocation\data\config.json` (`role: Server` or `Client`) and ran the new binary directly from `Downloads\` instead of opening an Update/Repair flow, leaving `C:\Program Files\LanCafe\lancafe.exe` and Desktop/Start Menu shortcuts unchanged on `v1.3.0`.
+  2. `perform_windows_install` attempted `fs::copy(&cur_exe, &target_exe)` without stopping `LanCafeClientSvc` or running `lancafe.exe` processes first (failing with `ERROR_SHARING_VIOLATION` on live upgrades).
+- **Planned Fix:**
+  - Detect existing installation (`HKLM\...\Uninstall\LanCafe\InstallLocation` + `DisplayVersion` + `data\config.json`) whenever `current_exe()` is outside `InstallLocation` and open an explicit **Update / Repair / Change Role / Uninstall** wizard screen (`Update to v1.4.1 (Keep Config & Data)` pre-selected when newer; `Repair v1.4.1` when same version).
+  - Stop `LanCafeClientSvc` (polling up to 5s for `STOPPED`) and cleanly terminate running `lancafe.exe` processes before replacing `InstallLocation\lancafe.exe` (rotating locked target to `.old.<ts>` if needed), preserving existing `data\` on Update/Repair.
+  - Update `Uninstall\LanCafe` `DisplayVersion`, Firewall rules, `LanCafeClientSvc` (removing redundant Client `ONLOGON` task), and role-based shortcuts (`LanCafe Server.lnk` for Server, `LanCafe Games.lnk` for Client).
+  - Harden service registration with strictly quoted `ImagePath`, reject shell metacharacters in `install_dir`, and lock `<InstallDir>\data\` NTFS ACLs to `SYSTEM` + `Administrators` only.
 
 ## Related Notes
 

@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::net::protocol::PowerAction;
-use crate::security::cleanup::execute_session_end_cleanup;
+use crate::security::cleanup::spawn_session_end_cleanup;
 use crate::security::{LockExecutionMode, SecurityAction, SecurityJournal};
 use std::net::UdpSocket;
 
@@ -32,7 +32,13 @@ pub fn send_wol_magic_packet(mac_str: &str) -> AppResult<()> {
 }
 
 /// Executes remote power command strictly in `LockExecutionMode::Live`.
-pub fn execute_power_action(exec_mode: LockExecutionMode, action: PowerAction, journal: &SecurityJournal) {
+/// `CloseAllApps` runs asynchronously using the active Server `app_allowlist_csv` so it never blocks TCP heartbeats.
+pub fn execute_power_action(
+    exec_mode: LockExecutionMode,
+    action: PowerAction,
+    allowlist_csv: &str,
+    journal: &SecurityJournal,
+) {
     journal.record(SecurityAction::PowerActionRequested {
         action: format!("{action:?}"),
     });
@@ -41,7 +47,7 @@ pub fn execute_power_action(exec_mode: LockExecutionMode, action: PowerAction, j
     }
     match action {
         PowerAction::CloseAllApps => {
-            execute_session_end_cleanup(exec_mode, true, "", journal);
+            spawn_session_end_cleanup(exec_mode, true, allowlist_csv.to_string(), journal.clone());
         }
         PowerAction::Reboot => {
             let _ = std::process::Command::new("shutdown")

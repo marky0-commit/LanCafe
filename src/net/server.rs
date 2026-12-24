@@ -18,7 +18,12 @@ use crate::net::protocol::{
 };
 use crate::net::PROTO_VERSION;
 use crate::service::power::send_wol_magic_packet;
-use crate::service::updater::{build_update_signing_transcript, sha256_hex, UPDATE_CHUNK_SIZE};
+use crate::service::updater::{
+    build_update_signing_transcript, sha256_hex, validate_pe_x64_binary, UPDATE_CHUNK_SIZE,
+};
+use std::path::PathBuf;
+
+pub const UPDATE_TIMEOUT_MS: u64 = 60_000;
 use crossbeam_channel::{unbounded, Sender};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -82,6 +87,7 @@ pub struct ServerState {
     pub active_cashier_id: Option<i64>,
     pub active_cashier_name: String,
     pub active_cashier_role: String,
+    pub last_push_exe_path: Option<PathBuf>,
 }
 
 impl ServerState {
@@ -225,7 +231,12 @@ impl LanServer {
                     ram_mb: 0,
                     unread_chat: 0,
                     client_version: t.client_version,
+                    client_build_id: String::new(),
                     update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
                     session: None,
                     idle_shutdown_sent: false,
                 },
@@ -295,6 +306,7 @@ impl LanServer {
             active_cashier_id: None,
             active_cashier_name: "admin".to_string(),
             active_cashier_role: "admin".to_string(),
+            last_push_exe_path: None,
         };
         st_init.log(
             format!("Server listening on TCP {actual_tcp_port} | UDP {udp_port} | Key {pubkey_fp}"),
@@ -896,21 +908,22 @@ impl LanServer {
     /// If `target_tid` is `None`, pushes to all currently connected stations.
     pub fn push_update_binary(&self, exe_path: &std::path::Path, target_tid: Option<String>) -> AppResult<usize> {
         let bytes = std::fs::read(exe_path)?;
-        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
-            return Err(AppError::Net("Selected file is not a valid Windows PE executable (.exe)".into()));
-        }
+        validate_pe_x64_binary(&bytes)?;
         if bytes.len() > crate::service::updater::MAX_UPDATE_BYTES {
             return Err(AppError::Net("Update executable exceeds 32 MiB limit".into()));
         }
         let total_size = bytes.len() as u32;
         let hash = sha256_hex(&bytes);
+        let target_build_id = crate::config::build_id_from_bytes(&bytes);
         let version = crate::config::APP_VERSION.to_string();
         let transcript = build_update_signing_transcript(&version, total_size, &hash);
         let sig = self.server_identity.sign(&transcript).to_vec();
         let update_id = crate::config::new_uuid_v4();
+        let started_mono = monotonic_ms();
 
         let targets: Vec<(String, Sender<WireMessage>)> = {
             let mut st = self.state.lock();
+            st.last_push_exe_path = Some(exe_path.to_path_buf());
             let list: Vec<(String, Sender<WireMessage>)> = st
                 .tx_map
                 .iter()
@@ -920,12 +933,17 @@ impl LanServer {
             for (id, _) in &list {
                 if let Some(rt) = st.stations.get_mut(id) {
                     rt.update_status = Some("Sending 0%".into());
+                    rt.update_target_version = Some(version.clone());
+                    rt.update_target_build_id = Some(target_build_id.clone());
+                    rt.update_started_mono_ms = Some(started_mono);
+                    rt.update_failed = false;
                 }
             }
             if !list.is_empty() {
                 st.log(
                     format!(
-                        "Pushing update v{version} ({:.2} MB) to {} client(s)...",
+                        "Pushing update v{version} [{}] ({:.2} MB) to {} client(s)...",
+                        target_build_id,
                         bytes.len() as f64 / 1_048_576.0,
                         list.len()
                     ),
@@ -1124,7 +1142,9 @@ impl LanServer {
 fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
     let mut all_events = Vec::new();
     let mut offline_detected = Vec::new();
+    let mut timed_out_updates = Vec::new();
     let now = now_utc_ms();
+    let now_mono = monotonic_ms();
 
     let db = state.lock().db.clone();
 
@@ -1135,10 +1155,27 @@ fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
                 rt.connected = false;
                 offline_detected.push(rt.display_name.clone());
             }
+            // Enforce 60s push-update timeout so stalled Sending/Restarting states never hang forever
+            if let Some(started) = rt.update_started_mono_ms {
+                let is_queued = rt
+                    .update_status
+                    .as_deref()
+                    .map(|u| u.starts_with("Queued"))
+                    .unwrap_or(false);
+                if !is_queued && now_mono.saturating_sub(started) >= UPDATE_TIMEOUT_MS {
+                    rt.update_started_mono_ms = None;
+                    rt.update_failed = true;
+                    rt.update_status = Some("Failed: Timeout".into());
+                    timed_out_updates.push(rt.display_name.clone());
+                }
+            }
             all_events.extend(tick_station_one_second(rt));
         }
         for name in offline_detected {
             st.log(format!("{name}: Offline (heartbeat timeout)"), true);
+        }
+        for name in timed_out_updates {
+            st.log(format!("{name}: Push update timed out after 60s — click Retry"), true);
         }
         for ev in &all_events {
             match ev {
@@ -1325,7 +1362,12 @@ fn handle_client_connection(
                 ram_mb: 0,
                 unread_chat: 0,
                 client_version: hello.client_version.clone(),
+                client_build_id: String::new(),
                 update_status: None,
+                update_target_version: None,
+                update_target_build_id: None,
+                update_started_mono_ms: None,
+                update_failed: false,
                 session: None,
                 idle_shutdown_sent: false,
             });
@@ -1337,6 +1379,31 @@ fn handle_client_connection(
             entry.client_version = hello.client_version.clone();
             entry.last_seen_utc_ms = now_utc_ms();
             entry.approved = term_rec.approved;
+            // Reconcile pending update flags immediately on Client reconnect (auto OR manual restart!)
+            if entry.update_status.is_some() {
+                let target_ver_matches = entry
+                    .update_target_version
+                    .as_deref()
+                    .map(|tv| tv == hello.client_version)
+                    .unwrap_or(false)
+                    || hello.client_version == crate::config::APP_VERSION;
+                let was_restarting_or_sending = entry
+                    .update_status
+                    .as_deref()
+                    .map(|u| {
+                        u.starts_with("Restarting")
+                            || u.starts_with("Sending")
+                            || u.starts_with("Downloading")
+                    })
+                    .unwrap_or(false);
+                if target_ver_matches || was_restarting_or_sending {
+                    entry.update_status = None;
+                    entry.update_target_version = None;
+                    entry.update_target_build_id = None;
+                    entry.update_started_mono_ms = None;
+                    entry.update_failed = false;
+                }
+            }
             entry.display_name.clone()
         };
         let supports_v14 = !hello.client_version.is_empty()
@@ -1637,18 +1704,88 @@ fn process_client_message(
             let mut st = state.lock();
             if let Some(rt) = st.stations.get_mut(tid) {
                 let name = rt.display_name.clone();
-                if upd_state == "applied" || upd_state == "up_to_date" {
+                if upd_state == "applied" || upd_state == "up_to_date" || upd_state == "succeeded" {
                     rt.client_version = version;
+                    rt.update_status = None;
+                    rt.update_target_version = None;
+                    rt.update_target_build_id = None;
+                    rt.update_started_mono_ms = None;
+                    rt.update_failed = false;
+                    st.log(format!("{name}: Update succeeded — {message}"), false);
+                } else {
+                    if upd_state == "queued" {
+                        // Queued until paid session ends: suspend timeout clock until applying starts
+                        rt.update_started_mono_ms = None;
+                        rt.update_failed = false;
+                    } else if upd_state == "applying" {
+                        rt.update_started_mono_ms = Some(monotonic_ms());
+                        rt.update_failed = false;
+                    } else if upd_state == "error" || upd_state == "failed" {
+                        rt.update_started_mono_ms = None;
+                        rt.update_failed = true;
+                    }
+                    rt.update_status = Some(match upd_state.as_str() {
+                        "queued" => "Queued (after session)".into(),
+                        "applying" => "Restarting...".into(),
+                        "downloading" => format!("Downloading {progress_pct}%"),
+                        "error" | "failed" => format!("Failed: {message}"),
+                        _ => message.clone(),
+                    });
+                    if upd_state == "queued" || upd_state == "applying" || upd_state == "error" || upd_state == "failed" {
+                        st.log(
+                            format!("{name}: Update [{upd_state}] — {message}"),
+                            upd_state == "error" || upd_state == "failed",
+                        );
+                    }
                 }
-                rt.update_status = Some(match upd_state.as_str() {
-                    "queued" => "Queued (after session)".into(),
-                    "applying" => "Restarting...".into(),
-                    "downloading" => format!("Downloading {progress_pct}%"),
-                    "error" => format!("Err: {message}"),
-                    _ => message.clone(),
-                });
-                if upd_state == "queued" || upd_state == "applying" || upd_state == "error" {
-                    st.log(format!("{name}: Update [{upd_state}] — {message}"), upd_state == "error");
+            }
+        }
+        WireMessage::ClientBuildReport {
+            version,
+            build_id,
+            update_state,
+            error_code,
+        } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                let name = rt.display_name.clone();
+                rt.client_version = version.clone();
+                rt.client_build_id = build_id.clone();
+                match update_state.as_str() {
+                    "succeeded" => {
+                        rt.update_status = None;
+                        rt.update_target_version = None;
+                        rt.update_target_build_id = None;
+                        rt.update_started_mono_ms = None;
+                        rt.update_failed = false;
+                        st.log(format!("{name}: Update succeeded (v{version} [{build_id}])"), false);
+                    }
+                    "failed" => {
+                        let code = error_code.unwrap_or_else(|| "UNKNOWN".into());
+                        rt.update_status = Some(format!("Failed: {code}"));
+                        rt.update_started_mono_ms = None;
+                        rt.update_failed = true;
+                        st.log(format!("{name}: Update failed ({code}) — still v{version}"), true);
+                    }
+                    _ => {
+                        let matched_target = rt
+                            .update_target_build_id
+                            .as_deref()
+                            .map(|tb| tb.eq_ignore_ascii_case(&build_id))
+                            .unwrap_or(false)
+                            || rt
+                                .update_target_version
+                                .as_deref()
+                                .map(|tv| tv == version)
+                                .unwrap_or(false);
+                        if matched_target || rt.update_status.as_deref() == Some("Restarting...") {
+                            rt.update_status = None;
+                            rt.update_target_version = None;
+                            rt.update_target_build_id = None;
+                            rt.update_started_mono_ms = None;
+                            rt.update_failed = false;
+                        }
+                    }
                 }
             }
         }

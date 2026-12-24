@@ -254,4 +254,11 @@ pub enum WireMessage {
         added_seconds: i64,
         new_balance_centavos: Option<i64>,
     },
+    // --- v1.4.1 extension (appended strictly at end for v1.3/v1.4.0 wire compatibility) ---
+    ClientBuildReport {
+        version: String,
+        build_id: String,
+        update_state: String, // "idle" | "succeeded" | "failed"
+        error_code: Option<String>,
+    },
 }

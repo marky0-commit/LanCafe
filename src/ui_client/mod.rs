@@ -5,13 +5,15 @@ pub mod session_hud;
 use crate::config::{AppConfig, DataPaths};
 use crate::net::client::{ClientUiEvent, LanClient};
 use crate::security::backup::PolicyBackupSnapshot;
-use crate::security::kbd_hook::{install_keyboard_hook, remove_keyboard_hook, SharedHookState};
+use crate::security::kbd_hook::{remove_keyboard_hook, SharedHookState};
 use crate::security::os_detect::detect_windows_version;
 use crate::security::policies::{
-    apply_lockdown_policies, lift_all_lockdown_policies, refresh_explorer_shell, RestrictionConfig,
+    lift_all_lockdown_policies, refresh_explorer_shell, spawn_policy_worker, PolicyWorkItem,
+    RestrictionConfig,
 };
 use crate::security::watchdog::spawn_process_watchdog;
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
+use crate::service::updater::spawn_updated_client_and_exit;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
@@ -66,6 +68,8 @@ pub unsafe fn attach_win32_tooltip(tip_hwnd: HWND, owner: HWND, ctrl: HWND, text
 
 /// Launches the pure Win32 GDI Client (~8-18 MB RAM, 0.00% GPU).
 /// Strictly refuses to create topmost windows or hooks unless `exec_mode == Live`.
+/// All registry writes & Explorer refreshes run asynchronously on `PolicyWorkItem` worker
+/// so cold boot never stalls or displays "Not Responding".
 pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionMode) -> Result<(), String> {
     let journal = SecurityJournal::new();
     let client = LanClient::start(cfg.clone(), paths.clone(), exec_mode, None, journal.clone())
@@ -76,24 +80,22 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
     }
 
     let os_ver = detect_windows_version();
-    let backend = WinRegBackend;
     let init_restrictions = RestrictionConfig {
         hidden_drives_mask: cfg.hidden_drives_mask,
         ..RestrictionConfig::default()
     };
-    let backup = apply_lockdown_policies(
-        &backend,
-        Some(&paths.policy_backup_file),
-        init_restrictions,
-        os_ver.tier,
-        &journal,
-    )
-    .ok();
-    refresh_explorer_shell(exec_mode, init_restrictions.effective_drives_mask() > 0, &journal);
+
+    // Dedicated background policy/Explorer worker: cold boot skips Explorer kill if NoDrives already matches!
+    let policy_tx = spawn_policy_worker(exec_mode);
+    let _ = policy_tx.send(PolicyWorkItem::Apply {
+        backup_path: paths.policy_backup_file.clone(),
+        cfg: init_restrictions,
+        tier: os_ver.tier,
+        restart_explorer_if_mask_changed: true,
+        journal: journal.clone(),
+    });
 
     let hook_state = Arc::new(SharedHookState::default());
-    let _ = install_keyboard_hook(exec_mode, hook_state.clone(), &journal);
-
     let in_maint = client.in_maint.clone();
     let restrictions = Arc::new(parking_lot::Mutex::new(init_restrictions));
     let allowlist = Arc::new(parking_lot::Mutex::new(crate::config::DEFAULT_ALLOWLIST_CSV.to_string()));
@@ -113,8 +115,8 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
         in_maint,
         restrictions,
         allowlist,
-        backup,
-        paths.policy_backup_file,
+        policy_tx,
+        paths.policy_backup_file.clone(),
         maint_flag.clone(),
         journal.clone(),
     );
@@ -122,11 +124,23 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
     let _ = std::fs::remove_file(&maint_flag);
     remove_keyboard_hook(exec_mode, &journal);
     client.stop();
-    if let Some(_snap) = PolicyBackupSnapshot::load(&paths.config_file.with_file_name("policy_backup.json")) {
-        let _ = lift_all_lockdown_policies(&backend, &journal);
-        refresh_explorer_shell(exec_mode, true, &journal);
+
+    match ui_res {
+        Ok(Some(restart_target)) => {
+            // Update restart: tray icon & keyboard hook are already cleanly torn down!
+            spawn_updated_client_and_exit(exec_mode, &restart_target);
+            Ok(())
+        }
+        Ok(None) => {
+            let backend = WinRegBackend;
+            if PolicyBackupSnapshot::load(&paths.policy_backup_file).is_some() {
+                let _ = lift_all_lockdown_policies(&backend, &journal);
+                refresh_explorer_shell(exec_mode, true, &journal);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
-    ui_res
 }
 
 #[allow(dead_code)]

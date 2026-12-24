@@ -1,5 +1,5 @@
 use crate::config::{
-    clear_encrypted_session_state, compute_hardware_id, detect_primary_mac,
+    clear_encrypted_session_state, compute_hardware_id, compute_self_build_id, detect_primary_mac,
     load_encrypted_session_state, monotonic_ms, save_encrypted_session_state, verify_password,
     AppConfig, DataPaths, LastServerCache, PersistedClientSession, ServerClockSync,
 };
@@ -19,7 +19,10 @@ use crate::security::cleanup::spawn_session_end_cleanup;
 use crate::security::os_detect::detect_windows_version;
 use crate::security::{LockExecutionMode, SecurityAction, SecurityJournal};
 use crate::service::installer::sync_windows_computer_name;
-use crate::service::updater::{apply_staged_update, ClientUpdateReceiver};
+use crate::service::updater::{
+    consume_startup_update_result, save_pending_update_result, spawn_updated_client_and_exit,
+    swap_staged_update_files, ClientUpdateReceiver,
+};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -42,6 +45,7 @@ pub enum ClientUiEvent {
     CodeRedeemFeedback { ok: bool, message: String, new_balance_centavos: Option<i64> },
     MaintenanceChanged(bool),
     StationRenamed(String),
+    RestartForUpdate(PathBuf),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -225,7 +229,8 @@ impl LanClient {
         let state = Arc::new(Mutex::new(initial_snap));
         let policy: Arc<Mutex<Option<ClientPolicyPayload>>> = Arc::new(Mutex::new(None));
         let stream_cfg = Arc::new(Mutex::new(ScreenStreamConfig::default()));
-        let pending_update_exe: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        // Pending queued update: (target_exe, expected_version, expected_build_id)
+        let pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let in_maint = Arc::new(AtomicBool::new(false));
@@ -241,6 +246,7 @@ impl LanClient {
             let maint_t = in_maint.clone();
             let j_t = journal.clone();
             let sess_file = paths.active_session_file.clone();
+            let res_file_t = paths.update_result_file();
             let hw_t = hardware_id.clone();
 
             thread::Builder::new()
@@ -306,8 +312,15 @@ impl LanClient {
                                 j_t.record(SecurityAction::LockOverlayShown {
                                     reason: "ZeroTime".into(),
                                 });
-                                if let Some(staged_target) = upd_t.lock().take() {
-                                    let _ = apply_staged_update(exec_mode, &staged_target);
+                                if let Some((staged_target, ver, bid)) = upd_t.lock().take() {
+                                    save_pending_update_result(&res_file_t, &ver, &bid);
+                                    if swap_staged_update_files(&staged_target).is_ok() && exec_mode.is_live() {
+                                        let _ = tx_t.send(ClientUiEvent::RestartForUpdate(staged_target.clone()));
+                                        let _ = thread::Builder::new().name("lancafe-upd-fallback".into()).spawn(move || {
+                                            thread::sleep(Duration::from_secs(3));
+                                            spawn_updated_client_and_exit(exec_mode, &staged_target);
+                                        });
+                                    }
                                 }
                             }
                             if let Some(ps) = persist_snap {
@@ -443,7 +456,7 @@ fn client_loop(
     state: Arc<Mutex<ClientSessionSnapshot>>,
     policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
     stream_cfg: Arc<Mutex<ScreenStreamConfig>>,
-    pending_update_exe: Arc<Mutex<Option<PathBuf>>>,
+    pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>>,
     clock_sync: Arc<ServerClockSync>,
     journal: SecurityJournal,
     stop: Arc<AtomicBool>,
@@ -536,7 +549,7 @@ fn connect_and_run(
     state: &Arc<Mutex<ClientSessionSnapshot>>,
     policy: &Arc<Mutex<Option<ClientPolicyPayload>>>,
     stream_cfg: &Arc<Mutex<ScreenStreamConfig>>,
-    pending_update_exe: &Arc<Mutex<Option<PathBuf>>>,
+    pending_update_exe: &Arc<Mutex<Option<(PathBuf, String, String)>>>,
     clock_sync: &Arc<ServerClockSync>,
     journal: &SecurityJournal,
     stop: &Arc<AtomicBool>,
@@ -630,6 +643,19 @@ fn connect_and_run(
     // Immediately reconcile live local monotonic session state with Server!
     let reconcile_report = state.lock().to_report();
     cipher.send_msg(&mut stream, &WireMessage::ClientReconcile(reconcile_report))?;
+
+    // Report true binary version, build_id, and post-restart update result so Server clears any stuck Restarting/Update state!
+    let self_build_id = compute_self_build_id();
+    let (upd_state, upd_err) = consume_startup_update_result(&paths.update_result_file(), &self_build_id);
+    let _ = cipher.send_msg(
+        &mut stream,
+        &WireMessage::ClientBuildReport {
+            version: crate::config::APP_VERSION.to_string(),
+            build_id: self_build_id,
+            update_state: upd_state,
+            error_code: upd_err,
+        },
+    );
 
     let mut last_hb = monotonic_ms().saturating_sub(5000);
 
@@ -828,17 +854,40 @@ fn connect_and_run(
                     let _ = tx_ui.send(ClientUiEvent::SessionChanged(s.clone()));
                     drop(s);
 
-                    if let Some(staged_target) = pending_update_exe.lock().take() {
-                        let _ = cipher.send_msg(
-                            &mut stream,
-                            &WireMessage::UpdateStatus {
-                                version: crate::config::APP_VERSION.to_string(),
-                                state: "applying".into(),
-                                progress_pct: 100,
-                                message: "Session ended — applying queued update".into(),
-                            },
-                        );
-                        let _ = apply_staged_update(exec_mode, &staged_target);
+                    if let Some((staged_target, ver, bid)) = pending_update_exe.lock().take() {
+                        save_pending_update_result(&paths.update_result_file(), &ver, &bid);
+                        match swap_staged_update_files(&staged_target) {
+                            Ok(()) => {
+                                let _ = cipher.send_msg(
+                                    &mut stream,
+                                    &WireMessage::UpdateStatus {
+                                        version: ver,
+                                        state: "applying".into(),
+                                        progress_pct: 100,
+                                        message: "Session ended — restarting into new version".into(),
+                                    },
+                                );
+                                if exec_mode.is_live() {
+                                    let _ = tx_ui.send(ClientUiEvent::RestartForUpdate(staged_target.clone()));
+                                    let _ = thread::Builder::new().name("lancafe-upd-fallback".into()).spawn(move || {
+                                        thread::sleep(Duration::from_secs(3));
+                                        spawn_updated_client_and_exit(exec_mode, &staged_target);
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(paths.update_result_file());
+                                let _ = cipher.send_msg(
+                                    &mut stream,
+                                    &WireMessage::UpdateStatus {
+                                        version: ver,
+                                        state: "failed".into(),
+                                        progress_pct: 0,
+                                        message: e.to_string(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 WireMessage::RenameStation {
@@ -919,13 +968,13 @@ fn connect_and_run(
                 WireMessage::UpdateComplete { update_id } => {
                     let ver = update_rx.version.clone();
                     match update_rx.finalize_and_stage(&update_id, &target_exe_path) {
-                        Ok(_) => {
+                        Ok((_, bid)) => {
                             let in_active_session = {
                                 let s = state.lock();
                                 s.active && !s.in_maintenance
                             };
                             if in_active_session {
-                                *pending_update_exe.lock() = Some(target_exe_path.clone());
+                                *pending_update_exe.lock() = Some((target_exe_path.clone(), ver.clone(), bid));
                                 let _ = cipher.send_msg(
                                     &mut stream,
                                     &WireMessage::UpdateStatus {
@@ -936,16 +985,40 @@ fn connect_and_run(
                                     },
                                 );
                             } else {
-                                let _ = cipher.send_msg(
-                                    &mut stream,
-                                    &WireMessage::UpdateStatus {
-                                        version: ver,
-                                        state: "applying".into(),
-                                        progress_pct: 100,
-                                        message: "Applying update & restarting".into(),
-                                    },
-                                );
-                                let _ = apply_staged_update(exec_mode, &target_exe_path);
+                                save_pending_update_result(&paths.update_result_file(), &ver, &bid);
+                                match swap_staged_update_files(&target_exe_path) {
+                                    Ok(()) => {
+                                        let _ = cipher.send_msg(
+                                            &mut stream,
+                                            &WireMessage::UpdateStatus {
+                                                version: ver,
+                                                state: "applying".into(),
+                                                progress_pct: 100,
+                                                message: "Applying update & restarting".into(),
+                                            },
+                                        );
+                                        if exec_mode.is_live() {
+                                            let tgt = target_exe_path.clone();
+                                            let _ = tx_ui.send(ClientUiEvent::RestartForUpdate(tgt.clone()));
+                                            let _ = thread::Builder::new().name("lancafe-upd-fallback".into()).spawn(move || {
+                                                thread::sleep(Duration::from_secs(3));
+                                                spawn_updated_client_and_exit(exec_mode, &tgt);
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(paths.update_result_file());
+                                        let _ = cipher.send_msg(
+                                            &mut stream,
+                                            &WireMessage::UpdateStatus {
+                                                version: ver,
+                                                state: "failed".into(),
+                                                progress_pct: 0,
+                                                message: e.to_string(),
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -953,7 +1026,7 @@ fn connect_and_run(
                                 &mut stream,
                                 &WireMessage::UpdateStatus {
                                     version: ver,
-                                    state: "error".into(),
+                                    state: "failed".into(),
                                     progress_pct: 0,
                                     message: e.to_string(),
                                 },
@@ -1015,7 +1088,12 @@ fn connect_and_run(
                     let _ = tx_ui.send(ClientUiEvent::ChatReceived { sender, body });
                 }
                 WireMessage::PowerCmd(action) => {
-                    crate::service::power::execute_power_action(exec_mode, action, &journal);
+                    let allow = policy
+                        .lock()
+                        .as_ref()
+                        .map(|p| p.app_allowlist_csv.clone())
+                        .unwrap_or_default();
+                    crate::service::power::execute_power_action(exec_mode, action, &allow, &journal);
                 }
                 WireMessage::ScreenStreamControl {
                     enable,

@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -68,6 +68,14 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
    - Toggleable in **Server Settings** and the **Client Hub**. Places a compact session card at **desktop level (`HWND_BOTTOM`, non-topmost)** behind active fullscreen games/apps and visible when minimized to the desktop — displaying remaining time/balance, **`[Open Hub]`**, and **`[Log Out]`** / **`[End Session]`**.
 4. **Server `Vouchers & Promos` Tab Upgrade:**
    - Keeps single-use generated Voucher batch creation alongside a new **Custom Promo / Event Codes** creator & live table (`Code`, `Reward`, `Audience`, `Usage X / Max`, `Expires`, `Status`, `Pause/Resume`, `Copy Code`, and CSV redemption export).
+
+## v1.4.1 Installer Upgrade & Update Status UI
+
+1. **Existing-Installation Update / Repair / Change Role Screen (`SetupWizardApp`):**
+   - Automatically appears whenever a newly downloaded `lancafe.exe` is run from outside the registered `InstallLocation`, displaying installed version, role, and path with clear buttons: **`Update to v1.4.1 (Keep Config & Data)`** (or **`Repair v1.4.1`** if same version), **`Change Role / Reconfigure`**, and **`Uninstall...`**.
+   - Updates outdated review-step copy to accurately reflect `LanCafeClientSvc`, `LanCafe Games.lnk`, and `LanCafe\LanCafeServer` Scheduled Task.
+2. **Server Push-Update Status & Retry Controls:**
+   - Displays structured per-station update badges (`Sending %`, `Queued`, `Restarting`, `Succeeded`, `Failed`) that clear automatically on Client reconnect (`client_version` + `build_id` reconciliation) and offer a 1-click **`[Retry]`** button if a push fails or hits the `60s` timeout.
 
 ## Related Notes
 

@@ -1,13 +1,14 @@
 use crate::config::{
-    detect_hostname, hash_password, AppConfig, AppRole, DataPaths, DEFAULT_INSTALL_DIR,
-    DEFAULT_SECONDS_PER_PESO, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
+    detect_hostname, hash_password, AppConfig, AppRole, DataPaths, ExistingInstallInfo,
+    APP_VERSION, DEFAULT_INSTALL_DIR, DEFAULT_SECONDS_PER_PESO, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
 };
 use crate::net::discovery::{discover_server, DiscoveredServer};
 use crate::security::policies::{compute_drive_mask, format_drive_mask_label};
 use crate::security::LockExecutionMode;
 use crate::service::installer::{
     check_client_uninstall_authorized, is_elevated, perform_windows_install, run_uninstall,
-    sanitize_windows_hostname, spawn_elevated_install_and_wait, InstallSpec, UninstallDataChoice,
+    sanitize_windows_hostname, spawn_elevated_install_and_wait, validate_install_dir, InstallSpec,
+    UninstallDataChoice,
 };
 use crate::ui_server::theme::{apply_theme, UiTheme};
 use egui::{Align, Context, Layout, RichText, ScrollArea, Stroke, Vec2};
@@ -19,10 +20,13 @@ pub enum WizardOutcome {
     Running,
     LaunchServer(PathBuf),
     LaunchClient(PathBuf),
+    OpenUninstall(PathBuf),
 }
 
 pub struct SetupWizardApp {
     exec_mode: LockExecutionMode,
+    existing_install: Option<ExistingInstallInfo>,
+    in_upgrade_choice: bool,
     step: u8,
     selected_role: AppRole,
     install_dir: String,
@@ -47,24 +51,47 @@ pub struct SetupWizardApp {
 }
 
 impl SetupWizardApp {
-    pub fn new(paths: DataPaths, exec_mode: LockExecutionMode) -> Self {
+    pub fn new(
+        paths: DataPaths,
+        exec_mode: LockExecutionMode,
+        existing_install: Option<ExistingInstallInfo>,
+    ) -> Self {
         let cfg = paths.load_config();
+        let in_upgrade_choice = existing_install.is_some();
+        let default_install_dir = existing_install
+            .as_ref()
+            .map(|e| e.install_dir.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if cfg.install_dir.trim().is_empty() {
+                    None
+                } else {
+                    Some(cfg.install_dir.clone())
+                }
+            })
+            .unwrap_or_else(|| DEFAULT_INSTALL_DIR.to_string());
+        let initial_role = existing_install
+            .as_ref()
+            .map(|e| e.role)
+            .filter(|r| *r != AppRole::Unconfigured)
+            .unwrap_or_else(|| {
+                if cfg.role == AppRole::Unconfigured {
+                    AppRole::Server
+                } else {
+                    cfg.role
+                }
+            });
         Self {
             exec_mode,
+            existing_install,
+            in_upgrade_choice,
             step: 0,
-            selected_role: if cfg.role == AppRole::Unconfigured {
-                AppRole::Server
-            } else {
-                cfg.role
-            },
-            install_dir: if cfg.install_dir.trim().is_empty() {
-                DEFAULT_INSTALL_DIR.to_string()
-            } else {
-                cfg.install_dir
-            },
+            selected_role: initial_role,
+            install_dir: default_install_dir,
             cafe_name: cfg.cafe_name,
             admin_user: "admin".to_string(),
-            admin_pass: "admin123".to_string(),
+            // v1.4.1 Security Gate: blank required password on fresh installs (no hardcoded default)
+            admin_pass: String::new(),
             minutes_per_peso: DEFAULT_SECONDS_PER_PESO / 60,
             station_name: if cfg.station_name.is_empty() {
                 detect_hostname()
@@ -101,14 +128,79 @@ impl SetupWizardApp {
         compute_drive_mask(&letters)
     }
 
+    fn execute_spec(&mut self, spec: &InstallSpec) -> bool {
+        if !self.exec_mode.is_live() || is_elevated() {
+            if let Err(e) = perform_windows_install(self.exec_mode, spec) {
+                self.status_msg = Some(format!("Installation failed: {e}"));
+                return false;
+            }
+            return true;
+        }
+        // Prepare spec inside OS temp only if non-elevated UAC elevation is required.
+        // Never write plaintext passwords into the temp spec file (admin_pass is cleared; hash is precomputed).
+        let spec_path = std::env::temp_dir()
+            .join(format!("lancafe_install_{}.json", crate::config::new_uuid_v4()));
+        let json = match serde_json::to_string_pretty(spec) {
+            Ok(j) => j,
+            Err(e) => {
+                self.status_msg = Some(format!("Failed to serialize install spec: {e}"));
+                return false;
+            }
+        };
+        if let Err(e) = std::fs::write(&spec_path, json) {
+            self.status_msg = Some(format!("Failed to prepare install spec: {e}"));
+            return false;
+        }
+        if let Err(e) = spawn_elevated_install_and_wait(&spec_path) {
+            let _ = std::fs::remove_file(&spec_path);
+            self.status_msg = Some(format!("Elevation required to install: {e}"));
+            return false;
+        }
+        let _ = std::fs::remove_file(&spec_path);
+        true
+    }
+
+    fn run_upgrade_or_repair(&mut self) {
+        let Some(existing) = self.existing_install.clone() else {
+            return;
+        };
+        let target_dir = existing.install_dir.to_string_lossy().into_owned();
+        if let Err(e) = validate_install_dir(&target_dir) {
+            self.status_msg = Some(e.to_string());
+            return;
+        }
+        let existing_paths = DataPaths::from_root(existing.install_dir.join("data"));
+        let existing_cfg = existing_paths.load_config();
+        let is_server = existing.role == AppRole::Server || existing_cfg.role == AppRole::Server;
+        let spec = InstallSpec {
+            install_dir: target_dir.clone(),
+            cfg: existing_cfg,
+            admin_user: "admin".into(),
+            admin_pass: String::new(),
+            admin_pass_hash: None,
+            default_rate_sec: DEFAULT_SECONDS_PER_PESO,
+            is_server,
+            preserve_existing_config: true,
+        };
+        if !self.execute_spec(&spec) {
+            return;
+        }
+        let install_pb = PathBuf::from(&target_dir);
+        self.outcome = if is_server {
+            WizardOutcome::LaunchServer(install_pb)
+        } else {
+            WizardOutcome::LaunchClient(install_pb)
+        };
+    }
+
     fn run_install(&mut self) {
-        if self.admin_pass.len() < 4 {
-            self.status_msg = Some("Admin password must be at least 4 characters.".into());
+        if self.admin_pass.len() < 6 {
+            self.status_msg = Some("Admin password must be at least 6 characters.".into());
             return;
         }
         let target_dir = self.install_dir.trim().to_string();
-        if target_dir.is_empty() {
-            self.status_msg = Some("Please enter a valid installation folder.".into());
+        if let Err(e) = validate_install_dir(&target_dir) {
+            self.status_msg = Some(e.to_string());
             return;
         }
         let offline_hash = match hash_password(&self.admin_pass) {
@@ -139,7 +231,7 @@ impl SetupWizardApp {
                 None
             },
             hidden_drives_mask: mask,
-            offline_admin_hash: offline_hash,
+            offline_admin_hash: offline_hash.clone(),
             install_dir: target_dir.clone(),
             installed: true,
         };
@@ -148,36 +240,15 @@ impl SetupWizardApp {
             install_dir: target_dir.clone(),
             cfg: cfg.clone(),
             admin_user: self.admin_user.clone(),
-            admin_pass: self.admin_pass.clone(),
+            admin_pass: String::new(),
+            admin_pass_hash: Some(offline_hash),
             default_rate_sec: (self.minutes_per_peso.max(1)) * 60,
             is_server: self.selected_role == AppRole::Server,
+            preserve_existing_config: false,
         };
 
-        if !self.exec_mode.is_live() || is_elevated() {
-            if let Err(e) = perform_windows_install(self.exec_mode, &spec) {
-                self.status_msg = Some(format!("Installation failed: {e}"));
-                return;
-            }
-        } else {
-            // Prepare spec inside OS temp only if non-elevated UAC elevation is required (never pollutes Downloads\data!)
-            let spec_path = std::env::temp_dir().join(format!("lancafe_install_{}.json", crate::config::new_uuid_v4()));
-            let json = match serde_json::to_string_pretty(&spec) {
-                Ok(j) => j,
-                Err(e) => {
-                    self.status_msg = Some(format!("Failed to serialize install spec: {e}"));
-                    return;
-                }
-            };
-            if let Err(e) = std::fs::write(&spec_path, json) {
-                self.status_msg = Some(format!("Failed to prepare install spec: {e}"));
-                return;
-            }
-            if let Err(e) = spawn_elevated_install_and_wait(&spec_path) {
-                let _ = std::fs::remove_file(&spec_path);
-                self.status_msg = Some(format!("Elevation required to install: {e}"));
-                return;
-            }
-            let _ = std::fs::remove_file(&spec_path);
+        if !self.execute_spec(&spec) {
+            return;
         }
 
         // If Client install renamed the Windows Device Name in Live mode, show reboot notice step
@@ -209,64 +280,88 @@ impl eframe::App for SetupWizardApp {
         egui::TopBottomPanel::bottom("wiz_footer").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if self.step > 0 && self.step < 3
-                    && ui
-                        .add_sized(Vec2::new(104.0, 34.0), egui::Button::new("← Back"))
-                        .on_hover_text("Return to the previous installer step")
-                        .clicked()
-                {
-                    self.step -= 1;
-                    self.status_msg = None;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.step < 2 {
+                if self.in_upgrade_choice {
+                    ui.label(
+                        RichText::new(format!("Installer Version: v{APP_VERSION}"))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add_sized(Vec2::new(124.0, 34.0), egui::Button::new(RichText::new("Next →").strong()))
-                            .on_hover_text("Continue to the next step")
+                            .add_sized(Vec2::new(100.0, 34.0), egui::Button::new("Cancel"))
                             .clicked()
                         {
-                            self.step += 1;
-                            self.status_msg = None;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                    } else if self.step == 2 {
-                        if ui
-                            .add_sized(
-                                Vec2::new(172.0, 36.0),
-                                egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
-                                    .fill(p.accent),
-                            )
-                            .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
+                    });
+                } else {
+                    if self.step == 0 && self.existing_install.is_some()
+                        && ui
+                            .add_sized(Vec2::new(146.0, 34.0), egui::Button::new("← Upgrade Menu"))
+                            .on_hover_text("Return to Update / Repair options")
                             .clicked()
-                        {
-                            self.run_install();
-                        }
-                    } else {
-                        if ui
-                            .add_sized(
-                                Vec2::new(176.0, 36.0),
-                                egui::Button::new(RichText::new("Reboot Windows Now").strong().color(egui::Color32::BLACK))
-                                    .fill(p.open_time),
-                            )
-                            .on_hover_text("Restart this PC in 3 seconds so Windows displays the new Device Name")
+                    {
+                        self.in_upgrade_choice = true;
+                        self.status_msg = None;
+                    } else if self.step > 0 && self.step < 3
+                        && ui
+                            .add_sized(Vec2::new(104.0, 34.0), egui::Button::new("← Back"))
+                            .on_hover_text("Return to the previous installer step")
                             .clicked()
-                        {
-                            let _ = std::process::Command::new("shutdown")
-                                .args(["/r", "/t", "3"])
-                                .spawn();
-                            self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
-                        }
-                        if ui
-                            .add_sized(
-                                Vec2::new(210.0, 36.0),
-                                egui::Button::new("Launch Client Now (Reboot Later)"),
-                            )
-                            .on_hover_text("Start LanCafe Client immediately and reboot later")
-                            .clicked()
-                        {
-                            self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
-                        }
+                    {
+                        self.step -= 1;
+                        self.status_msg = None;
                     }
-                });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.step < 2 {
+                            if ui
+                                .add_sized(Vec2::new(124.0, 34.0), egui::Button::new(RichText::new("Next →").strong()))
+                                .on_hover_text("Continue to the next step")
+                                .clicked()
+                            {
+                                self.step += 1;
+                                self.status_msg = None;
+                            }
+                        } else if self.step == 2 {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(172.0, 36.0),
+                                    egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
+                                        .fill(p.accent),
+                                )
+                                .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
+                                .clicked()
+                            {
+                                self.run_install();
+                            }
+                        } else {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(176.0, 36.0),
+                                    egui::Button::new(RichText::new("Reboot Windows Now").strong().color(egui::Color32::BLACK))
+                                        .fill(p.open_time),
+                                )
+                                .on_hover_text("Restart this PC in 3 seconds so Windows displays the new Device Name")
+                                .clicked()
+                            {
+                                let _ = std::process::Command::new("shutdown")
+                                    .args(["/r", "/t", "3"])
+                                    .spawn();
+                                self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(210.0, 36.0),
+                                    egui::Button::new("Launch Client Now (Reboot Later)"),
+                                )
+                                .on_hover_text("Start LanCafe Client immediately and reboot later")
+                                .clicked()
+                            {
+                                self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
+                            }
+                        }
+                    });
+                }
             });
             ui.add_space(6.0);
         });
@@ -274,7 +369,7 @@ impl eframe::App for SetupWizardApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("LanCafe Windows Installer").size(22.0).strong().color(p.text_primary));
+                ui.label(RichText::new(format!("LanCafe v{APP_VERSION} Windows Installer")).size(22.0).strong().color(p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let badge_txt = if is_elevated() { "Admin Ready" } else { "UAC on Install" };
                     let badge_col = if is_elevated() { p.prepaid } else { p.open_time };
@@ -285,6 +380,99 @@ impl eframe::App for SetupWizardApp {
             ui.add_space(4.0);
             ui.label(RichText::new("Single-file installer for Windows 10 & Windows 11  •  Zero external runtimes").size(12.5).color(p.text_muted));
             ui.add_space(10.0);
+
+            if self.in_upgrade_choice {
+                if let Some(existing) = self.existing_install.clone() {
+                    let same_ver = existing.installed_version.trim() == APP_VERSION;
+                    let installed_ver_label = if existing.installed_version.trim().is_empty() {
+                        "Unknown version".into()
+                    } else {
+                        format!("v{}", existing.installed_version.trim())
+                    };
+                    let role_label = match existing.role {
+                        AppRole::Server => "Server (Cashier Console)",
+                        AppRole::Client => "Client (Customer PC)",
+                        AppRole::Unconfigured => "Unconfigured",
+                    };
+                    ui.separator();
+                    ui.add_space(14.0);
+                    egui::Frame::none()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.5_f32, p.accent))
+                        .rounding(10.0)
+                        .inner_margin(18.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Existing LanCafe Installation Detected")
+                                    .size(17.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(format!("Installed Version:  {installed_ver_label}  →  Installer: v{APP_VERSION}"));
+                            ui.label(format!("Current Role:       {role_label}"));
+                            ui.label(format!("Install Directory:  {}", existing.install_dir.display()));
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "Updating/Repairing stops running LanCafe services cleanly, replaces lancafe.exe, hardens data/ permissions, updates registry & shortcuts, and keeps your database, members, rates, and config intact.",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                        });
+                    ui.add_space(16.0);
+                    let primary_lbl = if same_ver {
+                        format!("Repair v{APP_VERSION} Installation (Keep Config & Data)")
+                    } else {
+                        format!("Update to v{APP_VERSION} (Keep Config & Data)")
+                    };
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 42.0),
+                            egui::Button::new(RichText::new(primary_lbl).size(14.5).strong().color(egui::Color32::WHITE))
+                                .fill(p.accent),
+                        )
+                        .on_hover_text("Stop running service/client processes, overwrite installed lancafe.exe, refresh shortcuts & firewall, and preserve all config/DB files")
+                        .clicked()
+                    {
+                        self.run_upgrade_or_repair();
+                    }
+                    ui.add_space(10.0);
+                    ui.columns(2, |cols| {
+                        if cols[0]
+                            .add_sized(
+                                Vec2::new(cols[0].available_width(), 38.0),
+                                egui::Button::new("Change Role / Reconfigure (Server ↔ Client)"),
+                            )
+                            .on_hover_text("Open the 3-step setup wizard to switch between Server and Client or change settings")
+                            .clicked()
+                        {
+                            self.in_upgrade_choice = false;
+                            self.step = 0;
+                            self.status_msg = None;
+                        }
+                        if cols[1]
+                            .add_sized(
+                                Vec2::new(cols[1].available_width(), 38.0),
+                                egui::Button::new(RichText::new("Uninstall Existing LanCafe...").color(p.offline)),
+                            )
+                            .on_hover_text("Open the protected Uninstaller to remove LanCafe and restore Windows policies")
+                            .clicked()
+                        {
+                            self.outcome = WizardOutcome::OpenUninstall(existing.install_dir.clone());
+                        }
+                    });
+                    if let Some(msg) = &self.status_msg {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(msg).color(p.offline).strong());
+                    }
+                }
+                if self.outcome != WizardOutcome::Running {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                return;
+            }
 
             // Step indicator pills
             ui.horizontal(|ui| {
@@ -356,7 +544,7 @@ impl eframe::App for SetupWizardApp {
                                     ui.label("• Ultra-light Win32 GDI (~8–18 MB, 0% GPU)");
                                     ui.label("• Offline-resilient monotonic session timer");
                                     ui.label("• Win10/11 lockdown & dual-hive NoDrives");
-                                    ui.label("• Zero Desktop or Start Menu shortcuts");
+                                    ui.label("• Safe 'LanCafe Games' Desktop hub shortcut");
                                     ui.add_space(14.0);
                                     if ui
                                         .add_sized(
@@ -396,8 +584,13 @@ impl eframe::App for SetupWizardApp {
                                     ui.end_row();
 
                                     ui.label("Admin Password:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true).desired_width(220.0))
-                                        .on_hover_text("Minimum 4 characters; stored securely using Argon2id");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.admin_pass)
+                                            .password(true)
+                                            .hint_text("Required (min 6 characters)")
+                                            .desired_width(220.0),
+                                    )
+                                    .on_hover_text("Minimum 6 characters; stored securely using Argon2id");
                                     ui.end_row();
 
                                     ui.label("Default Rate:");
@@ -432,8 +625,13 @@ impl eframe::App for SetupWizardApp {
                                     ui.end_row();
 
                                     ui.label("Offline Admin Password:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.admin_pass).password(true).desired_width(220.0))
-                                        .on_hover_text("Emergency password for Ctrl+Shift+Alt+U Maintenance Mode when Server is offline");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.admin_pass)
+                                            .password(true)
+                                            .hint_text("Required (min 6 characters)")
+                                            .desired_width(220.0),
+                                    )
+                                    .on_hover_text("Emergency password for Ctrl+Shift+Alt+U Maintenance Mode when Server is offline");
                                     ui.end_row();
 
                                     ui.label("Server Connection:");
@@ -491,7 +689,7 @@ impl eframe::App for SetupWizardApp {
                                 ui.label(format!("Firewall Rules: Inbound UDP {} & TCP {} (Private/Domain LAN)", self.udp_port, self.tcp_port));
                                 if self.selected_role == AppRole::Server {
                                     ui.label(format!("Default Rate: ₱1 = {} min (₱10 = {} min)", self.minutes_per_peso, self.minutes_per_peso * 10));
-                                    ui.label("Auto-Start: LanCafeServer HKLM Run entry");
+                                    ui.label("Auto-Start: Elevated Scheduled Task (\\LanCafe\\LanCafeServer)");
                                     ui.label(RichText::new("Shortcuts: Creates Desktop & Start Menu 'LanCafe Server' shortcuts").color(p.prepaid));
                                 } else {
                                     let mask = self.current_drive_mask();
@@ -501,8 +699,8 @@ impl eframe::App for SetupWizardApp {
                                     ui.label(format!("Station Display Label: {}", self.station_name));
                                     ui.label(format!("Windows Device Name: {} (current: {})", sanitized, cur_host));
                                     ui.label(format!("Hidden Drives (HKLM + HKCU): {} (mask {mask})", format_drive_mask_label(mask)));
-                                    ui.label("Auto-Start: LanCafeClientSvc Windows Service + Single-Instance Mutex");
-                                    ui.label(RichText::new("Shortcuts: None (stealth customer install — zero icons on Desktop/Start Menu)").color(p.member));
+                                    ui.label("Auto-Start: LanCafeClientSvc Windows Service (sole supervisor + Single-Instance Mutex)");
+                                    ui.label(RichText::new("Shortcuts: Safe 'LanCafe Games' Desktop hub shortcut only (no admin/uninstall icons)").color(p.member));
                                     if !cur_host.eq_ignore_ascii_case(&sanitized) {
                                         ui.add_space(10.0);
                                         egui::Frame::none()

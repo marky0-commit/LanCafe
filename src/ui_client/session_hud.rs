@@ -483,18 +483,34 @@ impl SessionHudWindow {
             show_toast_inner(&mut *HUD_PTR, text);
         }
     }
+
+    pub unsafe fn remove_tray_icon_now(&self) {
+        let _ = ShowWindow(self.maint_hwnd, SW_HIDE);
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !HUD_PTR.is_null() {
+            (*HUD_PTR).tray_added = false;
+        }
+    }
 }
 
 impl Drop for SessionHudWindow {
     fn drop(&mut self) {
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_TIMER);
-            let _ = ShowWindow(self.maint_hwnd, SW_HIDE);
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = self.hwnd;
-            nid.uID = 1;
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            self.remove_tray_icon_now();
+            if !HUD_PTR.is_null() {
+                let b = Box::from_raw(HUD_PTR);
+                HUD_PTR = null_mut();
+                let _ = DeleteObject(b.font_timer);
+                let _ = DeleteObject(b.font_desk_timer);
+                let _ = DeleteObject(b.font_ui);
+                let _ = DeleteObject(b.font_small);
+                let _ = DeleteObject(b.br_dark_edit);
+            }
         }
     }
 }

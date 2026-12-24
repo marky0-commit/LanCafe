@@ -29,8 +29,34 @@ pub struct InstallSpec {
     pub cfg: AppConfig,
     pub admin_user: String,
     pub admin_pass: String,
+    #[serde(default)]
+    pub admin_pass_hash: Option<String>,
     pub default_rate_sec: i64,
     pub is_server: bool,
+    #[serde(default)]
+    pub preserve_existing_config: bool,
+}
+
+/// Validates an installation directory against path traversal (`..`) and Windows shell
+/// metacharacters (`&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`, `;`, control chars).
+pub fn validate_install_dir(raw: &str) -> AppResult<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Policy("Installation directory cannot be empty".into()));
+    }
+    const FORBIDDEN: &[char] = &['&', '|', '<', '>', '^', '%', '!', '"', ';', '\r', '\n', '\0'];
+    if trimmed.chars().any(|c| FORBIDDEN.contains(&c) || c.is_control()) {
+        return Err(AppError::Policy(
+            "Installation directory contains forbidden shell characters".into(),
+        ));
+    }
+    let pb = PathBuf::from(trimmed);
+    if pb.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(AppError::Policy(
+            "Installation directory must not contain '..' parent traversal".into(),
+        ));
+    }
+    Ok(pb)
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +451,28 @@ pub fn register_server_autostart(exec_mode: LockExecutionMode, exe_path: &Path) 
     create_high_privilege_logon_task(TASK_NAME_SERVER, exe_path, "--server")
 }
 
+/// Stops any running `LanCafeClientSvc` service and other `lancafe.exe` instances cleanly
+/// before replacing files during an in-place Update or Repair.
+pub fn stop_existing_lancafe_processes_for_upgrade(exec_mode: LockExecutionMode) {
+    if !exec_mode.is_live() {
+        return;
+    }
+    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
+    for _ in 0..25 {
+        if let Ok(out) = Command::new("sc").args(["query", SERVICE_NAME]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("STOPPED") || !out.status.success() {
+                break;
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    terminate_other_lancafe_processes();
+    std::thread::sleep(std::time::Duration::from_millis(350));
+}
+
 pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) -> AppResult<()> {
     if !exec_mode.is_live() {
         return Ok(());
@@ -444,15 +492,38 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
     if !status.success() {
         return Err(AppError::Policy("Failed to register LanCafeClientSvc (Admin required)".into()));
     }
+
+    // Explicitly write strictly quoted REG_EXPAND_SZ ImagePath to eliminate any unquoted service path risk
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_EXPAND_SZ};
+        use winreg::{RegKey, RegValue};
+        let svc_key_path = format!(r"SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}");
+        if let Ok(svc_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(&svc_key_path, KEY_SET_VALUE)
+        {
+            let wide: Vec<u16> = bin_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let _ = svc_key.set_raw_value(
+                "ImagePath",
+                &RegValue {
+                    bytes,
+                    vtype: REG_EXPAND_SZ,
+                },
+            );
+        }
+    }
+
     let _ = Command::new("sc")
         .args(["failure", SERVICE_NAME, "reset=0", "actions=restart/1000/restart/1000/restart/1000"])
         .output();
-    let _ = Command::new("sc").args(["start", SERVICE_NAME]).output();
 
-    // Elevated ONLOGON Scheduled Task guarantees launch even with requireAdministrator manifest
+    // v1.4.1: LanCafeClientSvc is the SOLE authoritative Client launcher.
+    // Remove legacy HKLM\...\Run entries AND both Scheduled Tasks to eliminate dual-launch race!
     clear_legacy_run_entries();
+    delete_scheduled_task(TASK_NAME_CLIENT);
     delete_scheduled_task(TASK_NAME_SERVER);
-    let _ = create_high_privilege_logon_task(TASK_NAME_CLIENT, exe_path, "--client-agent");
+
+    let _ = Command::new("sc").args(["start", SERVICE_NAME]).output();
     Ok(())
 }
 
@@ -471,51 +542,91 @@ pub fn register_uninstall_entry(exec_mode: LockExecutionMode, install_dir: &Path
     }
 }
 
-/// Real single-file Windows Installer execution.
+/// Real single-file Windows Installer execution (Fresh Install, Update, or Repair).
 /// In `SimulatedHeadless`, copies exe + writes `data/config.json` (+ Server DB) ONLY inside `spec.install_dir`
 /// without touching `C:\Program Files`, Registry, Firewall, Services, or Shortcuts.
 pub fn perform_windows_install(
     exec_mode: LockExecutionMode,
     spec: &InstallSpec,
 ) -> AppResult<PathBuf> {
-    let install_dir = PathBuf::from(&spec.install_dir);
+    let install_dir = validate_install_dir(&spec.install_dir)?;
+    if exec_mode.is_live() && !is_elevated() {
+        return Err(AppError::Policy(
+            "Installing into Program Files requires Administrator rights".into(),
+        ));
+    }
+
+    // Stop any running Client service / tray instances before replacing lancafe.exe
+    stop_existing_lancafe_processes_for_upgrade(exec_mode);
+
     std::fs::create_dir_all(&install_dir)?;
     let target_exe = install_dir.join("lancafe.exe");
 
     let cur_exe = std::env::current_exe()?;
-    if cur_exe != target_exe {
-        std::fs::copy(&cur_exe, &target_exe)?;
+    if !cur_exe
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&target_exe.to_string_lossy())
+    {
+        if let Err(_copy_err) = std::fs::copy(&cur_exe, &target_exe) {
+            // If an existing executable is temporarily held open, rotate it aside and copy cleanly
+            let rotated = install_dir.join(format!(
+                "lancafe.exe.old.{}",
+                crate::config::now_utc_ms()
+            ));
+            let _ = std::fs::rename(&target_exe, &rotated);
+            std::fs::copy(&cur_exe, &target_exe)?;
+        }
     }
 
     let target_paths = DataPaths::from_root(install_dir.join("data"));
     target_paths.ensure_dirs()?;
 
-    let mut final_cfg = spec.cfg.clone();
-    final_cfg.install_dir = spec.install_dir.clone();
-    final_cfg.installed = true;
-    target_paths.save_config(&final_cfg)?;
-
-    if spec.is_server {
-        let db = Database::open(&target_paths.db_file)?;
-        db.set_setting("cafe_name", &final_cfg.cafe_name)?;
-        db.set_setting("hidden_drives_mask", &final_cfg.hidden_drives_mask.to_string())?;
-        db.upsert_tariff(Some(1), "Standard Rate", spec.default_rate_sec.max(10), 1, true)?;
-        let _ = db.ensure_admin_password(&spec.admin_user, &spec.admin_pass)?;
+    let final_cfg = if spec.preserve_existing_config && target_paths.config_file.is_file() {
+        let mut existing = target_paths.load_config();
+        existing.install_dir = install_dir.to_string_lossy().into_owned();
+        existing.installed = true;
+        target_paths.save_config(&existing)?;
+        existing
     } else {
-        // Sync Windows Device/Computer Name strictly on Client installs (no-op in SimulatedHeadless)
-        let _ = sync_windows_computer_name(exec_mode, &final_cfg.station_name);
-    }
+        let mut cfg = spec.cfg.clone();
+        cfg.install_dir = install_dir.to_string_lossy().into_owned();
+        cfg.installed = true;
+        target_paths.save_config(&cfg)?;
+
+        if spec.is_server {
+            let db = Database::open(&target_paths.db_file)?;
+            db.set_setting("cafe_name", &cfg.cafe_name)?;
+            db.set_setting("hidden_drives_mask", &cfg.hidden_drives_mask.to_string())?;
+            db.upsert_tariff(Some(1), "Standard Rate", spec.default_rate_sec.max(10), 1, true)?;
+            if let Some(ref prehash) = spec.admin_pass_hash {
+                let _ = db.ensure_admin_password_hash(&spec.admin_user, prehash)?;
+            } else if !spec.admin_pass.is_empty() {
+                let _ = db.ensure_admin_password(&spec.admin_user, &spec.admin_pass)?;
+            }
+        } else {
+            // Sync Windows Device/Computer Name strictly on Client installs (no-op in SimulatedHeadless)
+            let _ = sync_windows_computer_name(exec_mode, &cfg.station_name);
+        }
+        cfg
+    };
+
+    let final_is_server = if spec.preserve_existing_config && final_cfg.role != AppRole::Unconfigured {
+        final_cfg.role == AppRole::Server
+    } else {
+        spec.is_server
+    };
 
     if exec_mode.is_live() {
-        if !is_elevated() {
-            return Err(AppError::Policy("Installing into Program Files requires Administrator rights".into()));
-        }
-        // Grant interactive users modify permission on <install_dir>\data for encrypted active_session.bin
+        // v1.4.1 Security Hardening: lock <install_dir>\data strictly to SYSTEM + Administrators.
+        // Removes inherited BUILTIN\Users read/modify access so customers cannot tamper with DB/keys/session files.
         let _ = Command::new("icacls")
             .args([
                 target_paths.root.to_string_lossy().as_ref(),
-                "/grant",
-                "*S-1-5-32-545:(OI)(CI)M",
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)F",
                 "/T",
                 "/Q",
             ])
@@ -524,13 +635,13 @@ pub fn perform_windows_install(
         let u = if final_cfg.udp_port == 0 { DEFAULT_UDP_PORT } else { final_cfg.udp_port };
         let t = if final_cfg.tcp_port == 0 { DEFAULT_TCP_PORT } else { final_cfg.tcp_port };
         install_firewall_rules(exec_mode, u, t)?;
-        if spec.is_server {
+        if final_is_server {
             register_server_autostart(exec_mode, &target_exe)?;
         } else {
             register_client_service(exec_mode, &target_exe)?;
         }
         register_uninstall_entry(exec_mode, &install_dir, &target_exe);
-        manage_role_shortcuts(exec_mode, spec.is_server, &target_exe)?;
+        manage_role_shortcuts(exec_mode, final_is_server, &target_exe)?;
     }
 
     Ok(target_exe)
@@ -613,11 +724,17 @@ pub fn run_uninstall(
     }
 
     let journal = SecurityJournal::new();
-    let install_dir = if !cfg.install_dir.trim().is_empty() {
-        PathBuf::from(&cfg.install_dir)
+    let install_dir_raw = if !cfg.install_dir.trim().is_empty() {
+        cfg.install_dir.clone()
     } else {
-        paths.root.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+        paths
+            .root
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy()
+            .into_owned()
     };
+    let install_dir = validate_install_dir(&install_dir_raw)?;
 
     if exec_mode.is_live() {
         let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
@@ -740,14 +857,68 @@ mod tests {
             },
             admin_user: "admin".into(),
             admin_pass: "secret123".into(),
+            admin_pass_hash: None,
             default_rate_sec: 360,
             is_server: true,
+            preserve_existing_config: false,
         };
         let exe_out = perform_windows_install(LockExecutionMode::SimulatedHeadless, &spec).unwrap();
         assert!(exe_out.exists());
         let saved = DataPaths::from_root(dir.join("data")).load_config();
         assert!(saved.installed);
         assert_eq!(saved.cafe_name, "TestInstallCafe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_dir_validation_and_upgrade_preserves_data() {
+        // Security gate: reject shell metacharacters and parent directory traversal
+        assert!(validate_install_dir("").is_err());
+        assert!(validate_install_dir(r"C:\Program Files\LanCafe & calc.exe").is_err());
+        assert!(validate_install_dir(r"C:\Program Files\..\Windows\System32").is_err());
+        assert!(validate_install_dir(r"C:\Program Files\LanCafe|whoami").is_err());
+        assert!(validate_install_dir(r"C:\Program Files\LanCafe").is_ok());
+
+        // Upgrade with preserve_existing_config MUST preserve existing config.json & DB data
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("mock_upgrade_{}", crate::config::new_uuid_v4()));
+        let init_spec = InstallSpec {
+            install_dir: dir.to_string_lossy().into_owned(),
+            cfg: AppConfig {
+                role: AppRole::Server,
+                cafe_name: "PreservedCafe".into(),
+                station_name: "CASHIER-01".into(),
+                ..AppConfig::default()
+            },
+            admin_user: "admin".into(),
+            admin_pass: "strongpass123".into(),
+            admin_pass_hash: None,
+            default_rate_sec: 300,
+            is_server: true,
+            preserve_existing_config: false,
+        };
+        perform_windows_install(LockExecutionMode::SimulatedHeadless, &init_spec).unwrap();
+
+        let upgrade_spec = InstallSpec {
+            install_dir: dir.to_string_lossy().into_owned(),
+            cfg: AppConfig {
+                role: AppRole::Client, // should be ignored because preserve_existing_config is true!
+                cafe_name: "ShouldNotOverwrite".into(),
+                ..AppConfig::default()
+            },
+            admin_user: "admin".into(),
+            admin_pass: String::new(),
+            admin_pass_hash: None,
+            default_rate_sec: 600,
+            is_server: false,
+            preserve_existing_config: true,
+        };
+        let exe_out = perform_windows_install(LockExecutionMode::SimulatedHeadless, &upgrade_spec).unwrap();
+        assert!(exe_out.exists());
+        let saved = DataPaths::from_root(dir.join("data")).load_config();
+        assert_eq!(saved.role, AppRole::Server);
+        assert_eq!(saved.cafe_name, "PreservedCafe");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

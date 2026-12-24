@@ -8,7 +8,7 @@ aliases:
   - Database
   - Schema
   - SQLite
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 

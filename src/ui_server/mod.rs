@@ -678,7 +678,11 @@ impl eframe::App for ServerConsoleApp {
 }
 
 /// Launches the Windows Installer Wizard with Glow primary renderer and automatic Wgpu fallback.
-pub fn run_setup_wizard(paths: DataPaths, exec_mode: LockExecutionMode) -> WizardOutcome {
+pub fn run_setup_wizard(
+    paths: DataPaths,
+    exec_mode: LockExecutionMode,
+    existing_install: Option<crate::config::ExistingInstallInfo>,
+) -> WizardOutcome {
     let outcome_cell = std::sync::Arc::new(parking_lot::Mutex::new(WizardOutcome::Running));
     let out_c = outcome_cell.clone();
     let paths_c = paths.clone();
@@ -686,7 +690,7 @@ pub fn run_setup_wizard(paths: DataPaths, exec_mode: LockExecutionMode) -> Wizar
     let res = run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |cc| {
         install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(SetupWizardWrapper {
-            inner: SetupWizardApp::new(paths_c.clone(), exec_mode),
+            inner: SetupWizardApp::new(paths_c.clone(), exec_mode, existing_install.clone()),
             outcome_out: out_c.clone(),
         }))
     });
@@ -805,7 +809,12 @@ mod tests {
                     ram_mb: 16,
                     unread_chat: 2,
                     client_version: APP_VERSION.to_string(),
+                    client_build_id: String::new(),
                     update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
                     idle_shutdown_sent: false,
                     session: Some(ActiveSessionView {
                         id: "sess-1".into(),

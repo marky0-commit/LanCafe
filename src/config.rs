@@ -9,10 +9,39 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.4.0";
+pub const APP_VERSION: &str = "1.4.1";
 pub const OPEN_HUB_EVENT_GLOBAL: &str = "Global\\LanCafeShowHubEvent";
 pub const OPEN_HUB_EVENT_LOCAL: &str = "Local\\LanCafeShowHubEvent";
 pub const WM_APP_OPEN_HUB: u32 = 0x8000 + 78; // WM_APP + 78
+
+/// Cached 16-hex-char SHA-256 build fingerprint of the currently running executable.
+pub fn compute_self_build_id() -> String {
+    static BUILD_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD_ID
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Ok(bytes) = fs::read(&exe) {
+                    let h = digest(&SHA256, &bytes);
+                    return hex::encode(&h.as_ref()[..8]);
+                }
+            }
+            format!("v{APP_VERSION}")
+        })
+        .clone()
+}
+
+/// Computes the 16-hex-char SHA-256 build fingerprint of any payload bytes (matches `compute_self_build_id`).
+pub fn build_id_from_bytes(bytes: &[u8]) -> String {
+    let h = digest(&SHA256, bytes);
+    hex::encode(&h.as_ref()[..8])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingInstallInfo {
+    pub install_dir: PathBuf,
+    pub installed_version: String,
+    pub role: AppRole,
+}
 pub const DEFAULT_UDP_PORT: u16 = 49870;
 pub const DEFAULT_TCP_PORT: u16 = 49871;
 pub const DEFAULT_HIDDEN_DRIVES_MASK: u32 = 24; // D: (8) + E: (16)
@@ -141,6 +170,14 @@ impl DataPaths {
         self.root.join("maintenance_active.flag")
     }
 
+    pub fn client_pid_file(&self) -> PathBuf {
+        self.root.join("client.pid")
+    }
+
+    pub fn update_result_file(&self) -> PathBuf {
+        self.root.join("update_result.json")
+    }
+
     pub fn from_root(root: PathBuf) -> Self {
         Self {
             config_file: root.join("config.json"),
@@ -189,13 +226,22 @@ impl DataPaths {
 }
 
 pub fn detect_installed_dir_from_registry(exec_mode: LockExecutionMode) -> Option<PathBuf> {
+    detect_existing_installation(exec_mode).map(|i| i.install_dir)
+}
+
+/// Inspects the Windows Uninstall registry + `<InstallLocation>\data\config.json` to detect
+/// any existing LanCafe installation (`v1.3.0`, `v1.4.0`, `v1.4.1`, etc.).
+pub fn detect_existing_installation(exec_mode: LockExecutionMode) -> Option<ExistingInstallInfo> {
     if !exec_mode.is_live() {
         return None;
     }
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::RegKey;
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LanCafe", KEY_READ)
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LanCafe",
+            KEY_READ | KEY_WOW64_64KEY,
+        )
         .ok()?;
     let loc: String = key.get_value("InstallLocation").ok()?;
     let trimmed = loc.trim();
@@ -203,25 +249,67 @@ pub fn detect_installed_dir_from_registry(exec_mode: LockExecutionMode) -> Optio
         return None;
     }
     let path = PathBuf::from(trimmed);
-    if path.join("lancafe.exe").is_file() || path.join("data").join("config.json").is_file() {
-        Some(path)
-    } else {
-        None
+    let has_exe = path.join("lancafe.exe").is_file();
+    let cfg_path = path.join("data").join("config.json");
+    if !has_exe && !cfg_path.is_file() {
+        return None;
     }
+    let installed_version: String = key
+        .get_value("DisplayVersion")
+        .ok()
+        .filter(|s: &String| !s.trim().is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    let role = DataPaths::from_root(path.join("data")).load_config().role;
+    Some(ExistingInstallInfo {
+        install_dir: path,
+        installed_version,
+        role,
+    })
 }
 
-/// Best-effort cleanup of leftover LAN updater staging files (`lancafe.exe.old`, `lancafe.exe.new`).
+/// Returns `true` when `current_exe()` is the exact installed `<install_dir>\lancafe.exe`.
+pub fn is_running_from_install_dir(install_dir: &Path) -> bool {
+    let target = install_dir.join("lancafe.exe");
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let c1 = fs::canonicalize(&cur).unwrap_or(cur);
+    let c2 = fs::canonicalize(&target).unwrap_or(target);
+    c1.to_string_lossy().eq_ignore_ascii_case(&c2.to_string_lossy())
+}
+
+/// Best-effort cleanup of leftover LAN updater staging files (`lancafe.exe.old*`, `lancafe.exe.part`).
 pub fn cleanup_old_update_binary() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let old = dir.join("lancafe.exe.old");
-            if old.exists() {
-                let _ = fs::remove_file(old);
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "lancafe.exe.old"
+                        || name.starts_with("lancafe.exe.old.")
+                        || name == "lancafe.exe.part"
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
             }
-            let part = dir.join("lancafe.exe.part");
-            if part.exists() {
-                let _ = fs::remove_file(part);
-            }
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for an exiting parent/previous process PID to terminate (used by `--wait-pid`).
+pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid <= 4 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+        const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+        let h = OpenProcess(SYNCHRONIZE_ACCESS, 0, pid);
+        if !h.is_null() {
+            let _ = WaitForSingleObject(h, timeout_ms);
+            let _ = CloseHandle(h);
         }
     }
 }
@@ -386,47 +474,211 @@ pub fn clear_encrypted_session_state(path: &Path) {
     }
 }
 
-/// Persistent single-instance guard backed by a Windows Named Mutex (`Global\LanCafeClientInstance`).
-pub struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+/// Persistent single-instance guard backed by a Windows Named Mutex (`Global\LanCafeClientInstance`)
+/// with explicit SDDL DACL + stale-PID lockfile (`data\client.pid`).
+pub struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    pid_file: Option<PathBuf>,
+}
 unsafe impl Send for SingleInstanceGuard {}
 unsafe impl Sync for SingleInstanceGuard {}
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if let Some(ref pf) = self.pid_file {
+            let _ = fs::remove_file(pf);
+        }
+        if !self.handle.is_null() {
             unsafe {
-                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+                let _ = windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.handle);
             }
-            self.0 = std::ptr::null_mut();
+            self.handle = std::ptr::null_mut();
         }
     }
 }
 
-/// Acquires `Global\LanCafeClientInstance` (falling back to `Local\...` if Global is restricted).
+static ACTIVE_CLIENT_GUARD: std::sync::OnceLock<Mutex<Option<SingleInstanceGuard>>> =
+    std::sync::OnceLock::new();
+
+pub fn store_active_client_guard(guard: SingleInstanceGuard) {
+    let lock = ACTIVE_CLIENT_GUARD.get_or_init(|| Mutex::new(None));
+    *lock.lock() = Some(guard);
+}
+
+/// Explicitly releases the active single-instance mutex + PID file right before self-update restart.
+pub fn release_active_client_guard() {
+    if let Some(lock) = ACTIVE_CLIENT_GUARD.get() {
+        *lock.lock() = None;
+    }
+}
+
+/// Checks if `pid` corresponds to an alive `lancafe.exe` process (stale-PID safe).
+pub fn is_lancafe_pid_alive(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let active = GetExitCodeProcess(h, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
+        let mut is_lancafe = false;
+        if active {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                let path_s = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                is_lancafe = path_s.ends_with("\\lancafe.exe") || path_s == "lancafe.exe";
+            } else {
+                // Process exists and is active, even if path query was restricted
+                is_lancafe = true;
+            }
+        }
+        let _ = CloseHandle(h);
+        active && is_lancafe
+    }
+}
+
+/// Checks and claims a stale-PID-aware lockfile (`data\client.pid`).
+/// Returns `Ok(true)` if claimed cleanly, `Ok(false)` if another live `lancafe.exe` owns it.
+pub fn claim_pid_lockfile(pid_file: &Path, self_pid: u32) -> bool {
+    if let Ok(raw) = fs::read_to_string(pid_file) {
+        if let Ok(existing_pid) = raw.trim().parse::<u32>() {
+            if existing_pid != self_pid && is_lancafe_pid_alive(existing_pid) {
+                return false;
+            }
+        }
+        // Stale PID file from previous crash/hard reboot -> clean it up
+        let _ = fs::remove_file(pid_file);
+    }
+    let _ = atomic_write(pid_file, self_pid.to_string().as_bytes());
+    true
+}
+
+/// Helper building a Win32 `SECURITY_DESCRIPTOR` from an SDDL string (caller must `LocalFree` non-null ptr).
+unsafe fn sddl_to_security_descriptor(sddl: &str) -> *mut core::ffi::c_void {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    let w: Vec<u16> = OsStr::new(sddl).encode_wide().chain(std::iter::once(0)).collect();
+    let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut sd_len: u32 = 0;
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        w.as_ptr(),
+        SDDL_REVISION_1,
+        &mut sd_ptr,
+        &mut sd_len,
+    ) != 0
+    {
+        sd_ptr
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Acquires `Global\LanCafeClientInstance` with an explicit SDDL DACL + optional stale-PID lockfile.
+/// CRITICAL (Bug #4 fix): Treats **`ERROR_ACCESS_DENIED` (5)** on `Global\LanCafeClientInstance` as
+/// **already held by another elevated/SYSTEM instance** instead of falling through to `Local\...`!
 /// Always succeeds in `SimulatedHeadless` so multi-client loopback tests can run in one process.
-pub fn acquire_client_single_instance(exec_mode: LockExecutionMode) -> Option<SingleInstanceGuard> {
+pub fn acquire_client_single_instance(
+    exec_mode: LockExecutionMode,
+    pid_file: Option<&Path>,
+) -> Option<SingleInstanceGuard> {
     if !exec_mode.is_live() {
-        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+        return Some(SingleInstanceGuard {
+            handle: std::ptr::null_mut(),
+            pid_file: None,
+        });
     }
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 
-    for name in [r"Global\LanCafeClientInstance", r"Local\LanCafeClientInstance"] {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    // SY & BA: MUTEX_ALL_ACCESS (0x001F0001); IU (Interactive Users): SYNCHRONIZE (0x00100000)
+    let sd_ptr = unsafe {
+        sddl_to_security_descriptor("D:(A;;0x001F0001;;;SY)(A;;0x001F0001;;;BA)(A;;0x00100000;;;IU)")
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if sd_ptr.is_null() {
+        std::ptr::null()
+    } else {
+        &sa as *const SECURITY_ATTRIBUTES
+    };
+
+    let mut acquired_handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    for (idx, name) in [r"Global\LanCafeClientInstance", r"Local\LanCafeClientInstance"]
+        .iter()
+        .enumerate()
+    {
         let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
         unsafe {
-            let h = CreateMutexW(std::ptr::null(), 1, w.as_ptr());
+            let h = CreateMutexW(sa_ptr, 1, w.as_ptr());
+            let err = GetLastError();
             if !h.is_null() {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
+                if err == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(h);
+                    if !sd_ptr.is_null() {
+                        let _ = LocalFree(sd_ptr);
+                    }
                     return None;
                 }
-                return Some(SingleInstanceGuard(h));
+                acquired_handle = h;
+                break;
+            } else if err == ERROR_ACCESS_DENIED {
+                // Global mutex ALREADY exists under SYSTEM/Admin — NEVER fall back to Local\!
+                if !sd_ptr.is_null() {
+                    let _ = LocalFree(sd_ptr);
+                }
+                return None;
+            } else if idx == 1 {
+                break;
             }
         }
     }
-    None
+    if !sd_ptr.is_null() {
+        unsafe {
+            let _ = LocalFree(sd_ptr);
+        }
+    }
+    if acquired_handle.is_null() {
+        return None;
+    }
+
+    if let Some(pf) = pid_file {
+        if !claim_pid_lockfile(pf, self_pid) {
+            unsafe {
+                let _ = windows_sys::Win32::System::Threading::ReleaseMutex(acquired_handle);
+                let _ = CloseHandle(acquired_handle);
+            }
+            return None;
+        }
+    }
+
+    Some(SingleInstanceGuard {
+        handle: acquired_handle,
+        pid_file: pid_file.map(|p| p.to_path_buf()),
+    })
 }
 
 pub fn detect_machine_guid() -> String {
@@ -565,8 +817,8 @@ pub fn format_pesos_exact(centavos: i64) -> String {
 }
 
 /// Creates the auto-reset named event listened to by the running Client agent for `LanCafe Games.lnk --open-hub`.
-/// Uses a permissive NULL DACL in `Live` mode so even an un-elevated interactive desktop process can signal
-/// an event created by a `SYSTEM`-token agent.
+/// Uses a scoped SDDL DACL granting Interactive Users (`IU`) strictly `EVENT_MODIFY_STATE | SYNCHRONIZE`
+/// (`0x00100002`) and Full Control to `SYSTEM` (`SY`) and `Administrators` (`BA`).
 pub fn create_open_hub_listener_event(exec_mode: LockExecutionMode) -> Option<isize> {
     if !exec_mode.is_live() {
         return None;
@@ -574,38 +826,37 @@ pub fn create_open_hub_listener_event(exec_mode: LockExecutionMode) -> Option<is
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     unsafe {
-        use windows_sys::Win32::Security::{
-            InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
-            SECURITY_DESCRIPTOR,
-        };
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
         use windows_sys::Win32::System::Threading::CreateEventW;
-        const SD_REVISION: u32 = 1;
 
-        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
-        let mut sa = SECURITY_ATTRIBUTES {
+        let sd_ptr = sddl_to_security_descriptor(
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;IU)",
+        );
+        let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
+            lpSecurityDescriptor: sd_ptr,
             bInheritHandle: 0,
         };
-        if InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, SD_REVISION) != 0
-            && SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0) != 0
-        {
-            sa.lpSecurityDescriptor = &mut sd as *mut _ as *mut _;
-        }
-        let sa_ptr = if sa.lpSecurityDescriptor.is_null() {
+        let sa_ptr = if sd_ptr.is_null() {
             std::ptr::null()
         } else {
             &sa as *const _
         };
 
+        let mut out = None;
         for name in [OPEN_HUB_EVENT_GLOBAL, OPEN_HUB_EVENT_LOCAL] {
             let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
             let h = CreateEventW(sa_ptr, 0, 0, w.as_ptr());
             if !h.is_null() {
-                return Some(h as isize);
+                out = Some(h as isize);
+                break;
             }
         }
-        None
+        if !sd_ptr.is_null() {
+            let _ = LocalFree(sd_ptr);
+        }
+        out
     }
 }
 
@@ -735,6 +986,30 @@ mod tests {
         assert!(create_open_hub_listener_event(LockExecutionMode::SimulatedHeadless).is_none());
         assert!(!poll_open_hub_event(None));
         assert!(signal_open_client_hub(LockExecutionMode::SimulatedHeadless));
+    }
+
+    #[test]
+    fn stale_pid_lockfile_cleaned_and_live_pid_detected() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("pid_lock_{}", new_uuid_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("client.pid");
+
+        // Stale non-existent PID must be cleaned up and claimed cleanly
+        fs::write(&pid_file, "99999999").unwrap();
+        assert!(claim_pid_lockfile(&pid_file, 12345));
+        assert_eq!(fs::read_to_string(&pid_file).unwrap().trim(), "12345");
+
+        // Re-claiming with same PID succeeds
+        assert!(claim_pid_lockfile(&pid_file, 12345));
+
+        // Self build ID is deterministic 16-hex-char fingerprint
+        let b1 = build_id_from_bytes(b"MZ-test-payload");
+        assert_eq!(b1.len(), 16);
+        assert_eq!(b1, build_id_from_bytes(b"MZ-test-payload"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -8,7 +8,7 @@ tags:
 aliases:
   - Architecture
   - Tech Stack
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -65,6 +65,16 @@ During development & automated tests (`--data-dir` / `LANCAFE_DEV_SAFE=1`), runt
 1. **Multi-Hive `HKEY_USERS\<User-SID>` Registry Resolution:** `WinRegBackend` resolves `HKLM` (64-bit & 32-bit views), `HKEY_CURRENT_USER`, the active console user's SID via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`, and every loaded interactive `HKEY_USERS\S-1-5-21-*` hive (excluding `_Classes`) so a `SYSTEM`-token agent never misses the logged-in user's `HKCU` restrictions.
 2. **Interactive User-Token Process Launching:** Catalog game/app launches and Explorer restarts triggered by the `SYSTEM`-token `--client-agent` use `WTSQueryUserToken` → `DuplicateTokenEx` → `CreateEnvironmentBlock` → `CreateProcessAsUserW` so games, browsers, and Explorer always run as the logged-in desktop user (never `SYSTEM`).
 3. **`--open-hub` Named Event IPC (`Global\LanCafeShowHubEvent`):** Launching the safe Client Desktop shortcut `LanCafe Games.lnk` (`"<InstallDir>\lancafe.exe" --open-hub`) signals a Win32 Named Event (`Global\LanCafeShowHubEvent` with `Local\` fallback) and exits `0` immediately — focusing the running Client Hub without duplicating the client process or requiring admin prompts.
+
+## v1.4.1 Stability & Single-Instance Fixes
+
+1. **Duplicate Client Instances & Dual Tray Icons Root Cause (`src/config.rs:407–424`, `src/service/installer.rs:384–413`):**
+   - `LanCafeClientSvc` (`SYSTEM`) and `\LanCafe\LanCafeClient` (elevated interactive user) both launched `--client-agent` at logon.
+   - `acquire_client_single_instance` called `CreateMutexW(NULL, 1, "Global\\LanCafeClientInstance")` without a shared DACL; the second instance received `NULL` + `ERROR_ACCESS_DENIED (5)` and silently fell through to `Local\LanCafeClientInstance`, spawning a second complete Client with a second tray icon, competing keyboard hooks, and competing lock overlays.
+   - **Planned Fix:** Create `Global\LanCafeClientInstance` with an explicit SDDL DACL (`SY`/`BA`/`IU`), treat **both** `ERROR_ALREADY_EXISTS` and `ERROR_ACCESS_DENIED` as "already running" (signaling `--open-hub` to focus the existing instance and exiting `0`), add `<InstallDir>\data\client.pid` stale-PID verification (`OpenProcess` + `lancafe.exe` image check), remove the redundant Client `ONLOGON` Scheduled Task (`LanCafeClientSvc` becomes sole Client supervisor), and invoke `Shell_NotifyIconW(NIM_DELETE)` before any restart/exit.
+2. **Client Boot Hang / `"Not Responding"` Root Cause (`src/ui_client/mod.rs:84–99`, `src/ui_client/lock_overlay.rs:384, 466`, `src/security/policies.rs:236–345`):**
+   - `run_client_ui` synchronously executed `apply_lockdown_policies` and `refresh_explorer_shell(..., true)` (3× `SendMessageTimeoutW(HWND_BROADCAST, ..., 1000)` + killing `explorer.exe` + `1500ms` sleep) before any message loop existed, installed `WH_KEYBOARD_LL` before entering `GetMessageW`, and re-ran `refresh_explorer_shell` synchronously inside `WM_TIMER` on the UI thread (causing a classic cross-process `HWND_BROADCAST` deadlock when 2 instances ran on boot).
+   - **Planned Fix:** Move all policy writes and `refresh_explorer_shell` calls onto a dedicated background worker thread with bounded `300ms` `SendMessageTimeoutW` timeouts (`SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG`), install `WH_KEYBOARD_LL` immediately before `GetMessageW`, and skip restarting `explorer.exe` on cold boot when `NoDrives`/`NoViewOnDrive` already matches the active policy.
 
 ## Single-Instance & Hardware Identity Architecture
 

@@ -356,7 +356,33 @@ fn render_table_view(
                             }
                             ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
                             if let Some(ref upd) = st.update_status {
-                                ui.colored_label(p.open_time, upd);
+                                if st.update_failed {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(p.offline, upd);
+                                        if st.connected
+                                            && ui
+                                                .small_button("Retry")
+                                                .on_hover_text("Retry pushing the update binary to this Client")
+                                                .clicked()
+                                        {
+                                            let path_opt = app
+                                                .server
+                                                .state
+                                                .lock()
+                                                .last_push_exe_path
+                                                .clone()
+                                                .or_else(|| std::env::current_exe().ok());
+                                            if let Some(exe) = path_opt {
+                                                match app.server.push_update_binary(&exe, Some(st.id.clone())) {
+                                                    Ok(_) => app.toast_info = Some(format!("Retrying update on {}...", st.display_name)),
+                                                    Err(e) => app.toast_error = Some(e.to_string()),
+                                                }
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    ui.colored_label(p.open_time, upd);
+                                }
                             } else if !st.client_version.is_empty() {
                                 let outdated = st.connected && st.client_version != APP_VERSION;
                                 if outdated {
@@ -506,19 +532,20 @@ fn render_cards_view(
                     } else {
                         "UPD".into()
                     };
+                    let upd_col = if st.update_failed { p.offline } else { p.open_time };
                     let upd_w = (upd_txt.len() as f32 * 6.0 + 10.0).clamp(36.0, 84.0);
                     let upd_rect = egui::Rect::from_min_size(
                         egui::pos2(name_right - upd_w, rect.min.y + 13.0),
                         Vec2::new(upd_w, 20.0),
                     );
-                    painter.rect_filled(upd_rect, 10.0, p.open_time.linear_multiply(0.22));
-                    painter.rect_stroke(upd_rect, 10.0, Stroke::new(1.0_f32, p.open_time.linear_multiply(0.8)));
+                    painter.rect_filled(upd_rect, 10.0, upd_col.linear_multiply(0.22));
+                    painter.rect_stroke(upd_rect, 10.0, Stroke::new(1.0_f32, upd_col.linear_multiply(0.8)));
                     painter.text(
                         upd_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         upd_txt,
                         egui::FontId::proportional(9.5),
-                        p.open_time,
+                        upd_col,
                     );
                     name_right = upd_rect.min.x - 6.0;
                 }

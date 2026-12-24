@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.4
+status: phase-2-v1.4.1
 updated: 2026-12-24
 ---
 
@@ -99,6 +99,16 @@ Based on real Windows VM testing of `v1.3.0`, `v1.4.0` ships one critical root-c
 2. **Polished `LanCafe Client Hub` + `LanCafe Games` Shortcut + `Desktop-Only Mode` Session Widget:** Pure Win32 GDI dark-themed Client Hub (`0.00% GPU`) matching the Server Console aesthetic (game grid with native `.exe` icons, account controls, promo/voucher redemption, Cashier chat, close-to-tray), single safe `LanCafe Games.lnk` Desktop shortcut (`--open-hub`), and non-topmost `HWND_BOTTOM` desktop-level session widget option. See [[UI & UX Specification]].
 3. **Custom Promo & Event Redeemable Codes (e.g., `CHRISTMAS2026`, `WEEKEND50`):** Extends Vouchers with custom case-insensitive promo codes supporting bonus minutes or peso credits, `members_only` (default ON), total & per-member caps, optional expiration, and non-cash `₱0` promotional accounting so Shift Z-Reading cash-in-drawer stays exact. See [[Billing & Session Engine]] and [[Database Schema]].
 
+## v1.4.1 Stability & Security Hardening
+
+Based on real Windows 10/11 VM testing of `v1.4.0`, `v1.4.1` ships four critical runtime/installer bug fixes plus an 8-item pre-release security & reliability audit gate:
+
+1. **Duplicate Client Instances & Dual Tray Icons Fixed (Bug #4):** Fixes `acquire_client_single_instance` ignoring `ERROR_ACCESS_DENIED (5)` on `Global\LanCafeClientInstance` (which caused fallback to `Local\...` when `LanCafeClientSvc` and `\LanCafe\LanCafeClient` raced at logon), adds explicit SDDL DACL + `<InstallDir>\data\client.pid` stale-PID lockfile, removes the redundant Client `ONLOGON` Scheduled Task (`LanCafeClientSvc` becomes sole Client launcher), and cleans up tray icons cleanly on exit. See [[Tech Stack & System Architecture]].
+2. **Client Boot Hang / `"Not Responding"` Fixed (Bug #1):** Moves all policy writes and `refresh_explorer_shell` calls off the Win32 UI / `WH_KEYBOARD_LL` thread onto a dedicated background worker with bounded `300ms` timeouts (`SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG`), installs `WH_KEYBOARD_LL` immediately before `GetMessageW`, and skips killing `explorer.exe` on cold boot when `NoDrives`/`NoViewOnDrive` already matches. See [[Tech Stack & System Architecture]].
+3. **Push-Update Handshake & State Reconciliation Fixed (Bug #2):** Clears/reconciles `StationRuntime.update_status` immediately when a restarted Client (automatic or manual) reconnects reporting its real `client_version`, `build_id` (binary SHA-256 prefix), and `update_state`; fixes mutex release / locked `.old.<ts>` rotation / tray `NIM_DELETE` before restart; and adds a `60s` timeout + `[Retry]` fallback on the Server. See [[Network Protocol & LAN Discovery]].
+4. **Upgrade / Repair Installer Flow Fixed (Bug #3):** Detects existing `v1.3.0` / `v1.4.0` installations when launched from outside `InstallLocation` (e.g., `Downloads`), presents an explicit **Update / Repair / Change Role / Uninstall** flow, stops `LanCafeClientSvc` and running `lancafe.exe` processes cleanly before replacing files, preserves `data/` on Update/Repair, and refreshes role-based shortcuts (`LanCafe Server.lnk` / `LanCafe Games.lnk`). See [[Installer, Deployment & Operations]].
+5. **Pre-Release Bug & Vulnerability Audit Gate:** Locks `<InstallDir>\data\` NTFS ACLs to `SYSTEM` + `Administrators` only (removing `BUILTIN\Users` Modify), scopes `Global\LanCafeShowHubEvent` SDDL, hardens quoted Windows Service `ImagePath` + `install_dir` shell-metacharacter validation, requires explicit Admin password on fresh installs (removing `"admin123"` pre-fill), validates PE `x86_64` headers + canonical path on LAN updates, and runs `CloseAllApps` asynchronously with the active allowlist. See [[Windows 10 & 11 Lockdown & Security]].
+
 ## Phase Roadmap
 
 - [x] **Phase 1:** Obsidian architecture vault (`docs/`)
@@ -107,3 +117,4 @@ Based on real Windows VM testing of `v1.3.0`, `v1.4.0` ships one critical root-c
 - [x] **Phase 2 (v1.2):** Structured dashboard alignment, on-demand Live Screen View (`Cards` / `Table` / `Live Screens` + 720p focus), embedded `requireAdministrator` manifest & icon, Client tray/`Ctrl+Alt+T` pill recovery, and Windows Device Name sync
 - [x] **Phase 2 (v1.3):** Eliminated `"Restrictions"` modal, unconditional Maintenance Mode unlock, bottom-right time-only timer pill + auto-fading toast with optional audio chime, `RunLevel Highest` auto-start + fixed `SYSTEM` token supervisor, canonical `<InstallDir>\data`, 1-click LAN updater, protected uninstaller, Idle Auto-Shutdown 20s countdown, version badges, maintenance banners, and remote station rename — see [[Testing Strategy & Dev Safety]]
 - [x] **Phase 2 (v1.4):** Multi-hive `HKEY_USERS\<User-SID>` Maintenance Mode fix + unified atomic guard + user-token launcher, `LanCafe Client Hub` + `LanCafe Games.lnk` (`--open-hub`) + `Desktop-Only Mode` session widget (`HWND_BOTTOM`), and Custom Promo & Event Redeemable Codes (`CHRISTMAS2026`)
+- [x] **Phase 2 (v1.4.1):** Async non-blocking Client startup, single-instance SDDL mutex + PID lockfile + single `LanCafeClientSvc` launcher, push-update `build_id` reconciliation + 60s timeout/retry, Upgrade/Repair Installer wizard, and pre-release security hardening

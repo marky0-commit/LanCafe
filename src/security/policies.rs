@@ -3,9 +3,79 @@ use crate::security::backup::PolicyBackupSnapshot;
 use crate::security::os_detect::WindowsTier;
 use crate::security::{
     LockExecutionMode, RegRoot, RegValue, RegistryBackend, SecurityAction, SecurityJournal,
+    WinRegBackend,
 };
+use crossbeam_channel::{unbounded, Sender};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Asynchronous policy & shell refresh tasks executed OFF the Win32 UI / `WH_KEYBOARD_LL` thread
+/// so cold boot, policy updates, and Maintenance Mode toggles never freeze the Client UI ("Not Responding").
+pub enum PolicyWorkItem {
+    Apply {
+        backup_path: PathBuf,
+        cfg: RestrictionConfig,
+        tier: WindowsTier,
+        /// Only restarts `explorer.exe` when `NoDrives` actually differs from the currently active registry value.
+        restart_explorer_if_mask_changed: bool,
+        journal: SecurityJournal,
+    },
+    LiftAll {
+        journal: SecurityJournal,
+    },
+}
+
+/// Spawns a single serialized background worker for registry writes + bounded Explorer notifications.
+pub fn spawn_policy_worker(exec_mode: LockExecutionMode) -> Sender<PolicyWorkItem> {
+    let (tx, rx) = unbounded::<PolicyWorkItem>();
+    let _ = std::thread::Builder::new()
+        .name("lancafe-policy-worker".into())
+        .spawn(move || {
+            let backend = WinRegBackend;
+            while let Ok(item) = rx.recv() {
+                if !exec_mode.is_live() {
+                    continue;
+                }
+                match item {
+                    PolicyWorkItem::Apply {
+                        backup_path,
+                        cfg,
+                        tier,
+                        restart_explorer_if_mask_changed,
+                        journal,
+                    } => {
+                        let prev_mask = match backend.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives") {
+                            Some(RegValue::Dword(v)) => v,
+                            _ => 0,
+                        };
+                        let _ = apply_lockdown_policies(
+                            &backend,
+                            Some(&backup_path),
+                            cfg,
+                            tier,
+                            &journal,
+                        );
+                        let new_mask = cfg.effective_drives_mask();
+                        let should_restart_explorer =
+                            restart_explorer_if_mask_changed && prev_mask != new_mask;
+                        refresh_explorer_shell(exec_mode, should_restart_explorer, &journal);
+                    }
+                    PolicyWorkItem::LiftAll { journal } => {
+                        let had_hidden_drives = matches!(
+                            backend.get_value(RegRoot::Hkcu, POL_EXPLORER, "NoDrives"),
+                            Some(RegValue::Dword(v)) if v > 0
+                        ) || matches!(
+                            backend.get_value(RegRoot::Hklm, POL_EXPLORER, "NoDrives"),
+                            Some(RegValue::Dword(v)) if v > 0
+                        );
+                        let _ = lift_all_lockdown_policies(&backend, &journal);
+                        refresh_explorer_shell(exec_mode, had_hidden_drives, &journal);
+                    }
+                }
+            }
+        });
+    tx
+}
 
 pub const POL_SYSTEM: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
 pub const POL_EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -240,7 +310,8 @@ pub fn refresh_explorer_shell(
             SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_DRIVEADD, SHCNF_IDLIST, SHCNF_PATHW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_NOTIMEOUTIFNOTHUNG,
+            WM_SETTINGCHANGE,
         };
 
         for topic in ["Policy", "Environment", "ShellState"] {
@@ -251,8 +322,8 @@ pub fn refresh_explorer_shell(
                 WM_SETTINGCHANGE,
                 0,
                 w.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                1000,
+                SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+                300,
                 &mut result,
             );
         }
