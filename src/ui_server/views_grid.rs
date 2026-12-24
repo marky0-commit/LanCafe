@@ -652,6 +652,23 @@ fn render_cards_view(
                     );
                     name_right = lrect.min.x - 6.0;
                 }
+                if st.hardware_tamper_alert.is_some() {
+                    let hw_w = 34.0;
+                    let hw_rect = egui::Rect::from_min_size(
+                        egui::pos2(name_right - hw_w, rect.min.y + 13.0),
+                        Vec2::new(hw_w, 20.0),
+                    );
+                    painter.rect_filled(hw_rect, 10.0, p.offline.linear_multiply(0.28));
+                    painter.rect_stroke(hw_rect, 10.0, Stroke::new(1.0_f32, p.offline));
+                    painter.text(
+                        hw_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "HW!",
+                        egui::FontId::proportional(9.5),
+                        p.offline,
+                    );
+                    name_right = hw_rect.min.x - 6.0;
+                }
                 if st.unread_chat > 0 {
                     let msg_txt = format!("MSG {}", st.unread_chat);
                     let msg_w = (msg_txt.len() as f32 * 6.0 + 10.0).clamp(38.0, 58.0);
@@ -1060,6 +1077,28 @@ fn render_station_context_menu(
         app.focus_live_station_id = Some(st.id.clone());
         ui.close_menu();
     }
+    if st.connected && ui.button("Task Manager (Running Apps)...").clicked() {
+        app.selected_terminal_id = Some(st.id.clone());
+        app.task_mgr_terminal_id = Some(st.id.clone());
+        app.task_mgr_last_poll_mono_ms = 0;
+        app.server.request_process_list(&st.id);
+        ui.close_menu();
+    }
+    if ui
+        .button(if st.hardware_tamper_alert.is_some() {
+            "▲ PC Specs & Info (HW Alert!)..."
+        } else {
+            "PC Specs & Info..."
+        })
+        .clicked()
+    {
+        app.selected_terminal_id = Some(st.id.clone());
+        app.pc_specs_terminal_id = Some(st.id.clone());
+        if st.connected {
+            app.server.request_system_specs(&st.id);
+        }
+        ui.close_menu();
+    }
     if st.connected && ui.button("Network IP / DNS Settings...").clicked() {
         app.net_cfg_terminal_id = Some(st.id.clone());
         app.net_cfg_loaded_from_client = false;
@@ -1171,9 +1210,9 @@ fn render_live_screens_view(
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let gap = 12.0;
         let avail = ui.available_width().max(260.0);
-        let cols = (((avail + gap) / (320.0 + gap)).floor() as usize).max(1);
-        let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(240.0);
-        let thumb_w = (card_w - 16.0).max(160.0);
+        let cols = (((avail + gap) / (300.0 + gap)).floor() as usize).max(1);
+        let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(230.0);
+        let thumb_w = (card_w - 18.0).max(160.0);
         let thumb_h = (thumb_w * 9.0 / 16.0).round();
 
         egui::Grid::new("stations_live_grid").spacing([gap, gap]).show(ui, |ui| {
@@ -1192,79 +1231,83 @@ fn render_live_screens_view(
                     .rounding(8.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.set_min_width(thumb_w);
-                        ui.set_max_width(thumb_w);
+                        // Explicit ui.vertical so header ALWAYS stacks cleanly ABOVE the 16:9 thumbnail!
+                        ui.vertical(|ui| {
+                            ui.set_min_width(thumb_w);
+                            ui.set_max_width(thumb_w);
 
-                        // Top header bar
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(truncate_chars(&st.display_name, 18))
-                                    .strong()
-                                    .size(13.0)
-                                    .color(p.text_primary),
-                            );
-                            ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let meta = if let Some(sess) = &st.session {
-                                    if sess.mode == "open_time" {
-                                        format!("{} • {}", sess.display_label, format_duration_hms(sess.elapsed_seconds))
-                                    } else {
-                                        format!("{} • {}", sess.display_label, format_duration_hms(sess.remaining_seconds()))
-                                    }
-                                } else {
-                                    "Idle".into()
-                                };
-                                ui.label(RichText::new(meta).monospace().size(11.0).color(p.text_muted));
-                            });
-                        });
-                        ui.add_space(6.0);
-
-                        // 16:9 Live Thumbnail Viewport
-                        let (vp_rect, vp_resp) =
-                            ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
-                        ui.painter().rect_filled(vp_rect, 6.0, Color32::from_rgb(0x0B, 0x0F, 0x15));
-
-                        if st.connected {
-                            if let Some((tex_id, fw, fh, _ts)) = app.get_or_update_live_texture(&ctx, &st.id) {
-                                let fit_scale = (vp_rect.width() / fw as f32)
-                                    .min(vp_rect.height() / fh as f32);
-                                let draw_sz = Vec2::new(fw as f32 * fit_scale, fh as f32 * fit_scale);
-                                let draw_rect = egui::Rect::from_center_size(vp_rect.center(), draw_sz);
-                                ui.painter().image(
-                                    tex_id,
-                                    draw_rect,
-                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                    Color32::WHITE,
+                            // Top header bar
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(truncate_chars(&st.display_name, 16))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(p.text_primary),
                                 );
+                                ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let meta = if let Some(sess) = &st.session {
+                                        if sess.mode == "open_time" {
+                                            format!("{} • {}", sess.display_label, format_duration_hms(sess.elapsed_seconds))
+                                        } else {
+                                            format!("{} • {}", sess.display_label, format_duration_hms(sess.remaining_seconds()))
+                                        }
+                                    } else {
+                                        "Idle".into()
+                                    };
+                                    ui.label(RichText::new(meta).monospace().size(11.0).color(p.text_muted));
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            // 16:9 Live Thumbnail Viewport
+                            let (vp_rect, vp_resp) =
+                                ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
+                            ui.painter().rect_filled(vp_rect, 6.0, Color32::from_rgb(0x0B, 0x0F, 0x15));
+
+                            if st.connected {
+                                if let Some((tex_id, fw, fh, _ts)) = app.get_or_update_live_texture(&ctx, &st.id) {
+                                    let fit_scale = (vp_rect.width() / fw as f32)
+                                        .min(vp_rect.height() / fh as f32);
+                                    let draw_sz = Vec2::new(fw as f32 * fit_scale, fh as f32 * fit_scale);
+                                    let draw_rect = egui::Rect::from_center_size(vp_rect.center(), draw_sz);
+                                    ui.painter().image(
+                                        tex_id,
+                                        draw_rect,
+                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        vp_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Waiting for first frame...",
+                                        egui::FontId::proportional(12.5),
+                                        p.text_muted,
+                                    );
+                                }
                             } else {
                                 ui.painter().text(
                                     vp_rect.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    "Waiting for first frame...",
-                                    egui::FontId::proportional(12.5),
-                                    p.text_muted,
+                                    "Offline",
+                                    egui::FontId::proportional(13.0),
+                                    p.offline,
                                 );
                             }
-                        } else {
-                            ui.painter().text(
-                                vp_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Offline",
-                                egui::FontId::proportional(13.0),
-                                p.offline,
-                            );
-                        }
 
-                        ui.painter().rect_stroke(vp_rect, 6.0, Stroke::new(1.0_f32, p.border));
+                            ui.painter().rect_stroke(vp_rect, 6.0, Stroke::new(1.0_f32, p.border));
 
-                        if vp_resp
-                            .on_hover_text("Click to open sharp 1280×720 Live Screen View (4–5 FPS)")
-                            .clicked()
-                            && st.connected
-                        {
-                            app.selected_terminal_id = Some(st.id.clone());
-                            app.focus_live_station_id = Some(st.id.clone());
-                        }
+                            let vp_resp = vp_resp
+                                .on_hover_text("Click to open sharp 1280×720 Live Screen View (4–5 FPS) • Right-click for quick actions");
+                            if vp_resp.clicked() && st.connected {
+                                app.selected_terminal_id = Some(st.id.clone());
+                                app.focus_live_station_id = Some(st.id.clone());
+                            }
+                            vp_resp.context_menu(|ui| {
+                                render_station_context_menu(app, ui, st);
+                            });
+                        });
                     });
 
                 if frame_resp.response.clicked() {

@@ -111,6 +111,9 @@ Comprehensive code audit prior to `v1.4.1` identified **8 High/Critical release-
 - **3-Step NTFS `data\` Hardening & Self-Heal (`harden_and_heal_data_dir_acls` in `src/config.rs`):**
   - Replaced `icacls <data> /inheritance:r ...:(OI)(CI)F /T` (which emptied existing file DACLs on Windows) with: (1) `takeown /F <data> /A /R /D Y`, (2) `icacls <data> /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /Q` (folder only — no `/T`), and (3) `icacls <data>\* /reset /T /C /Q` (propagates inherited `(I)(F)` cleanly to all existing files/subfolders while blocking `BUILTIN\Users`).
   - Runs automatically in `detect_existing_installation`, before/after `perform_windows_install`, and on `LanCafeServer.exe` DB-open retry.
+- **v1.8.0-beta Cafe App Blacklist, Process Kill Guard & Anti-Theft Hardware Baseline (`src/security/watchdog.rs`, `src/service/sys_inspect.rs`):**
+  - Silent `300ms` watchdog terminates custom cafe-blacklisted `.exe` apps (e.g., cheats, torrent clients, remote desktop tools) without Explorer popups while automatically pausing in Maintenance Mode and refusing to block/kill critical Windows kernel/session or LanCafe core processes.
+  - Per-terminal hardware baseline (`hw_baseline_<terminal_id>` in SQLite `settings`) compares RAM size, GPU model, and fixed drive letters on connect and fires an audited `HARDWARE_TAMPER_ALERT` + red `HW!` card pill if hardware disappears.
 
 ## Related Notes
 

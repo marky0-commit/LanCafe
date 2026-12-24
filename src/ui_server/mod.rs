@@ -156,6 +156,14 @@ pub struct ServerConsoleApp {
     pub new_app_name: String,
     pub new_app_cat: String,
     pub new_app_path: String,
+    pub apps_subtab: u8, // 0=Catalog & Web, 1=Installed Inventory, 2=Blocked Apps
+    pub new_blocked_exe: String,
+    pub apps_inventory_search: String,
+    pub task_mgr_terminal_id: Option<String>,
+    pub task_mgr_user_apps_only: bool,
+    pub task_mgr_search: String,
+    pub task_mgr_last_poll_mono_ms: u64,
+    pub pc_specs_terminal_id: Option<String>,
     pub shift_float_pesos: i64,
     pub shift_counted_pesos: i64,
     pub settings_draft: GlobalPolicies,
@@ -260,6 +268,14 @@ impl ServerConsoleApp {
             new_app_name: String::new(),
             new_app_cat: "Game".to_string(),
             new_app_path: String::new(),
+            apps_subtab: 0,
+            new_blocked_exe: String::new(),
+            apps_inventory_search: String::new(),
+            task_mgr_terminal_id: None,
+            task_mgr_user_apps_only: true,
+            task_mgr_search: String::new(),
+            task_mgr_last_poll_mono_ms: 0,
+            pc_specs_terminal_id: None,
             shift_float_pesos: 500,
             shift_counted_pesos: 500,
             settings_draft: pol,
@@ -532,6 +548,15 @@ impl ServerConsoleApp {
         apply_theme(ctx, self.theme);
         apply_text_size(ctx, self.text_size);
         self.sync_live_stream_subscriptions(ctx);
+        // On-demand Remote Task Manager polling (2.5s interval ONLY while modal is open — 0% idle overhead!)
+        if let Some(ref tm_tid) = self.task_mgr_terminal_id {
+            let now_m = monotonic_ms();
+            if now_m.saturating_sub(self.task_mgr_last_poll_mono_ms) >= 2500 {
+                self.task_mgr_last_poll_mono_ms = now_m;
+                self.server.request_process_list(tm_tid);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         let p = self.theme.palette();
 
         // Auto-pop Big Checkout Alert + chime whenever a Client ends Open Time (online or offline-reconciled!)
@@ -920,6 +945,10 @@ impl ServerConsoleApp {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 if self.drag_source_terminal_id.is_some() {
                     self.drag_source_terminal_id = None;
+                } else if self.task_mgr_terminal_id.is_some() {
+                    self.task_mgr_terminal_id = None;
+                } else if self.pc_specs_terminal_id.is_some() {
+                    self.pc_specs_terminal_id = None;
                 } else if self.prepaid_refund_modal.is_some() {
                     self.prepaid_refund_modal = None;
                 } else if self.drop_action_popup.is_some() {
@@ -947,6 +976,8 @@ impl ServerConsoleApp {
                 }
             } else if self.active_tab == ServerTab::Stations
                 && self.active_checkout.is_none()
+                && self.task_mgr_terminal_id.is_none()
+                && self.pc_specs_terminal_id.is_none()
                 && self.prepaid_refund_modal.is_none()
                 && self.confirm_end_station.is_none()
                 && self.drop_action_popup.is_none()
@@ -1182,6 +1213,11 @@ mod tests {
                     update_failed: false,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: None,
+                    hardware_tamper_alert: None,
+                    process_list: Vec::new(),
+                    process_list_utc_ms: 0,
                     session: Some(ActiveSessionView {
                         id: "sess-1".into(),
                         mode: "prepaid".into(),
@@ -1500,6 +1536,15 @@ mod tests {
                     update_failed: false,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: Some(crate::service::sys_inspect::collect_system_specs(
+                        crate::security::LockExecutionMode::SimulatedHeadless,
+                    )),
+                    hardware_tamper_alert: None,
+                    process_list: crate::service::sys_inspect::collect_running_processes(
+                        crate::security::LockExecutionMode::SimulatedHeadless,
+                    ),
+                    process_list_utc_ms: now_utc_ms(),
                     session: None,
                 },
             );
@@ -1527,6 +1572,11 @@ mod tests {
                     update_failed: false,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: None,
+                    hardware_tamper_alert: None,
+                    process_list: Vec::new(),
+                    process_list_utc_ms: 0,
                     session: Some(ActiveSessionView {
                         id: "sess-pc2".into(),
                         mode: "prepaid".into(),
@@ -1570,6 +1620,11 @@ mod tests {
                     update_failed: false,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: None,
+                    hardware_tamper_alert: None,
+                    process_list: Vec::new(),
+                    process_list_utc_ms: 0,
                     session: Some(ActiveSessionView {
                         id: "sess-pc3".into(),
                         mode: "prepaid".into(),
@@ -1613,6 +1668,11 @@ mod tests {
                     update_failed: false,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: None,
+                    hardware_tamper_alert: None,
+                    process_list: Vec::new(),
+                    process_list_utc_ms: 0,
                     session: Some(ActiveSessionView {
                         id: "sess-pc4".into(),
                         mode: "prepaid".into(),
@@ -1659,27 +1719,27 @@ mod tests {
         }
         let mut tex_store: HashMap<egui::TextureId, (usize, usize, Vec<[u8; 4]>)> = HashMap::new();
 
-        let scenarios: Vec<(&str, ServerTab, u8, u8, Option<String>, Option<(String, String)>, bool, f32, f32)> = vec![
-            ("01_stations_idle_1366x768", ServerTab::Stations, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("01b_stations_member_tab_1366x768", ServerTab::Stations, 0, 2, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("02_stations_active_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, false, 1366.0, 768.0),
-            ("02c_refund_modal_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, true, 1366.0, 768.0),
-            ("03_stations_active_1920x1080", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, false, 1920.0, 1080.0),
-            ("04_settings_general_1366x768", ServerTab::Settings, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("07_reports_daily_1366x768", ServerTab::Reports, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("08_shift_1366x768", ServerTab::Shift, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("09_rates_1366x768", ServerTab::Rates, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("10_members_1366x768", ServerTab::Members, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
-            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+        let scenarios: Vec<(&str, ServerTab, u8, u8, StationViewMode, Option<String>, Option<String>, Option<String>, bool, f32, f32)> = vec![
+            ("01_stations_idle_1366x768", ServerTab::Stations, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("02_stations_active_1366x768", ServerTab::Stations, 0, 0, StationViewMode::Cards, Some(pc2.clone()), None, None, false, 1366.0, 768.0),
+            ("02d_live_screens_1366x768", ServerTab::Stations, 0, 0, StationViewMode::LiveScreens, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("04_settings_general_1366x768", ServerTab::Settings, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("07_reports_daily_1366x768", ServerTab::Reports, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("08_shift_1366x768", ServerTab::Shift, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("12_apps_hub_1366x768", ServerTab::AppsCatalog, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, None, false, 1366.0, 768.0),
+            ("13_task_mgr_modal_1366x768", ServerTab::Stations, 0, 0, StationViewMode::Cards, Some(pc1.clone()), Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("14_pc_specs_modal_1366x768", ServerTab::Stations, 0, 0, StationViewMode::Cards, Some(pc1.clone()), None, Some(pc1.clone()), false, 1366.0, 768.0),
         ];
 
-        for (name, tab, sub, insp_mode, sel_id, drop_popup, show_refund, w, h) in scenarios {
+        for (name, tab, sub, insp_mode, vmode, sel_id, tm_id, sp_id, show_refund, w, h) in scenarios {
             app.active_tab = tab;
             app.settings_section = sub;
             app.inspector_mode = insp_mode;
-            app.drop_action_popup = drop_popup;
+            app.view_mode = vmode;
+            app.drop_action_popup = None;
+            app.task_mgr_terminal_id = tm_id;
+            app.pc_specs_terminal_id = sp_id;
             app.prepaid_refund_modal = if show_refund {
                 Some(PrepaidRefundPrompt {
                     terminal_id: pc2.clone(),

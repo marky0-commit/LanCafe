@@ -2,7 +2,9 @@ use crate::billing::{
     member_accrued_deduction_centavos, open_time_session_billable_centavos,
 };
 use crate::config::now_utc_ms;
-use crate::net::protocol::ClientNetworkConfig;
+use crate::net::protocol::{
+    AppCatalogEntry, ClientNetworkConfig, ClientSystemSpecs, RemoteProcessInfo,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +132,11 @@ pub struct StationRuntime {
     pub session: Option<ActiveSessionView>,
     pub idle_shutdown_sent: bool,
     pub net_config: Option<ClientNetworkConfig>,
+    pub discovered_apps: Vec<AppCatalogEntry>,
+    pub system_specs: Option<ClientSystemSpecs>,
+    pub hardware_tamper_alert: Option<String>,
+    pub process_list: Vec<RemoteProcessInfo>,
+    pub process_list_utc_ms: i64,
 }
 
 impl StationRuntime {

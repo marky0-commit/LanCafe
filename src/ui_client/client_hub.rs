@@ -89,7 +89,9 @@ pub fn filter_hub_catalog<'a>(
         .iter()
         .filter(|entry| {
             let cat_ok = category_filter.eq_ignore_ascii_case("All")
-                || entry.category.eq_ignore_ascii_case(category_filter);
+                || entry.category.eq_ignore_ascii_case(category_filter)
+                || (category_filter.eq_ignore_ascii_case("Browser")
+                    && entry.category.eq_ignore_ascii_case("Web"));
             if !cat_ok {
                 return false;
             }

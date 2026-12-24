@@ -2292,10 +2292,116 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn set_app_catalog_enabled(&self, id: i64, enabled: bool) -> AppResult<()> {
+        let conn = self.inner.lock();
+        conn.execute(
+            "UPDATE app_catalog SET enabled = ?1 WHERE id = ?2",
+            &[SqlParam::from(enabled), SqlParam::Int(id)],
+        )?;
+        Ok(())
+    }
+
+    /// Pins (sort_order=1, enabled=true) or Hides (enabled=false) an app by name in `app_catalog`.
+    pub fn upsert_app_catalog_rule(
+        &self,
+        name: &str,
+        category: &str,
+        exe_path: &str,
+        args: &str,
+        enabled: bool,
+        pinned: bool,
+    ) -> AppResult<()> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let sort_order = if pinned { 1 } else { 10 };
+        let conn = self.inner.lock();
+        let existing = conn.query_opt(
+            "SELECT id FROM app_catalog WHERE LOWER(name) = LOWER(?1)",
+            &[SqlParam::from(clean)],
+            |r| r.get_i64(0),
+        )?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE app_catalog SET enabled = ?1, sort_order = ?2 WHERE id = ?3",
+                &[SqlParam::from(enabled), SqlParam::Int(sort_order), SqlParam::Int(id)],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO app_catalog (name, category, exe_path, args, sort_order, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                &[
+                    SqlParam::from(clean),
+                    SqlParam::from(category),
+                    SqlParam::from(exe_path.trim()),
+                    SqlParam::from(args.trim()),
+                    SqlParam::Int(sort_order),
+                    SqlParam::from(enabled),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn delete_app_catalog_entry(&self, id: i64) -> AppResult<()> {
         let conn = self.inner.lock();
         conn.execute("DELETE FROM app_catalog WHERE id = ?1", &[SqlParam::Int(id)])?;
         Ok(())
+    }
+
+    // --- Cafe-Wide Blocked Apps Blacklist (v1.8.0, stored in `settings` with zero schema migration) ---
+    pub fn list_blocked_apps(&self) -> Vec<String> {
+        let csv = self.get_setting("blocked_apps_csv", "");
+        crate::security::watchdog::parse_blocked_apps_csv(&csv)
+    }
+
+    pub fn save_blocked_apps(&self, list: &[String]) -> AppResult<()> {
+        let csv = list.join(",");
+        self.set_setting("blocked_apps_csv", &csv)
+    }
+
+    pub fn add_blocked_app(&self, raw_exe: &str) -> AppResult<Vec<String>> {
+        let norm = crate::security::watchdog::normalize_blocked_exe_name(raw_exe)
+            .ok_or_else(|| AppError::Billing("Invalid or protected system executable name".into()))?;
+        let mut list = self.list_blocked_apps();
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+            list.push(norm.clone());
+            self.save_blocked_apps(&list)?;
+            let _ = self.log_audit(
+                None,
+                None,
+                "APP_BLOCKED",
+                &serde_json::json!({ "exe": norm }).to_string(),
+            );
+        }
+        Ok(list)
+    }
+
+    pub fn remove_blocked_app(&self, exe: &str) -> AppResult<Vec<String>> {
+        let mut list = self.list_blocked_apps();
+        list.retain(|x| !x.eq_ignore_ascii_case(exe.trim()));
+        self.save_blocked_apps(&list)?;
+        Ok(list)
+    }
+
+    // --- Hardware Baseline (Anti-Theft Specs Snapshot per Terminal, stored in `settings`) ---
+    pub fn load_hardware_baseline(&self, terminal_id: &str) -> Option<crate::net::protocol::ClientSystemSpecs> {
+        let key = format!("hw_baseline_{terminal_id}");
+        let raw = self.get_setting(&key, "");
+        if raw.is_empty() {
+            return None;
+        }
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_hardware_baseline(
+        &self,
+        terminal_id: &str,
+        specs: &crate::net::protocol::ClientSystemSpecs,
+    ) -> AppResult<()> {
+        let key = format!("hw_baseline_{terminal_id}");
+        let json = serde_json::to_string(specs).map_err(|e| AppError::Db(e.to_string()))?;
+        self.set_setting(&key, &json)
     }
 
     // --- Chat (#6) ---

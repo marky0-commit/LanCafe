@@ -609,72 +609,407 @@ pub fn render_rates_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let db = app.server.state.lock().db.clone();
-    ui.heading("Client Allowed Apps & Game Launcher Catalog");
-    ui.label(RichText::new("Auto-detected games (Roblox, Steam, Riot, Epic) & Office apps appear in Client Hub automatically. Add custom apps or pin overrides below.").color(p.text_muted));
+    let stations = app.server.list_stations_snapshot();
+    let connected_stations: Vec<_> = stations.iter().filter(|s| s.connected).collect();
+    let target_ids: Vec<String> = if !app.selected_terminal_ids.is_empty() {
+        app.selected_terminal_ids.iter().cloned().collect()
+    } else if let Some(ref sel) = app.selected_terminal_id {
+        vec![sel.clone()]
+    } else {
+        connected_stations.iter().map(|s| s.id.clone()).collect()
+    };
+    let target_label = if !app.selected_terminal_ids.is_empty() {
+        format!("{} Selected PC(s)", app.selected_terminal_ids.len())
+    } else if let Some(ref sel) = app.selected_terminal_id {
+        stations
+            .iter()
+            .find(|s| &s.id == sel)
+            .map(|s| s.display_name.clone())
+            .unwrap_or_else(|| "Selected PC".into())
+    } else {
+        format!("All {} Online PC(s)", connected_stations.len())
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Apps, Games & Blocking Control");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("Remote Launch Target: {target_label}"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        });
+    });
     ui.add_space(6.0);
 
-    tab_card(p).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-            ui.label("Name:");
-            ui.add_sized([140.0, CTRL_H], egui::TextEdit::singleline(&mut app.new_app_name).vertical_align(egui::Align::Center))
-                .on_hover_text("Display name shown inside the Client app launcher");
-            ui.label("Category:");
-            let prev_h = ui.spacing().interact_size.y;
-            ui.spacing_mut().interact_size.y = CTRL_H;
-            egui::ComboBox::from_id_salt("app_cat")
-                .selected_text(&app.new_app_cat)
-                .width(96.0)
-                .show_ui(ui, |ui| {
-                    for c in ["Game", "Office", "Browser", "Tool"] {
-                        ui.selectable_value(&mut app.new_app_cat, c.to_string(), c);
-                    }
-                });
-            ui.spacing_mut().interact_size.y = prev_h;
-            ui.label("EXE Path:");
-            let exe_w = (ui.available_width() - 120.0).clamp(160.0, 360.0);
-            ui.add_sized([exe_w, CTRL_H], egui::TextEdit::singleline(&mut app.new_app_path).vertical_align(egui::Align::Center))
-                .on_hover_text("Full path on the Client PC (works even on hidden D:/E: game drives)");
-            if ui
-                .add(egui::Button::new(RichText::new("+ Add App").strong()).min_size(egui::vec2(0.0, CTRL_H)))
-                .on_hover_text("Save and push immediately to all connected Clients")
-                .clicked()
-            {
-                match db.add_app_catalog_entry(&app.new_app_name, &app.new_app_cat, &app.new_app_path, "") {
-                    Ok(_) => {
-                        app.new_app_name.clear();
-                        app.new_app_path.clear();
-                        app.server.broadcast_policies();
-                        app.toast_info = Some("App added & pushed to Clients.".into());
-                    }
-                    Err(e) => app.toast_error = Some(e.to_string()),
-                }
+    // Subtab switcher: Hub Catalog & Web Shortcuts | Installed Games Inventory | Blocked Apps
+    let blocked_list = db.list_blocked_apps();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+        for (idx, lbl, tip) in [
+            (0u8, "Hub Catalog & Web Shortcuts", "Add custom apps, web tiles, pin/hide overrides, and remote-launch on PCs"),
+            (1u8, "Installed Games Inventory", "Live overview of games & Office apps detected across your LAN PCs"),
+            (2u8, &format!("Blocked Apps ({})", blocked_list.len()), "Cafe-wide app blacklist enforced silently by Client watchdog"),
+        ] {
+            let active = app.apps_subtab == idx;
+            let btn = egui::Button::new(
+                RichText::new(lbl)
+                    .strong()
+                    .color(if active { Color32::WHITE } else { p.text_primary }),
+            )
+            .fill(if active { p.accent } else { p.bg_card })
+            .min_size(egui::vec2(0.0, 32.0));
+            if ui.add(btn).on_hover_text(tip).clicked() {
+                app.apps_subtab = idx;
             }
-        });
+        }
     });
     ui.add_space(10.0);
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for a in db.list_app_catalog(false).unwrap_or_default() {
+    match app.apps_subtab {
+        0 => {
+            // Subtab 0: Hub Catalog, Custom Apps & Quick Web Shortcuts
             tab_card(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                    ui.label(RichText::new(format!("[{}]", a.category)).color(p.accent).strong());
-                    ui.label(RichText::new(&a.name).strong());
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label("Name:");
+                    ui.add_sized([136.0, CTRL_H], egui::TextEdit::singleline(&mut app.new_app_name).hint_text("e.g. YouTube").vertical_align(egui::Align::Center));
+                    ui.label("Category:");
+                    let prev_h = ui.spacing().interact_size.y;
+                    ui.spacing_mut().interact_size.y = CTRL_H;
+                    egui::ComboBox::from_id_salt("app_cat")
+                        .selected_text(&app.new_app_cat)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for c in ["Game", "Office", "Browser", "Web", "Tool"] {
+                                ui.selectable_value(&mut app.new_app_cat, c.to_string(), c);
+                            }
+                        });
+                    ui.spacing_mut().interact_size.y = prev_h;
+                    ui.label("EXE Path / URL:");
+                    let exe_w = (ui.available_width() - 115.0).clamp(160.0, 360.0);
+                    ui.add_sized(
+                        [exe_w, CTRL_H],
+                        egui::TextEdit::singleline(&mut app.new_app_path)
+                            .hint_text(r"D:\Games\...exe or https://...")
+                            .vertical_align(egui::Align::Center),
+                    )
+                    .on_hover_text("Executable path on Client PCs OR a web URL (https://...)");
                     if ui
-                        .add(egui::Button::new("Remove").min_size(egui::vec2(72.0, 26.0)))
-                        .on_hover_text("Delete entry and sync updated catalog to Clients")
+                        .add(
+                            egui::Button::new(RichText::new("+ Add").strong().color(Color32::WHITE))
+                                .fill(p.accent)
+                                .min_size(egui::vec2(76.0, CTRL_H)),
+                        )
                         .clicked()
                     {
-                        let _ = db.delete_app_catalog_entry(a.id);
-                        app.server.broadcast_policies();
+                        if app.new_app_name.trim().is_empty() || app.new_app_path.trim().is_empty() {
+                            app.toast_error = Some("Enter both Name and EXE Path / URL.".into());
+                        } else {
+                            match db.add_app_catalog_entry(&app.new_app_name, &app.new_app_cat, &app.new_app_path, "") {
+                                Ok(_) => {
+                                    app.new_app_name.clear();
+                                    app.new_app_path.clear();
+                                    app.server.broadcast_policies();
+                                    app.toast_info = Some("Added to Client Hub & synced to all PCs.".into());
+                                }
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            }
+                        }
                     }
                 });
-                ui.label(RichText::new(&a.exe_path).size(11.5).color(p.text_muted));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Quick Web Tiles:").size(11.5).color(p.text_muted));
+                    for (wname, wurl) in [
+                        ("YouTube", "https://www.youtube.com"),
+                        ("Facebook", "https://www.facebook.com"),
+                        ("Canva", "https://www.canva.com"),
+                        ("Google Docs", "https://docs.google.com"),
+                    ] {
+                        if ui
+                            .small_button(format!("+ {wname}"))
+                            .on_hover_text(format!("Add {wname} quick-launch web tile to every Client Hub"))
+                            .clicked()
+                        {
+                            let _ = db.upsert_app_catalog_rule(wname, "Web", wurl, "", true, true);
+                            app.server.broadcast_policies();
+                            app.toast_info = Some(format!("Added '{wname}' web tile to Client Hub."));
+                        }
+                    }
+                });
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
+
+            let entries = db.list_app_catalog(false).unwrap_or_default();
+            tab_card(p).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.colored_label(p.text_muted, "No Server catalog entries yet — Clients still auto-detect local games & Office apps automatically.");
+                    } else {
+                        egui::Grid::new("apps_catalog_grid")
+                            .striped(true)
+                            .min_col_width(72.0)
+                            .spacing([14.0, 8.0])
+                            .show(ui, |ui| {
+                                for h in ["Name", "Category", "Status", "Path / URL", "Actions"] {
+                                    ui.label(RichText::new(h).strong().color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for a in entries {
+                                    ui.label(RichText::new(&a.name).strong());
+                                    ui.colored_label(p.accent, &a.category);
+                                    if !a.enabled {
+                                        ui.colored_label(p.offline, "Hidden");
+                                    } else if a.sort_order <= 1 {
+                                        ui.colored_label(p.prepaid, "Pinned");
+                                    } else {
+                                        ui.colored_label(p.text_muted, "Shown");
+                                    }
+                                    ui.label(RichText::new(&a.exe_path).size(11.5).color(p.text_muted));
+                                    ui.horizontal(|ui| {
+                                        let toggle_lbl = if a.enabled { "Hide" } else { "Show" };
+                                        if ui
+                                            .small_button(toggle_lbl)
+                                            .on_hover_text("Show or hide this app across all Client Hubs (hiding also suppresses matching auto-detected apps)")
+                                            .clicked()
+                                        {
+                                            let _ = db.set_app_catalog_enabled(a.id, !a.enabled);
+                                            app.server.broadcast_policies();
+                                        }
+                                        if ui
+                                            .small_button("Launch")
+                                            .on_hover_text(format!("Remotely launch '{}' on {target_label} (great for updating Steam/Riot games!)", a.name))
+                                            .clicked()
+                                        {
+                                            let n = app.server.launch_app_on_stations(&target_ids, &a.exe_path, &a.args);
+                                            app.toast_info = Some(if n > 0 {
+                                                format!("Sent remote launch '{}' to {n} PC(s).", a.name)
+                                            } else {
+                                                "No v1.8+ online PCs matched the launch target.".into()
+                                            });
+                                        }
+                                        if ui.small_button("Remove").clicked() {
+                                            let _ = db.delete_app_catalog_entry(a.id);
+                                            app.server.broadcast_policies();
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+            });
         }
-    });
+        1 => {
+            // Subtab 1: Shop-Wide Live Discovered Games & Office Apps Inventory
+            tab_card(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Aggregated from {} online Client PC(s) — spot missing games, pin favorites, hide bloatware, or remote-launch updaters.",
+                            connected_stations.len()
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_sized(
+                            [190.0, 28.0],
+                            egui::TextEdit::singleline(&mut app.apps_inventory_search)
+                                .hint_text("Filter installed apps..."),
+                        );
+                    });
+                });
+            });
+            ui.add_space(10.0);
+
+            use std::collections::BTreeMap;
+            struct InvRow {
+                name: String,
+                category: String,
+                sample_exe: String,
+                sample_args: String,
+                installed_on: Vec<String>,
+            }
+            let mut by_app: BTreeMap<String, InvRow> = BTreeMap::new();
+            for st in &connected_stations {
+                for a in &st.discovered_apps {
+                    let key = a.name.to_ascii_lowercase();
+                    let entry = by_app.entry(key).or_insert_with(|| InvRow {
+                        name: a.name.clone(),
+                        category: a.category.clone(),
+                        sample_exe: a.exe_path.clone(),
+                        sample_args: a.args.clone(),
+                        installed_on: Vec::new(),
+                    });
+                    if !entry.installed_on.contains(&st.display_name) {
+                        entry.installed_on.push(st.display_name.clone());
+                    }
+                }
+            }
+            let q = app.apps_inventory_search.trim().to_ascii_lowercase();
+            let mut rows: Vec<InvRow> = by_app
+                .into_values()
+                .filter(|r| q.is_empty() || r.name.to_ascii_lowercase().contains(&q) || r.category.to_ascii_lowercase().contains(&q))
+                .collect();
+            rows.sort_by(|a, b| b.installed_on.len().cmp(&a.installed_on.len()).then_with(|| a.name.cmp(&b.name)));
+
+            tab_card(p).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.colored_label(
+                            p.text_muted,
+                            "No discovered apps reported yet. Connected v1.8+ Clients report installed games & Office apps automatically on connect.",
+                        );
+                    } else {
+                        let total_online = connected_stations.len();
+                        egui::Grid::new("apps_inventory_grid")
+                            .striped(true)
+                            .min_col_width(80.0)
+                            .spacing([16.0, 8.0])
+                            .show(ui, |ui| {
+                                for h in ["Game / App", "Category", "Coverage", "Missing On", "Quick Actions"] {
+                                    ui.label(RichText::new(h).strong().color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for r in rows {
+                                    let missing: Vec<&str> = connected_stations
+                                        .iter()
+                                        .filter(|s| !r.installed_on.contains(&s.display_name))
+                                        .map(|s| s.display_name.as_str())
+                                        .collect();
+                                    ui.label(RichText::new(&r.name).strong());
+                                    ui.colored_label(p.accent, &r.category);
+                                    let cov_col = if missing.is_empty() { p.prepaid } else { p.open_time };
+                                    ui.colored_label(cov_col, format!("{} / {} PCs", r.installed_on.len(), total_online));
+                                    if missing.is_empty() {
+                                        ui.colored_label(p.text_muted, "All PCs ✓");
+                                    } else {
+                                        ui.colored_label(p.open_time, missing.join(", "));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("Pin Top")
+                                            .on_hover_text("Pin this app to the top of every Client Hub")
+                                            .clicked()
+                                        {
+                                            let _ = db.upsert_app_catalog_rule(&r.name, &r.category, &r.sample_exe, &r.sample_args, true, true);
+                                            app.server.broadcast_policies();
+                                            app.toast_info = Some(format!("Pinned '{}' to top of Client Hub.", r.name));
+                                        }
+                                        if ui
+                                            .small_button("Hide")
+                                            .on_hover_text("Hide this app from all customer Client Hubs")
+                                            .clicked()
+                                        {
+                                            let _ = db.upsert_app_catalog_rule(&r.name, &r.category, &r.sample_exe, &r.sample_args, false, false);
+                                            app.server.broadcast_policies();
+                                            app.toast_info = Some(format!("Hidden '{}' on all Client Hubs.", r.name));
+                                        }
+                                        if ui
+                                            .small_button("Launch")
+                                            .on_hover_text(format!("Launch '{}' remotely on {target_label}", r.name))
+                                            .clicked()
+                                        {
+                                            let n = app.server.launch_app_on_stations(&target_ids, &r.sample_exe, &r.sample_args);
+                                            app.toast_info = Some(format!("Launched '{}' on {n} PC(s).", r.name));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+            });
+        }
+        _ => {
+            // Subtab 2: Cafe-Wide Blocked Apps Blacklist
+            tab_card(p).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Silently blocks unwanted apps (cheats, torrent downloaders, remote-control tools) across all connected Clients with zero popups (automatically paused in Maintenance Mode).")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label("Process .exe:");
+                    ui.add_sized(
+                        [220.0, CTRL_H],
+                        egui::TextEdit::singleline(&mut app.new_blocked_exe)
+                            .hint_text("e.g. cheatengine.exe")
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+ Block App").strong().color(Color32::WHITE))
+                                .fill(p.offline)
+                                .min_size(egui::vec2(104.0, CTRL_H)),
+                        )
+                        .clicked()
+                    {
+                        match db.add_blocked_app(&app.new_blocked_exe) {
+                            Ok(_) => {
+                                app.toast_info = Some(format!("Blocked '{}' across all Clients.", app.new_blocked_exe.trim()));
+                                app.new_blocked_exe.clear();
+                                app.server.broadcast_blacklist();
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Quick Block Presets:").size(11.5).color(p.text_muted));
+                    for (lbl, exe) in [
+                        ("Cheat Engine", "cheatengine-x86_64.exe"),
+                        ("uTorrent", "utorrent.exe"),
+                        ("qBittorrent", "qbittorrent.exe"),
+                        ("AnyDesk", "anydesk.exe"),
+                        ("IDM", "idman.exe"),
+                    ] {
+                        if ui.small_button(format!("+ {lbl}")).clicked() {
+                            if db.add_blocked_app(exe).is_ok() {
+                                app.server.broadcast_blacklist();
+                                app.toast_info = Some(format!("Blocked '{exe}' across all Clients."));
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            tab_card(p).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if blocked_list.is_empty() {
+                        ui.colored_label(p.text_muted, "No custom blocked apps yet. Use the form or quick presets above (or click 'Block & Kill' inside Remote Task Manager).");
+                    } else {
+                        egui::Grid::new("blocked_apps_grid")
+                            .striped(true)
+                            .min_col_width(140.0)
+                            .spacing([20.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Blocked Executable").strong().color(p.text_muted));
+                                ui.label(RichText::new("Status").strong().color(p.text_muted));
+                                ui.label(RichText::new("Action").strong().color(p.text_muted));
+                                ui.end_row();
+                                for exe in &blocked_list {
+                                    ui.label(RichText::new(exe).monospace().strong());
+                                    ui.colored_label(p.offline, "Silently Blocked");
+                                    if ui.small_button("Unblock").clicked() {
+                                        let _ = db.remove_blocked_app(exe);
+                                        app.server.broadcast_blacklist();
+                                        app.toast_info = Some(format!("Unblocked '{exe}'."));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+            });
+        }
+    }
 }
 
 pub fn render_shift_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
@@ -1849,6 +2184,8 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     render_live_focus_modal(app, ctx);
+    render_task_manager_modal(app, ctx);
+    render_pc_specs_modal(app, ctx);
 
     // Fair Cafe Prepaid Early-Refund Modal (only shown when policy refund >= ₱1; non-refundable ends instantly!)
     if let Some(mut prompt) = app.prepaid_refund_modal.clone() {
@@ -3030,5 +3367,360 @@ fn render_live_focus_modal(app: &mut ServerConsoleApp, ctx: &Context) {
 
     if close_clicked {
         app.focus_live_station_id = None;
+    }
+}
+
+/// On-Demand Remote Task Manager Modal (v1.8.0 — zero idle overhead on Clients!)
+fn render_task_manager_modal(app: &mut ServerConsoleApp, ctx: &Context) {
+    let Some(tid) = app.task_mgr_terminal_id.clone() else {
+        return;
+    };
+    let p = app.theme.palette();
+    let st_opt = app
+        .server
+        .list_stations_snapshot()
+        .into_iter()
+        .find(|s| s.id == tid);
+    let title = st_opt
+        .as_ref()
+        .map(|s| format!("Task Manager — {}", s.display_name))
+        .unwrap_or_else(|| "Task Manager".into());
+
+    let mut close_clicked = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([720.0, 460.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(680.0);
+            let Some(st) = st_opt else {
+                ui.label("Station not found.");
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
+                }
+                return;
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                let user_btn = egui::Button::new(
+                    RichText::new("User Apps Only")
+                        .strong()
+                        .color(if app.task_mgr_user_apps_only { Color32::WHITE } else { p.text_primary }),
+                )
+                .fill(if app.task_mgr_user_apps_only { p.accent } else { p.bg_card });
+                if ui.add(user_btn).clicked() {
+                    app.task_mgr_user_apps_only = true;
+                }
+                let all_btn = egui::Button::new(
+                    RichText::new("All Processes")
+                        .strong()
+                        .color(if !app.task_mgr_user_apps_only { Color32::WHITE } else { p.text_primary }),
+                )
+                .fill(if !app.task_mgr_user_apps_only { p.accent } else { p.bg_card });
+                if ui.add(all_btn).clicked() {
+                    app.task_mgr_user_apps_only = false;
+                }
+                ui.add_sized(
+                    [180.0, 26.0],
+                    egui::TextEdit::singleline(&mut app.task_mgr_search).hint_text("Search process..."),
+                );
+                if ui.button("Refresh").clicked() {
+                    app.server.request_process_list(&st.id);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if !st.connected {
+                ui.colored_label(p.offline, "Station is currently offline.");
+                return;
+            }
+
+            let q = app.task_mgr_search.trim().to_ascii_lowercase();
+            let filtered: Vec<_> = st
+                .process_list
+                .iter()
+                .filter(|pr| {
+                    if app.task_mgr_user_apps_only && !pr.is_user_app {
+                        return false;
+                    }
+                    if !q.is_empty()
+                        && !pr.name.to_ascii_lowercase().contains(&q)
+                        && !pr.window_title.to_ascii_lowercase().contains(&q)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                ui.colored_label(
+                    p.text_muted,
+                    if st.process_list.is_empty() {
+                        "Loading live processes from Client (requires Client v1.8+)..."
+                    } else {
+                        "No matching running apps. Switch to 'All Processes' to inspect background services."
+                    },
+                );
+            } else {
+                ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+                    egui::Grid::new("remote_task_mgr_grid")
+                        .striped(true)
+                        .min_col_width(60.0)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            for h in ["Process", "Window Title", "PID", "RAM", "Actions"] {
+                                ui.label(RichText::new(h).strong().color(p.text_muted));
+                            }
+                            ui.end_row();
+                            for pr in filtered {
+                                let protected = crate::service::sys_inspect::is_protected_system_exe(&pr.name);
+                                ui.label(RichText::new(&pr.name).monospace().strong());
+                                let wt = if pr.window_title.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    pr.window_title.chars().take(34).collect()
+                                };
+                                ui.label(RichText::new(wt).size(11.5).color(p.text_muted));
+                                ui.label(RichText::new(pr.pid.to_string()).monospace().size(11.5));
+                                ui.label(RichText::new(format!("{} MB", pr.ram_mb)).monospace());
+                                ui.horizontal(|ui| {
+                                    ui.add_enabled_ui(!protected, |ui| {
+                                        if ui
+                                            .small_button("End")
+                                            .on_hover_text("Send graceful close (WM_CLOSE) to this app")
+                                            .clicked()
+                                        {
+                                            app.server.kill_remote_process(&st.id, pr.pid, false);
+                                        }
+                                        if ui
+                                            .add(egui::Button::new(RichText::new("Kill").color(p.offline)).small())
+                                            .on_hover_text("Force-terminate this process immediately")
+                                            .clicked()
+                                        {
+                                            app.server.kill_remote_process(&st.id, pr.pid, true);
+                                        }
+                                        if ui
+                                            .small_button("Block & Kill")
+                                            .on_hover_text("Terminate now AND add to cafe-wide Blocked Apps blacklist")
+                                            .clicked()
+                                        {
+                                            let db = app.server.state.lock().db.clone();
+                                            let _ = db.add_blocked_app(&pr.name);
+                                            app.server.broadcast_blacklist();
+                                            app.server.kill_remote_process(&st.id, pr.pid, true);
+                                            app.toast_info = Some(format!("Blocked & killed '{}'.", pr.name));
+                                        }
+                                    });
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+        });
+
+    if close_clicked {
+        app.task_mgr_terminal_id = None;
+    }
+}
+
+/// Remote PC Hardware Specs, Storage Health & Anti-Theft Baseline Modal (v1.8.0)
+fn render_pc_specs_modal(app: &mut ServerConsoleApp, ctx: &Context) {
+    let Some(tid) = app.pc_specs_terminal_id.clone() else {
+        return;
+    };
+    let p = app.theme.palette();
+    let st_opt = app
+        .server
+        .list_stations_snapshot()
+        .into_iter()
+        .find(|s| s.id == tid);
+    let title = st_opt
+        .as_ref()
+        .map(|s| format!("PC Specs & Health — {}", s.display_name))
+        .unwrap_or_else(|| "PC Specs & Health".into());
+
+    let mut close_clicked = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(500.0);
+            let Some(st) = st_opt else {
+                ui.label("Station not found.");
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
+                }
+                return;
+            };
+
+            if let Some(ref alert) = st.hardware_tamper_alert {
+                egui::Frame::none()
+                    .fill(p.offline.linear_multiply(0.20))
+                    .stroke(Stroke::new(1.5_f32, p.offline))
+                    .rounding(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("▲ HARDWARE CHANGED ALERT: {alert}"))
+                                .strong()
+                                .color(p.offline),
+                        );
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button("Accept New Hardware Baseline")
+                            .on_hover_text("Clear alert after confirming a legitimate RAM/GPU/drive upgrade")
+                            .clicked()
+                        {
+                            let _ = app.server.accept_hardware_baseline(&st.id);
+                            app.toast_info = Some(format!("{}: Hardware baseline updated.", st.display_name));
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+
+            if let Some(ref sp) = st.system_specs {
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("pc_specs_kv_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Processor (CPU)").strong().color(p.text_muted));
+                                ui.label(format!("{} ({} logical cores)", sp.cpu_name, sp.cpu_cores));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Graphics (GPU)").strong().color(p.text_muted));
+                                let vram = if sp.gpu_vram_mb >= 1024 {
+                                    format!(" • {:.1} GB VRAM", sp.gpu_vram_mb as f32 / 1024.0)
+                                } else if sp.gpu_vram_mb > 0 {
+                                    format!(" • {} MB VRAM", sp.gpu_vram_mb)
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(format!("{}{vram}", sp.gpu_name));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Memory (RAM)").strong().color(p.text_muted));
+                                let total_gb = sp.ram_total_mb as f32 / 1024.0;
+                                let used_gb = sp.ram_used_mb as f32 / 1024.0;
+                                ui.label(format!("{used_gb:.1} GB / {total_gb:.1} GB used"));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Motherboard").strong().color(p.text_muted));
+                                ui.label(&sp.motherboard);
+                                ui.end_row();
+
+                                ui.label(RichText::new("Operating System").strong().color(p.text_muted));
+                                ui.label(&sp.os_label);
+                                ui.end_row();
+
+                                ui.label(RichText::new("Display").strong().color(p.text_muted));
+                                ui.label(&sp.display_mode);
+                                ui.end_row();
+
+                                ui.label(RichText::new("Network & Uptime").strong().color(p.text_muted));
+                                let up_h = sp.uptime_seconds / 3600;
+                                let up_m = (sp.uptime_seconds % 3600) / 60;
+                                ui.label(format!("{}  •  MAC {}  •  Up {up_h}h {up_m}m", st.last_ip, st.mac_address));
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Storage & Drive Space Health").strong());
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        if sp.drives.is_empty() {
+                            ui.colored_label(p.text_muted, "No fixed drives reported.");
+                        } else {
+                            for d in &sp.drives {
+                                let used = d.total_gb.saturating_sub(d.free_gb);
+                                let frac = if d.total_gb > 0 {
+                                    (used as f32 / d.total_gb as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let free_pct = ((1.0 - frac) * 100.0).round() as u32;
+                                let bar_col = if free_pct <= 10 {
+                                    p.offline
+                                } else if free_pct <= 20 {
+                                    p.open_time
+                                } else {
+                                    p.prepaid
+                                };
+                                let lbl = if d.label.is_empty() {
+                                    d.letter.clone()
+                                } else {
+                                    format!("{} ({})", d.letter, d.label)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(lbl).strong());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.colored_label(
+                                            bar_col,
+                                            format!("{} GB free / {} GB ({free_pct}% free)", d.free_gb, d.total_gb),
+                                        );
+                                    });
+                                });
+                                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(468.0, 7.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, 3.0, p.border);
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(bar_rect.min, egui::vec2(bar_rect.width() * frac, bar_rect.height())),
+                                    3.0,
+                                    bar_col,
+                                );
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+            } else {
+                ui.colored_label(
+                    p.text_muted,
+                    "Waiting for hardware specs from Client (requires Client v1.8+ connected)...",
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if st.connected && ui.button("Refresh Specs").clicked() {
+                    app.server.request_system_specs(&st.id);
+                }
+                if st.connected && ui.button("Open Task Manager...").clicked() {
+                    app.pc_specs_terminal_id = None;
+                    app.task_mgr_terminal_id = Some(st.id.clone());
+                    app.task_mgr_last_poll_mono_ms = 0;
+                    app.server.request_process_list(&st.id);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        });
+
+    if close_clicked {
+        app.pc_specs_terminal_id = None;
     }
 }

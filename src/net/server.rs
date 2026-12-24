@@ -80,6 +80,7 @@ pub struct ServerState {
     pub tx_map: HashMap<String, Sender<WireMessage>>,
     pub conn_epochs: HashMap<String, u64>,
     pub v14_peers: HashSet<String>,
+    pub v18_peers: HashSet<String>,
     pub live_frames: HashMap<String, LiveFrameEntry>,
     pub active_streams: HashMap<String, StreamTargetSpec>,
     pub next_frame_seq: u64,
@@ -115,7 +116,8 @@ impl ServerState {
     fn build_policy_payload(&self) -> ClientPolicyPayload {
         let p = self.db.load_global_policies();
         let t = self.db.default_tariff().ok();
-        let catalog = self.db.list_app_catalog(true).unwrap_or_default();
+        // Include disabled entries so Client Hub hides matching auto-detected apps cleanly!
+        let catalog = self.db.list_app_catalog(false).unwrap_or_default();
         ClientPolicyPayload {
             cafe_name: p.cafe_name,
             block_task_manager: p.block_task_manager,
@@ -244,6 +246,11 @@ impl LanServer {
                     session: None,
                     idle_shutdown_sent: false,
                     net_config: None,
+                    discovered_apps: Vec::new(),
+                    system_specs: None,
+                    hardware_tamper_alert: None,
+                    process_list: Vec::new(),
+                    process_list_utc_ms: 0,
                 },
             );
         }
@@ -305,6 +312,7 @@ impl LanServer {
             tx_map: HashMap::new(),
             conn_epochs: HashMap::new(),
             v14_peers: HashSet::new(),
+            v18_peers: HashSet::new(),
             live_frames: HashMap::new(),
             active_streams: HashMap::new(),
             next_frame_seq: 0,
@@ -1642,12 +1650,101 @@ impl LanServer {
         let st = self.state.lock();
         let payload = st.build_policy_payload();
         let ext = st.build_policy_ext_v14();
+        let bl = st.db.list_blocked_apps();
         for (tid, tx) in &st.tx_map {
             let _ = tx.send(WireMessage::PolicyUpdate(payload.clone()));
             if st.v14_peers.contains(tid) {
                 let _ = tx.send(ext.clone());
             }
+            if st.v18_peers.contains(tid) {
+                let _ = tx.send(WireMessage::AppBlacklistSync {
+                    blocked_exes: bl.clone(),
+                });
+            }
         }
+    }
+
+    pub fn broadcast_blacklist(&self) {
+        let st = self.state.lock();
+        let bl = st.db.list_blocked_apps();
+        for (tid, tx) in &st.tx_map {
+            if st.v18_peers.contains(tid) {
+                let _ = tx.send(WireMessage::AppBlacklistSync {
+                    blocked_exes: bl.clone(),
+                });
+            }
+        }
+    }
+
+    pub fn request_process_list(&self, terminal_id: &str) {
+        let st = self.state.lock();
+        if st.v18_peers.contains(terminal_id) {
+            st.send_to(terminal_id, WireMessage::ProcessListGet);
+        }
+    }
+
+    pub fn kill_remote_process(&self, terminal_id: &str, pid: u32, force: bool) {
+        let st = self.state.lock();
+        if st.v18_peers.contains(terminal_id) {
+            st.send_to(terminal_id, WireMessage::KillProcessCmd { pid, force });
+        }
+    }
+
+    pub fn request_system_specs(&self, terminal_id: &str) {
+        let st = self.state.lock();
+        if st.v18_peers.contains(terminal_id) {
+            st.send_to(terminal_id, WireMessage::SystemSpecsGet);
+        }
+    }
+
+    pub fn accept_hardware_baseline(&self, terminal_id: &str) -> AppResult<()> {
+        let (db, specs_opt, name) = {
+            let mut st = self.state.lock();
+            let db = st.db.clone();
+            let (sp, name) = if let Some(rt) = st.stations.get_mut(terminal_id) {
+                rt.hardware_tamper_alert = None;
+                (rt.system_specs.clone(), rt.display_name.clone())
+            } else {
+                (None, terminal_id.to_string())
+            };
+            (db, sp, name)
+        };
+        if let Some(specs) = specs_opt {
+            db.save_hardware_baseline(terminal_id, &specs)?;
+            self.state
+                .lock()
+                .log(format!("{name}: Accepted new hardware baseline"), false);
+        }
+        Ok(())
+    }
+
+    pub fn launch_app_on_stations(
+        &self,
+        terminal_ids: &[String],
+        exe_path: &str,
+        args: &str,
+    ) -> usize {
+        let mut st = self.state.lock();
+        let mut sent = 0usize;
+        for tid in terminal_ids {
+            if st.v18_peers.contains(tid) {
+                st.send_to(
+                    tid,
+                    WireMessage::LaunchAppCmd {
+                        exe_path: exe_path.trim().to_string(),
+                        args: args.trim().to_string(),
+                    },
+                );
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            st.log(
+                format!("Remote launch sent to {sent} PC(s): {}", exe_path.trim()),
+                false,
+            );
+        }
+        sent
     }
 
     pub fn list_stations_snapshot(&self) -> Vec<StationRuntime> {
@@ -1935,6 +2032,11 @@ fn handle_client_connection(
                 session: None,
                 idle_shutdown_sent: false,
                 net_config: None,
+                discovered_apps: Vec::new(),
+                system_specs: None,
+                hardware_tamper_alert: None,
+                process_list: Vec::new(),
+                process_list_utc_ms: 0,
             });
             entry.display_name = term_rec.display_name.clone();
             entry.mac_address = term_rec.mac_address.clone();
@@ -1981,12 +2083,30 @@ fn handle_client_connection(
         } else {
             st.v14_peers.remove(&tid);
         }
+        let supports_v18 = {
+            let parts: Vec<u32> = hello
+                .client_version
+                .split('.')
+                .take(2)
+                .filter_map(|s| s.split('-').next()?.parse().ok())
+                .collect();
+            parts.len() >= 2 && (parts[0] > 1 || (parts[0] == 1 && parts[1] >= 8))
+        };
+        if supports_v18 {
+            st.v18_peers.insert(tid.clone());
+        } else {
+            st.v18_peers.remove(&tid);
+        }
         let policy = st.build_policy_payload();
         let ext_v14 = st.build_policy_ext_v14();
+        let bl = st.db.list_blocked_apps();
         st.tx_map.insert(tid.clone(), tx.clone());
         let _ = tx.send(WireMessage::PolicyUpdate(policy));
         if supports_v14 {
             let _ = tx.send(ext_v14);
+        }
+        if supports_v18 {
+            let _ = tx.send(WireMessage::AppBlacklistSync { blocked_exes: bl });
         }
         st.log(format!("{name}: Connected ({peer_ip}, epoch {epoch})"), false);
         epoch
@@ -2027,6 +2147,7 @@ fn handle_client_connection(
     if st.conn_epochs.get(&tid) == Some(&my_epoch) {
         st.tx_map.remove(&tid);
         st.v14_peers.remove(&tid);
+        st.v18_peers.remove(&tid);
         st.active_streams.remove(&tid);
         st.live_frames.remove(&tid);
         if let Some(rt) = st.stations.get_mut(&tid) {
@@ -2379,6 +2500,57 @@ fn process_client_message(
                 let name = rt.display_name.clone();
                 rt.net_config = Some(active_config);
                 st.log(format!("{name}: Network config — {message}"), !ok);
+            }
+        }
+        WireMessage::ClientAppsReport { apps } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.discovered_apps = apps;
+            }
+        }
+        WireMessage::ProcessListReport(procs) => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.process_list = procs;
+                rt.process_list_utc_ms = now_utc_ms();
+            }
+        }
+        WireMessage::KillProcessResult { ok, pid, message } => {
+            let mut st = state.lock();
+            let n = st
+                .stations
+                .get(tid)
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| tid.to_string());
+            st.log(format!("{n}: Task Manager (PID {pid}) — {message}"), !ok);
+        }
+        WireMessage::SystemSpecsReport(specs) => {
+            let db = state.lock().db.clone();
+            let baseline = db.load_hardware_baseline(tid);
+            let tamper = if let Some(ref base) = baseline {
+                crate::service::sys_inspect::detect_hardware_tamper(base, &specs)
+            } else {
+                let _ = db.save_hardware_baseline(tid, &specs);
+                None
+            };
+            let mut st = state.lock();
+            let mut alert_log = None;
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.system_specs = Some(specs);
+                rt.hardware_tamper_alert = tamper.clone();
+                if let Some(ref tmsg) = tamper {
+                    alert_log = Some(format!("▲ HARDWARE CHANGED on {}: {tmsg}", rt.display_name));
+                }
+            }
+            if let Some(msg) = alert_log {
+                st.log(msg.clone(), true);
+                drop(st);
+                let _ = db.log_audit(
+                    None,
+                    Some(tid),
+                    "HARDWARE_TAMPER_ALERT",
+                    &serde_json::json!({ "alert": msg }).to_string(),
+                );
             }
         }
         WireMessage::ScreenFrame {

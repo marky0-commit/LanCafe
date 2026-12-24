@@ -243,6 +243,7 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
         in_maint.clone(),
         restrictions.clone(),
         allowlist.clone(),
+        client.blocked_apps.clone(),
         client.stop.clone(),
     );
 

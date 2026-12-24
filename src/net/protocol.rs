@@ -12,6 +12,38 @@ pub struct ClientNetworkConfig {
     pub dns_secondary: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub window_title: String,
+    pub ram_mb: u32,
+    pub is_user_app: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveHealthInfo {
+    pub letter: String, // e.g. "C:"
+    pub label: String,
+    pub total_gb: u32,
+    pub free_gb: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSystemSpecs {
+    pub cpu_name: String,
+    pub cpu_cores: u32,
+    pub gpu_name: String,
+    pub gpu_vram_mb: u32,
+    pub ram_total_mb: u32,
+    pub ram_used_mb: u32,
+    pub motherboard: String,
+    pub os_label: String,
+    pub display_mode: String,
+    pub uptime_seconds: u64,
+    pub drives: Vec<DriveHealthInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCatalogEntry {
     pub id: i64,
@@ -296,4 +328,28 @@ pub enum WireMessage {
         message: String,
         active_config: ClientNetworkConfig,
     },
+    // --- v1.8.0 extensions (appended strictly at end for v1.5/v1.6/v1.7 wire compatibility) ---
+    AppBlacklistSync {
+        blocked_exes: Vec<String>,
+    },
+    ClientAppsReport {
+        apps: Vec<AppCatalogEntry>,
+    },
+    LaunchAppCmd {
+        exe_path: String,
+        args: String,
+    },
+    ProcessListGet,
+    ProcessListReport(Vec<RemoteProcessInfo>),
+    KillProcessCmd {
+        pid: u32,
+        force: bool,
+    },
+    KillProcessResult {
+        ok: bool,
+        pid: u32,
+        message: String,
+    },
+    SystemSpecsGet,
+    SystemSpecsReport(ClientSystemSpecs),
 }

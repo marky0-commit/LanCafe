@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.7.3-beta
+status: phase-2-v1.8.0-beta
 updated: 2026-12-24
 ---
 
@@ -137,6 +137,16 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 - **Big Unmissable Open Time Checkout Alert + Chime (`Option A`):**
   - Client Hub, Desktop Widget, and Tray menu label Open Time end as **`End & Pay Cashier`** (confirming the exact live peso bill).
   - When a customer ends Open Time (online or offline-reconciled), the Server plays an alert chime, auto-pops the prominent **`▲ OPEN TIME ENDED — TOTAL DUE: ₱XX`** Checkout modal on top of any active tab, and pins a global bright-orange **`UNPAID OPEN TIME CHECKOUT`** banner across all 8 tabs if deferred via `Pay Later`.
+
+## v1.8.0-beta Live Screens Grid Fix, Apps Control Center, Remote Task Manager & PC Specs
+
+- **Live Screens Grid Layout Fix (`src/ui_server/views_grid.rs`):** Wrapped each Live Screen card body inside explicit `ui.vertical` so the station header always stacks cleanly **above** the 16:9 thumbnail across a balanced 2–3 column grid (plus right-click menu on Live Screen cards).
+- **Upgraded 3-Subtab `Apps` Control Center (`src/ui_server/views_modals.rs`):**
+  1. **`Hub Catalog & Web Shortcuts`:** Add custom `.exe` apps or `https://` web tiles (with 1-click `+ YouTube`, `+ Facebook`, `+ Canva`, `+ Google Docs` presets), toggle `Hide`/`Show` across all Client Hubs (hiding also suppresses matching auto-detected local apps), and **`Launch`** remotely on selected PC(s).
+  2. **`Installed Games Inventory`:** Live shop-wide coverage table aggregated from connected Clients (`X / N PCs`, `Missing On`), with 1-click **`Pin Top`**, **`Hide`**, and **`Launch`** (ideal for launching Steam/Riot updaters overnight).
+  3. **`Blocked Apps (Blacklist)`:** Cafe-wide process blacklist with quick presets (`Cheat Engine`, `uTorrent`, `qBittorrent`, `AnyDesk`, `IDM`) synced live to Clients and silently enforced by the watchdog.
+- **On-Demand Remote Task Manager (`Right-Click → Task Manager...`):** Polls every `2.5s` strictly while open (`0%` idle overhead); supports **`User Apps Only`** \| **`All Processes`**, search, RAM MB readout, **`End`** (graceful `WM_CLOSE`), **`Kill`** (`TerminateProcess`), and **`Block & Kill`** (terminates and adds straight to the cafe-wide blacklist), while protecting Windows kernel/session & LanCafe core processes.
+- **Remote PC Specs, Storage Health & Hardware Tamper Alert (`Right-Click → PC Specs & Info...`):** Displays CPU model/cores, GPU + VRAM, RAM used/total, Motherboard, OS version, Display resolution/Hz, IP/MAC/Uptime, and per-drive free space progress bars (amber `≤ 20%`, red `≤ 10%`), plus an anti-theft **`HW!`** card pill and alert banner whenever RAM drops (`> 512 MB`), GPU changes, or a fixed drive disappears (with **`Accept New Hardware Baseline`** for legitimate upgrades).
 
 ## Related Notes
 

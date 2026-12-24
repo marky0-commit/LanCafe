@@ -163,6 +163,18 @@ fn spawn_in_active_console_session(
 /// When the Client agent itself already runs under the user's token (`WTSQueryUserToken` fails),
 /// falls back cleanly to `std::process::Command`.
 pub fn spawn_as_interactive_user(exe_path: &Path, args: &str, work_dir: Option<&Path>) -> bool {
+    let raw_str = exe_path.to_string_lossy();
+    let trimmed_raw = raw_str.trim();
+    if trimmed_raw.starts_with("http://") || trimmed_raw.starts_with("https://") {
+        // Safely open Web Shortcuts in the interactive user's default browser (never elevated as SYSTEM!)
+        if trimmed_raw.contains('"') || trimmed_raw.contains('\n') || trimmed_raw.contains('\r') {
+            return false;
+        }
+        let explorer = Path::new(r"C:\Windows\explorer.exe");
+        let quoted_url = format!("\"{trimmed_raw}\"");
+        return spawn_as_interactive_user(explorer, &quoted_url, Some(Path::new(r"C:\Windows")));
+    }
+
     let wd = work_dir
         .or_else(|| exe_path.parent())
         .filter(|p| !p.as_os_str().is_empty())

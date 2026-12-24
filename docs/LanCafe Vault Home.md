@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.7.3-beta
+status: phase-2-v1.8.0-beta
 updated: 2026-12-24
 ---
 
@@ -121,6 +121,7 @@ Based on real Windows 10/11 VM testing of `v1.4.0`, `v1.4.1` ships four critical
 - [x] **Phase 2 (v1.5–v1.7.1-beta):** Dedicated `LanCafe-Setup.exe` + `LanCafeServer.exe` + `LanCafeClient.exe` split, automatic Client game/Office discovery, rate-synced Give Time, remote Client IP/DNS, configurable Open Time starting charge (`₱5` default), Obsidian minimalist Server & DPI-scaled Win32 GDI Client redesign, zero-scroll adaptive Left Inspector, and Executive Daily Reports
 - [x] **Phase 2 (v1.7.2-beta):** Drag-and-Drop PC Move / Atomic 2-PC Seat Swap / Rate-Synced Give Time on Station Cards, clean `Interface Text Size` (`Compact` / `Normal` / `Large`) replacing top-bar zoom, Low-Time visual card highlights (`≤ 5m` amber, `≤ 1m` red), upgraded right-click quick top-up context menu, and Server-side Member Login in Left Inspector
 - [x] **Phase 2 (v1.7.3-beta):** Static non-resizable Left Inspector (decluttered of `Live Screen` / `IP / DNS` / `Bulk DNS`), collapsible non-resizable bottom Event Log bar, anti-cheat `50%` Prepaid Early Refund policy with smart conditional End Session modal, and Option A big auto-popup + chime + global unpaid Open Time checkout banner with offline-end & restart survival
+- [x] **Phase 2 (v1.8.0-beta):** Fixed Live Screens vertical card grid layout, upgraded 3-subtab Apps Control Center (Web Shortcuts, Shop-Wide Installed Games Inventory, Cafe-Wide Blocked Apps Blacklist, Remote App Launch), On-Demand Remote Task Manager (End / Force Kill / Block & Kill), and Remote PC Hardware Specs + Storage Drive Health + Anti-Theft Hardware Tamper Baseline Alert
 - [x] **Phase 2 (v1.5.0 / v1.5.1):** Self-extracting `LanCafe-Setup.exe` + dedicated `LanCafeServer.exe` & sub-1 MB `LanCafeClient.exe`, legacy `lancafe.exe` migration, and 3-step NTFS `data\` ACL self-heal
 - [x] **Phase 2 (v1.6.0):** Client install auto-restart, automatic Game & Office discovery (`Office` tab + `[Scan]`), rate-synced partial Prepaid `Give Time`, remote Client IPv4/DNS with 30s safety rollback + `Bulk DNS`, double-click Idle → instant Open Time, and multi-select bulk time
 - [x] **Phase 2 (v1.6.1):** Configurable Open Time starting minimum charge (default `₱5`, 1-click presets & custom value in **Rates & Promos**, **Settings**, and Setup Wizard) + root-cause fix for Client Hub failing to exit/hide (`LanCafeClientSvc` mutex check + silent duplicate `--client-agent` exit + `SC_CLOSE`/`SC_MINIMIZE`/`Esc` hide)

@@ -6,6 +6,7 @@ pub mod network_cfg;
 #[cfg(feature = "setup")]
 pub mod payload;
 pub mod power;
+pub mod sys_inspect;
 pub mod updater;
 
 use std::ffi::OsString;

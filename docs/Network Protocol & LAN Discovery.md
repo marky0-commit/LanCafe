@@ -118,6 +118,15 @@ Planned `ClientPolicyPayload` additions:
 
 - **Remote Client Network Config (`NetworkConfigGet`, `NetworkConfigReport`, `NetworkConfigApply { config, dns_only, rollback_timeout_secs }`, `NetworkConfigResult`):** Appended at the end of `WireMessage` (`PROTO_VERSION = 2` preserved). Reports active LAN adapter name, IPv4 mode (DHCP/Static), IP, subnet mask, gateway, and DNS servers to Server, applies Server-requested IPv4/DNS changes via hidden `netsh interface ipv4`, and arms a 30-second automatic rollback timer in `lancafe-client-ticker` if a static IP change disconnects the Client from the Server.
 
+## v1.8.0-beta Protocol Additions (Strict Append-Only & Version-Gated)
+
+- **Appended Strictly at End of `WireMessage` (`PROTO_VERSION = 2` preserved, gated to `v18_peers` so older v1.5–v1.7 Clients still connect & receive 1-click LAN auto-updates cleanly):**
+  - `AppBlacklistSync { blocked_exes }` (S → C): Syncs cafe-wide blocked `.exe` list to the silent Client watchdog.
+  - `ClientAppsReport { apps }` (C → S): Reports locally discovered games & Office apps once on connect for the Server's Installed Games Inventory.
+  - `LaunchAppCmd { exe_path, args }` (S → C): Remotely launches an app or `https://` web shortcut under the interactive user token (`spawn_as_interactive_user`).
+  - `ProcessListGet` / `ProcessListReport(Vec<RemoteProcessInfo>)` / `KillProcessCmd { pid, force }` / `KillProcessResult`: On-demand Remote Task Manager (zero idle polling when closed).
+  - `SystemSpecsGet` / `SystemSpecsReport(ClientSystemSpecs)`: Pure Win32 + Registry hardware specs, display Hz, uptime, and fixed-drive space health (reported once on connect + refreshed on demand).
+
 ## Related Notes
 
 - [[Tech Stack & System Architecture]]

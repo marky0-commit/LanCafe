@@ -140,6 +140,7 @@ pub struct LanClient {
     pub rx_ui: Receiver<ClientUiEvent>,
     pub state: Arc<Mutex<ClientSessionSnapshot>>,
     pub policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
+    pub blocked_apps: Arc<Mutex<Vec<String>>>,
     pub clock_sync: Arc<ServerClockSync>,
     pub journal: SecurityJournal,
     pub stop: Arc<AtomicBool>,
@@ -232,6 +233,7 @@ impl LanClient {
 
         let state = Arc::new(Mutex::new(initial_snap));
         let policy: Arc<Mutex<Option<ClientPolicyPayload>>> = Arc::new(Mutex::new(None));
+        let blocked_apps: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stream_cfg = Arc::new(Mutex::new(ScreenStreamConfig::default()));
         // Pending queued update: (target_exe, expected_version, expected_build_id)
         let pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>> = Arc::new(Mutex::new(None));
@@ -418,6 +420,7 @@ impl LanClient {
         // Network loop
         let st_c = state.clone();
         let pol_c = policy.clone();
+        let bl_c = blocked_apps.clone();
         let sc_c = stream_cfg.clone();
         let upd_c = pending_update_exe.clone();
         let net_rb_c = pending_net_rollback.clone();
@@ -445,6 +448,7 @@ impl LanClient {
                     tx_ui,
                     st_c,
                     pol_c,
+                    bl_c,
                     sc_c,
                     upd_c,
                     net_rb_c,
@@ -463,6 +467,7 @@ impl LanClient {
             rx_ui,
             state,
             policy,
+            blocked_apps,
             clock_sync,
             journal,
             stop,
@@ -538,6 +543,7 @@ fn client_loop(
     tx_ui: Sender<ClientUiEvent>,
     state: Arc<Mutex<ClientSessionSnapshot>>,
     policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
+    blocked_apps: Arc<Mutex<Vec<String>>>,
     stream_cfg: Arc<Mutex<ScreenStreamConfig>>,
     pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>>,
     pending_net_rollback: Arc<Mutex<Option<(ClientNetworkConfig, u64, u64)>>>,
@@ -591,6 +597,7 @@ fn client_loop(
             &tx_ui,
             &state,
             &policy,
+            &blocked_apps,
             &stream_cfg,
             &pending_update_exe,
             &pending_net_rollback,
@@ -633,6 +640,7 @@ fn connect_and_run(
     tx_ui: &Sender<ClientUiEvent>,
     state: &Arc<Mutex<ClientSessionSnapshot>>,
     policy: &Arc<Mutex<Option<ClientPolicyPayload>>>,
+    blocked_apps: &Arc<Mutex<Vec<String>>>,
     stream_cfg: &Arc<Mutex<ScreenStreamConfig>>,
     pending_update_exe: &Arc<Mutex<Option<(PathBuf, String, String)>>>,
     pending_net_rollback: &Arc<Mutex<Option<(ClientNetworkConfig, u64, u64)>>>,
@@ -742,6 +750,16 @@ fn connect_and_run(
             error_code: upd_err,
         },
     );
+
+    // Report hardware specs + installed games/Office apps once on connect (zero idle polling!)
+    {
+        let specs = crate::service::sys_inspect::collect_system_specs(exec_mode);
+        let _ = cipher.send_msg(&mut stream, &WireMessage::SystemSpecsReport(specs));
+        let apps = crate::service::app_discovery::scan_local_installed_apps(exec_mode);
+        if !apps.is_empty() {
+            let _ = cipher.send_msg(&mut stream, &WireMessage::ClientAppsReport { apps });
+        }
+    }
 
     let mut last_hb = monotonic_ms().saturating_sub(5000);
 
@@ -1248,6 +1266,35 @@ fn connect_and_run(
                 }
                 WireMessage::Pong { server_utc_ms } => {
                     clock_sync.sync(server_utc_ms);
+                }
+                WireMessage::AppBlacklistSync { blocked_exes } => {
+                    *blocked_apps.lock() = blocked_exes;
+                }
+                WireMessage::LaunchAppCmd { exe_path, args } => {
+                    if exec_mode.is_live() && !exe_path.trim().is_empty() {
+                        let p = PathBuf::from(exe_path.trim());
+                        let _ = crate::service::launcher::spawn_as_interactive_user(&p, &args, None);
+                    }
+                }
+                WireMessage::ProcessListGet => {
+                    let procs = crate::service::sys_inspect::collect_running_processes(exec_mode);
+                    let _ = cipher.send_msg(&mut stream, &WireMessage::ProcessListReport(procs));
+                }
+                WireMessage::KillProcessCmd { pid, force } => {
+                    let (ok, message) = match crate::service::sys_inspect::kill_process_by_pid(exec_mode, pid, force) {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = cipher.send_msg(
+                        &mut stream,
+                        &WireMessage::KillProcessResult { ok, pid, message },
+                    );
+                    let fresh = crate::service::sys_inspect::collect_running_processes(exec_mode);
+                    let _ = cipher.send_msg(&mut stream, &WireMessage::ProcessListReport(fresh));
+                }
+                WireMessage::SystemSpecsGet => {
+                    let specs = crate::service::sys_inspect::collect_system_specs(exec_mode);
+                    let _ = cipher.send_msg(&mut stream, &WireMessage::SystemSpecsReport(specs));
                 }
                 _ => {}
             },

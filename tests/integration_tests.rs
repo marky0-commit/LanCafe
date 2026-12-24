@@ -1422,3 +1422,142 @@ fn prepaid_refund_anti_cheat_and_offline_open_time_checkout_survival() {
     drop(server3);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn remote_task_manager_pc_specs_tamper_alert_and_app_blacklist() {
+    let scratch = test_scratch_dir("v180_sys_tm_bl");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli_paths = DataPaths::from_root(scratch.join("cli").join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let server = LanServer::start(db.clone(), srv_paths, "127.0.0.1", 0, 0, "CafeV180".into()).unwrap();
+
+    let client = LanClient::start_with_hw_salt(
+        AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        },
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("v180-pc01".into()),
+    )
+    .unwrap();
+
+    // 1. Wait for Client connect + automatic SystemSpecsReport on connect
+    let mut pc1_opt = None;
+    for _ in 0..80 {
+        if let Some(s) = server
+            .list_stations_snapshot()
+            .into_iter()
+            .find(|s| s.connected && s.system_specs.is_some())
+        {
+            pc1_opt = Some(s.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pc1 = pc1_opt.expect("Client must connect and report hardware specs");
+    let snap = server
+        .list_stations_snapshot()
+        .into_iter()
+        .find(|s| s.id == pc1)
+        .unwrap();
+    let specs = snap.system_specs.expect("Specs present");
+    assert_eq!(specs.ram_total_mb, 16384);
+    assert_eq!(specs.drives.len(), 2);
+    assert!(snap.hardware_tamper_alert.is_none());
+    assert!(db.load_hardware_baseline(&pc1).is_some());
+
+    // 2. On-demand Remote Task Manager: request process list + kill PID
+    server.request_process_list(&pc1);
+    let mut got_procs = false;
+    for _ in 0..60 {
+        let procs = server
+            .list_stations_snapshot()
+            .into_iter()
+            .find(|s| s.id == pc1)
+            .map(|s| s.process_list)
+            .unwrap_or_default();
+        if procs.len() >= 2 && procs.iter().any(|p| p.name.contains("VALORANT")) {
+            got_procs = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(got_procs, "On-demand ProcessListGet must populate Server process_list");
+
+    server.kill_remote_process(&pc1, 4120, true);
+    let mut kill_logged = false;
+    for _ in 0..60 {
+        if server
+            .state
+            .lock()
+            .logs
+            .iter()
+            .any(|l| l.text.contains("Task Manager (PID 4120)"))
+        {
+            kill_logged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(kill_logged, "KillProcessCmd must round-trip KillProcessResult");
+
+    // 3. Cafe-Wide Blocked Apps Blacklist sync + protected OS process rejection
+    assert!(db.add_blocked_app("csrss.exe").is_err(), "Protected OS process must not be blockable");
+    assert!(db.add_blocked_app("LanCafeClient.exe").is_err(), "LanCafeClient.exe must not be blockable");
+    let bl = db.add_blocked_app("cheatengine").unwrap();
+    assert_eq!(bl, vec!["cheatengine.exe".to_string()]);
+    server.broadcast_blacklist();
+
+    let mut bl_synced = false;
+    for _ in 0..60 {
+        if client.blocked_apps.lock().iter().any(|x| x == "cheatengine.exe") {
+            bl_synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(bl_synced, "Blocked apps blacklist must sync live to v1.8+ Client");
+
+    // 4. Hardware Tamper Alert detection + Accept New Baseline
+    let mut tampered = specs.clone();
+    tampered.ram_total_mb = 8192;
+    client.send(net::protocol::WireMessage::SystemSpecsReport(tampered));
+    let mut tamper_fired = false;
+    for _ in 0..60 {
+        if server
+            .list_stations_snapshot()
+            .into_iter()
+            .find(|s| s.id == pc1)
+            .and_then(|s| s.hardware_tamper_alert)
+            .map(|a| a.contains("RAM dropped"))
+            .unwrap_or(false)
+        {
+            tamper_fired = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(tamper_fired, "RAM drop must trigger HARDWARE_TAMPER_ALERT on Server");
+    server.accept_hardware_baseline(&pc1).unwrap();
+    assert!(server
+        .list_stations_snapshot()
+        .into_iter()
+        .find(|s| s.id == pc1)
+        .unwrap()
+        .hardware_tamper_alert
+        .is_none());
+
+    client.stop();
+    server.stop();
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
