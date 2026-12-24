@@ -70,6 +70,13 @@ fn run_client_self_test() -> Result<(), String> {
     Ok(())
 }
 
+/// Only explicit user launches (`--open-hub` or bare `LanCafeClient.exe`) should pop open the Client Hub
+/// when an agent is already running. Background `--client-agent` / `--client` supervisor spawns must exit
+/// silently so they NEVER force a hidden Client Hub back onto the screen!
+fn should_signal_hub_on_duplicate(mode_flag: Option<&str>) -> bool {
+    matches!(mode_flag, None | Some("--open-hub"))
+}
+
 fn main() {
     enable_dpi_awareness();
     cleanup_old_update_binary();
@@ -155,11 +162,15 @@ fn main() {
         }
     }
 
-    // Strict single-instance guard: duplicate launches focus existing Client Hub and exit cleanly
+    // Strict single-instance guard:
+    // - Explicit user launches (`LanCafe Games.lnk --open-hub` / bare exe) focus existing Client Hub.
+    // - Background `--client-agent` / `--client` launches exit silently without hijacking a hidden Hub!
     let guard = match acquire_client_single_instance(exec_mode, Some(&paths.client_pid_file())) {
         Some(g) => g,
         None => {
-            let _ = signal_open_client_hub(exec_mode);
+            if should_signal_hub_on_duplicate(mode_flag) {
+                let _ = signal_open_client_hub(exec_mode);
+            }
             return;
         }
     };
@@ -175,5 +186,18 @@ fn main() {
             &e.to_string(),
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_client_agent_never_reopens_hidden_hub() {
+        assert!(!should_signal_hub_on_duplicate(Some("--client-agent")));
+        assert!(!should_signal_hub_on_duplicate(Some("--client")));
+        assert!(should_signal_hub_on_duplicate(Some("--open-hub")));
+        assert!(should_signal_hub_on_duplicate(None));
     }
 }

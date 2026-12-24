@@ -1,4 +1,6 @@
-use crate::billing::{format_rate_summary, open_time_billable_pesos};
+use crate::billing::{
+    format_rate_summary, open_time_included_minutes, open_time_session_billable_pesos,
+};
 use crate::config::{format_duration_hms, format_pesos, format_pesos_exact};
 use crate::security::policies::{compute_drive_mask, decode_drive_mask, format_drive_mask_label};
 use crate::ui_server::ServerConsoleApp;
@@ -489,39 +491,77 @@ pub fn render_rates_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
             .rounding(8.0)
             .inner_margin(14.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("Standard Rate Editor").strong().size(15.0));
-                ui.add_space(6.0);
+                ui.label(RichText::new("Standard Rate & Open Time Starting Charge").strong().size(15.0));
+                ui.label(
+                    RichText::new("Set the per-peso time rate and the minimum starting charge for Open Time sessions (customers playing less than the minimum still pay the starting amount; bill climbs only after exceeding it).")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     ui.label("Seconds per ₱1:");
-                    ui.add(egui::DragValue::new(&mut app.edit_rate_seconds).range(10..=3600))
+                    ui.add(egui::DragValue::new(&mut app.edit_rate_seconds).range(10..=3600).suffix(" s"))
                         .on_hover_text("Default is 360 seconds (₱1 = 6 minutes)");
-                    ui.label("Min Open Time ₱:");
-                    ui.add(egui::DragValue::new(&mut app.edit_min_open_pesos).range(0..=500))
-                        .on_hover_text("Minimum peso charge for any Open Time session");
+                    ui.separator();
+                    ui.label("Open Time Min Charge:");
+                    for preset in [1i64, 5, 10, 15, 20] {
+                        let active = app.edit_min_open_pesos == preset;
+                        let btn = egui::Button::new(format!("₱{preset}"))
+                            .fill(if active { p.accent } else { p.bg_panel })
+                            .min_size(egui::vec2(44.0, 26.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!("Set Open Time starting minimum charge to ₱{preset}"))
+                            .clicked()
+                        {
+                            app.edit_min_open_pesos = preset;
+                        }
+                    }
+                    ui.add(egui::DragValue::new(&mut app.edit_min_open_pesos).range(0..=500).prefix("₱"))
+                        .on_hover_text("Custom minimum peso charge for any Open Time session (₱0 = no minimum, ₱5 = starts at ₱5)");
                     if ui
-                        .button("Save Rate Live")
-                        .on_hover_text("Apply new rate immediately for new sessions and push to Clients")
+                        .add(
+                            egui::Button::new(RichText::new("Save Rate Live").strong().color(Color32::WHITE))
+                                .fill(p.accent),
+                        )
+                        .on_hover_text("Apply new rate & Open Time minimum charge immediately for new sessions and push to Clients")
                         .clicked()
                     {
                         match db.upsert_tariff(Some(1), "Standard Rate", app.edit_rate_seconds, app.edit_min_open_pesos, true) {
                             Ok(_) => {
                                 app.server.broadcast_policies();
-                                app.toast_info = Some(format!("Updated rate: {}", format_rate_summary(app.edit_rate_seconds)));
+                                let inc_m = open_time_included_minutes(app.edit_rate_seconds, app.edit_min_open_pesos);
+                                app.toast_info = Some(format!(
+                                    "Saved live: {} • Open Time starts at ₱{} (covers first {inc_m}m).",
+                                    format_rate_summary(app.edit_rate_seconds),
+                                    app.edit_min_open_pesos
+                                ));
                             }
                             Err(e) => app.toast_error = Some(e.to_string()),
                         }
                     }
                 });
                 let s = app.edit_rate_seconds.max(10);
-                let p61 = open_time_billable_pesos(61 * 60, s, app.edit_min_open_pesos);
-                ui.add_space(4.0);
+                let min_p = app.edit_min_open_pesos.max(0);
+                let inc_m = open_time_included_minutes(s, min_p);
+                let climb_m = inc_m + 1;
+                let p_climb = open_time_session_billable_pesos(climb_m * 60, s, min_p);
+                let p60 = open_time_session_billable_pesos(60 * 60, s, min_p);
+                let p61 = open_time_session_billable_pesos(61 * 60, s, min_p);
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!(
-                        "Preview: {}  |  60 min = ₱{}  |  61 min Open Time = ₱{}",
-                        format_rate_summary(s),
-                        open_time_billable_pesos(60 * 60, s, app.edit_min_open_pesos),
-                        p61
-                    ))
+                    RichText::new(if min_p > 0 {
+                        format!(
+                            "Preview: {}  |  Open Time starts at ₱{min_p} (0–{inc_m}m = ₱{min_p})  |  {climb_m}m = ₱{p_climb}  |  60m = ₱{p60}  |  61m = ₱{p61}",
+                            format_rate_summary(s),
+                        )
+                    } else {
+                        format!(
+                            "Preview: {}  |  Open Time: no minimum floor  |  60m = ₱{p60}  |  61m = ₱{p61}",
+                            format_rate_summary(s),
+                        )
+                    })
                     .color(p.accent),
                 );
             });
@@ -1017,6 +1057,59 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     ui.checkbox(&mut pol.close_launchers_on_end, "Close game launchers & wipe Clipboard");
                     ui.end_row();
 
+                    ui.label("Open Time Starting Charge:")
+                        .on_hover_text("Minimum peso amount billed for Open Time sessions (e.g. ₱5 covers first 30m at ₱1/6m and only climbs above ₱5 after 30m). Synced with Rates & Promos.");
+                    {
+                        let def_tariff = db.default_tariff().ok();
+                        let cur_rate_s = def_tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+                        let cur_min_p = def_tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(5);
+                        let mut draft_min_p = cur_min_p;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for preset in [1i64, 5, 10, 15, 20] {
+                                let active = draft_min_p == preset;
+                                let btn = egui::Button::new(format!("₱{preset}"))
+                                    .fill(if active { p.accent } else { p.bg_panel })
+                                    .min_size(egui::vec2(42.0, 26.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text(format!("Set Open Time starting minimum to ₱{preset}"))
+                                    .clicked()
+                                {
+                                    draft_min_p = preset;
+                                }
+                            }
+                            ui.add(egui::DragValue::new(&mut draft_min_p).range(0..=500).prefix("₱"))
+                                .on_hover_text("Custom minimum Open Time starting charge (₱0–₱500)");
+                            let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
+                            ui.label(
+                                RichText::new(if draft_min_p > 0 {
+                                    format!("(covers first {inc_m}m, climbs after)")
+                                } else {
+                                    "(no minimum floor)".into()
+                                })
+                                .size(11.5)
+                                .color(p.text_muted),
+                            );
+                        });
+                        if draft_min_p != cur_min_p {
+                            let t_name = def_tariff
+                                .as_ref()
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| "Standard Rate".into());
+                            if db.upsert_tariff(Some(1), &t_name, cur_rate_s, draft_min_p, true).is_ok() {
+                                app.edit_rate_seconds = cur_rate_s;
+                                app.edit_min_open_pesos = draft_min_p;
+                                app.server.broadcast_policies();
+                                let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
+                                app.toast_info = Some(format!(
+                                    "Open Time starting charge set to ₱{draft_min_p} (covers first {inc_m}m)."
+                                ));
+                            }
+                        }
+                    }
+                    ui.end_row();
+
                     ui.label("Open Time Cancel Grace (sec):")
                         .on_hover_text("Allows voiding accidental Open Time starts at ₱0 within this window");
                     ui.add(egui::DragValue::new(&mut pol.cancel_grace_seconds).range(0..=300));
@@ -1139,6 +1232,13 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                 let due_p = pc.amount_centavos / 100;
                 ui.label(format!("Elapsed Time: {}", format_duration_hms(pc.elapsed_seconds)));
                 ui.label(format!("Rate Snapshot: {}", format_rate_summary(pc.rate_seconds_per_peso)));
+                if pc.min_open_pesos > 0 {
+                    let inc_m = open_time_included_minutes(pc.rate_seconds_per_peso, pc.min_open_pesos);
+                    ui.label(format!(
+                        "Open Time Starting Min: ₱{} (covers first {inc_m} min)",
+                        pc.min_open_pesos
+                    ));
+                }
                 ui.label(RichText::new(format!("Total Due: ₱{due_p}")).size(24.0).strong());
                 ui.separator();
                 ui.horizontal(|ui| {

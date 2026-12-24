@@ -1,5 +1,7 @@
 use crate::billing::session_sm::StationState;
-use crate::billing::{format_rate_summary, pesos_for_minutes, prepaid_seconds_for_pesos};
+use crate::billing::{
+    format_rate_summary, open_time_included_minutes, pesos_for_minutes, prepaid_seconds_for_pesos,
+};
 use crate::config::{format_duration_hms, format_pesos, APP_VERSION};
 use crate::ui_server::ServerConsoleApp;
 use egui::{Color32, RichText, Stroke, TextWrapMode, Ui, Vec2};
@@ -215,9 +217,14 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 format!("Left: {}", format_duration_hms(sess.remaining_seconds()))
             };
             ui.label(RichText::new(timer_txt).monospace().size(18.0).strong().color(sc));
+            let due_suffix = if sess.mode == "open_time" && sess.min_open_pesos > 1 {
+                format!(" (Min ₱{})", sess.min_open_pesos)
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "{}  •  {}",
+                    "{}  •  {}{due_suffix}",
                     sess.display_label,
                     format_pesos(sess.current_due_centavos())
                 ))
@@ -621,13 +628,24 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                 }
             } else if !app.inspector_prepaid {
+                let inc_m = open_time_included_minutes(rate_s, min_open);
+                let start_open_lbl = if min_open > 0 {
+                    format!("Start Open Time (Min ₱{min_open})")
+                } else {
+                    "Start Open Time".to_string()
+                };
+                let start_open_tip = if min_open > 0 {
+                    format!("Start Open Time: starts at ₱{min_open} (covers first {inc_m} min), then climbs +₱1 per {}m after", rate_s / 60)
+                } else {
+                    "Start an Open Time session; customer pays upon stopping (rounded up per peso)".into()
+                };
                 if ui
                     .add_sized(
                         Vec2::new(inner_w, BTN_H),
-                        egui::Button::new(RichText::new("Start Open Time").strong().color(Color32::BLACK))
+                        egui::Button::new(RichText::new(start_open_lbl).strong().color(Color32::BLACK))
                             .fill(p.open_time),
                     )
-                    .on_hover_text("Start an Open Time session; customer pays upon stopping (rounded up per peso)")
+                    .on_hover_text(start_open_tip)
                     .clicked()
                 {
                     if let Err(e) = app.server.start_open_time(

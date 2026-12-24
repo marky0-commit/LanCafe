@@ -3,8 +3,8 @@ pub use crate::config::{
 };
 use crate::config::{
     harden_and_heal_data_dir_acls, verify_password, AppConfig, AppRole, DataPaths, APP_VERSION,
-    CLIENT_EXE_NAME, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, LEGACY_EXE_NAME, SERVER_EXE_NAME,
-    SETUP_EXE_NAME,
+    CLIENT_EXE_NAME, DEFAULT_MIN_OPEN_PESOS, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, LEGACY_EXE_NAME,
+    SERVER_EXE_NAME, SETUP_EXE_NAME,
 };
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -43,6 +43,10 @@ pub enum UninstallDataChoice {
     DeleteEverything,
 }
 
+fn default_min_open_pesos() -> i64 {
+    DEFAULT_MIN_OPEN_PESOS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallSpec {
     pub install_dir: String,
@@ -52,6 +56,8 @@ pub struct InstallSpec {
     #[serde(default)]
     pub admin_pass_hash: Option<String>,
     pub default_rate_sec: i64,
+    #[serde(default = "default_min_open_pesos")]
+    pub default_min_open_pesos: i64,
     pub is_server: bool,
     #[serde(default)]
     pub preserve_existing_config: bool,
@@ -499,7 +505,13 @@ pub fn perform_windows_install(
             let db = Database::open(&target_paths.db_file)?;
             db.set_setting("cafe_name", &cfg.cafe_name)?;
             db.set_setting("hidden_drives_mask", &cfg.hidden_drives_mask.to_string())?;
-            db.upsert_tariff(Some(1), "Standard Rate", spec.default_rate_sec.max(10), 1, true)?;
+            db.upsert_tariff(
+                Some(1),
+                "Standard Rate",
+                spec.default_rate_sec.max(10),
+                spec.default_min_open_pesos.max(0),
+                true,
+            )?;
             if let Some(ref prehash) = spec.admin_pass_hash {
                 let _ = db.ensure_admin_password_hash(&spec.admin_user, prehash)?;
             } else if !spec.admin_pass.is_empty() {
@@ -814,6 +826,7 @@ mod tests {
             admin_pass: "secret123".into(),
             admin_pass_hash: None,
             default_rate_sec: 360,
+            default_min_open_pesos: 5,
             is_server: true,
             preserve_existing_config: false,
         };
@@ -858,6 +871,7 @@ mod tests {
             admin_pass: String::new(),
             admin_pass_hash: None,
             default_rate_sec: 360,
+            default_min_open_pesos: 5,
             is_server: true,
             preserve_existing_config: true,
         };
@@ -898,6 +912,7 @@ mod tests {
             admin_pass: "strongpass123".into(),
             admin_pass_hash: None,
             default_rate_sec: 300,
+            default_min_open_pesos: 5,
             is_server: true,
             preserve_existing_config: false,
         };
@@ -914,6 +929,7 @@ mod tests {
             admin_pass: String::new(),
             admin_pass_hash: None,
             default_rate_sec: 600,
+            default_min_open_pesos: 5,
             is_server: false,
             preserve_existing_config: true,
         };

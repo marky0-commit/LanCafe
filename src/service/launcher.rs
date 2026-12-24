@@ -20,6 +20,13 @@ pub fn run_agent_supervisor(stop: Arc<AtomicBool>) {
     let cmd_line = format!("\"{}\" --client-agent", exe_path.display());
 
     while !stop.load(Ordering::Relaxed) {
+        // v1.6.1: If an interactive `--client-agent` is ALREADY running (e.g. spawned by LAN Auto-Updater
+        // or previous logon), DO NOT spawn a duplicate process! Spawning duplicates every 250ms wasted CPU
+        // and previously triggered `signal_open_client_hub`, keeping the Client Hub stuck open.
+        if crate::config::is_client_single_instance_active(crate::security::LockExecutionMode::Live) {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         if let Some(proc_handle) = spawn_in_active_console_session(&cmd_line, work_dir) {
             unsafe {
                 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};

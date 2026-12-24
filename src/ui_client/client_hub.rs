@@ -1,4 +1,4 @@
-use crate::billing::{format_rate_summary, open_time_billable_pesos};
+use crate::billing::{format_rate_summary, open_time_session_billable_pesos};
 use crate::config::{format_duration_hms, format_pesos_exact, APP_VERSION};
 use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::{AppCatalogEntry, WireMessage};
@@ -72,6 +72,8 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
 const WM_SYSCOMMAND_MSG: u32 = 0x0112;
 const SC_MINIMIZE_CMD: usize = 0xF020;
+const SC_CLOSE_CMD: usize = 0xF060;
+const VK_ESCAPE_KEY: usize = 0x1B;
 
 /// Pure filter helper for game/app catalog (category + case-insensitive substring search).
 pub fn filter_hub_catalog<'a>(
@@ -541,6 +543,23 @@ impl ClientHubWindow {
         v
     }
 
+    pub unsafe fn handle_escape_key(&self, target_hwnd: HWND) -> bool {
+        if HUB_PTR.is_null() || IsWindowVisible(self.hwnd) == 0 {
+            return false;
+        }
+        let s = &mut *HUB_PTR;
+        let is_hub_tree = target_hwnd == self.hwnd
+            || target_hwnd == s.edit_search
+            || target_hwnd == s.edit_promo
+            || target_hwnd == s.edit_chat
+            || GetAncestor(target_hwnd, GA_ROOT) == self.hwnd;
+        if is_hub_tree {
+            hide_hub_to_tray(self.hwnd);
+            return true;
+        }
+        false
+    }
+
     pub unsafe fn handle_enter_key(&self, target_hwnd: HWND) -> bool {
         if HUB_PTR.is_null() {
             return false;
@@ -686,20 +705,26 @@ unsafe fn fill_rounded_rect(hdc: HDC, r: &RECT, fill: COLORREF, border: COLORREF
     DeleteObject(pen);
 }
 
+unsafe fn hide_hub_to_tray(hwnd: HWND) {
+    let was_visible = IsWindowVisible(hwnd) != 0;
+    ShowWindow(hwnd, SW_HIDE);
+    if was_visible && !HUB_PTR.is_null() {
+        (*HUB_PTR).hide_hint_requested = true;
+    }
+}
+
 unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_HIDE);
-            if !HUB_PTR.is_null() {
-                (*HUB_PTR).hide_hint_requested = true;
-            }
+            hide_hub_to_tray(hwnd);
             0
         }
-        WM_SYSCOMMAND_MSG if (wparam & 0xFFF0) == SC_MINIMIZE_CMD => {
-            ShowWindow(hwnd, SW_HIDE);
-            if !HUB_PTR.is_null() {
-                (*HUB_PTR).hide_hint_requested = true;
-            }
+        WM_SYSCOMMAND_MSG if matches!(wparam & 0xFFF0, SC_MINIMIZE_CMD | SC_CLOSE_CMD) => {
+            hide_hub_to_tray(hwnd);
+            0
+        }
+        WM_KEYDOWN if wparam == VK_ESCAPE_KEY => {
+            hide_hub_to_tray(hwnd);
             0
         }
         WM_ACTIVATE => {
@@ -859,9 +884,8 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     IDC_HUB_WIDGET_TOGGLE => {
                         s.toggle_widget_requested = true;
                     }
-                    IDC_HUB_HIDE => {
-                        ShowWindow(hwnd, SW_HIDE);
-                        s.hide_hint_requested = true;
+                    IDC_HUB_HIDE if code == 0 => {
+                        hide_hub_to_tray(hwnd);
                     }
                     IDC_HUB_END_SESSION => {
                         let _ = send_end_or_logout_with_confirm(hwnd, &s.client, &s.session);
@@ -1034,8 +1058,12 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 DrawTextW(mem, wide(&timer_txt).as_ptr(), -1, &mut tmr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 let sub_txt = if s.session.mode == "open_time" {
-                    let due = open_time_billable_pesos(s.session.elapsed_seconds, s.session.rate_seconds_per_peso.max(10), s.session.min_open_pesos);
-                    format!("Due: ₱{due}  •  {}", format_rate_summary(s.session.rate_seconds_per_peso))
+                    let due = open_time_session_billable_pesos(s.session.elapsed_seconds, s.session.rate_seconds_per_peso.max(10), s.session.min_open_pesos);
+                    if s.session.min_open_pesos > 1 {
+                        format!("Due: ₱{due} (Min ₱{})  •  {}", s.session.min_open_pesos, format_rate_summary(s.session.rate_seconds_per_peso))
+                    } else {
+                        format!("Due: ₱{due}  •  {}", format_rate_summary(s.session.rate_seconds_per_peso))
+                    }
                 } else if let Some(bal) = s.member_balance_centavos {
                     format!("Wallet: {}  •  {}", format_pesos_exact(bal), format_rate_summary(s.session.rate_seconds_per_peso))
                 } else {

@@ -1,9 +1,9 @@
 use crate::billing::session_sm::{tick_station_one_second, ActiveSessionView, StationRuntime, StationState, TickEvent};
 use crate::billing::{
     can_void_in_cancel_grace, member_accrued_deduction_centavos, member_max_playable_seconds,
-    open_time_billable_centavos,
+    open_time_session_billable_centavos,
 };
-use crate::config::{monotonic_ms, now_utc_ms, DataPaths};
+use crate::config::{monotonic_ms, now_utc_ms, DataPaths, DEFAULT_MIN_OPEN_PESOS};
 use crate::db::repo::SessionRecord;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -130,7 +130,7 @@ impl ServerState {
             idle_shutdown_minutes: p.idle_shutdown_minutes,
             disconnect_grace_seconds: p.disconnect_grace_seconds,
             seconds_per_peso: t.as_ref().map(|x| x.seconds_per_peso).unwrap_or(360),
-            min_open_pesos: t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1),
+            min_open_pesos: t.as_ref().map(|x| x.min_open_pesos).unwrap_or(DEFAULT_MIN_OPEN_PESOS),
             app_allowlist_csv: p.app_allowlist_csv,
             app_catalog: catalog,
         }
@@ -147,7 +147,7 @@ impl ServerState {
     fn build_session_sync(&self, st: &StationRuntime) -> WireMessage {
         let t = self.db.default_tariff().ok();
         let default_rate = t.as_ref().map(|x| x.seconds_per_peso).unwrap_or(360);
-        let default_min = t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1);
+        let default_min = t.as_ref().map(|x| x.min_open_pesos).unwrap_or(DEFAULT_MIN_OPEN_PESOS);
         if let Some(s) = &st.session {
             WireMessage::SessionSync {
                 session_id: Some(s.id.clone()),
@@ -250,7 +250,7 @@ impl LanServer {
         for rec in recovered {
             if let Some(st) = stations.get_mut(&rec.terminal_id) {
                 if rec.state == "checkout_pending" {
-                    let amt = open_time_billable_centavos(
+                    let amt = open_time_session_billable_centavos(
                         rec.elapsed_seconds,
                         rec.rate_seconds_per_peso,
                         default_min,
@@ -1126,7 +1126,7 @@ impl LanServer {
 
         match sess.mode.as_str() {
             "open_time" => {
-                let amount = open_time_billable_centavos(
+                let amount = open_time_session_billable_centavos(
                     sess.elapsed_seconds,
                     sess.rate_seconds_per_peso,
                     sess.min_open_pesos,
@@ -1966,7 +1966,7 @@ fn process_client_message(
                 if let Some((sess, name)) = info {
                     if sess.mode == "open_time" {
                         let min_open = sess.min_open_pesos;
-                        let amt = open_time_billable_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso, min_open);
+                        let amt = open_time_session_billable_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso, min_open);
                         let _ = db.set_session_state(&sess.id, "checkout_pending", sess.elapsed_seconds, amt);
                         let grace = db.load_global_policies().cancel_grace_seconds;
                         state.lock().pending_checkouts.push(PendingCheckout {

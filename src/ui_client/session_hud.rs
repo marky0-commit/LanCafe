@@ -1,4 +1,4 @@
-use crate::billing::open_time_billable_pesos;
+use crate::billing::open_time_session_billable_pesos;
 use crate::config::{format_duration_hms, format_pesos_exact, monotonic_ms, WM_APP_OPEN_HUB};
 use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::{AppCatalogEntry, WireMessage};
@@ -805,7 +805,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, rgb(0xEE, 0xF2, 0xF7));
                 let txt = if s.state.session.mode == "open_time" {
-                    let due = open_time_billable_pesos(
+                    let due = open_time_session_billable_pesos(
                         s.state.session.elapsed_seconds,
                         s.state.session.rate_seconds_per_peso.max(10),
                         s.state.session.min_open_pesos,
@@ -956,12 +956,16 @@ unsafe extern "system" fn desk_widget_wnd_proc(hwnd: HWND, msg: u32, wparam: WPA
                 SelectObject(hdc, s.font_small);
                 SetTextColor(hdc, rgb(0x94, 0xA3, 0xB8));
                 let sub = if s.state.session.mode == "open_time" {
-                    let due = open_time_billable_pesos(
+                    let due = open_time_session_billable_pesos(
                         s.state.session.elapsed_seconds,
                         s.state.session.rate_seconds_per_peso.max(10),
                         s.state.session.min_open_pesos,
                     );
-                    format!("Current Bill: ₱{due}")
+                    if s.state.session.min_open_pesos > 1 {
+                        format!("Current Bill: ₱{due} (Min ₱{})", s.state.session.min_open_pesos)
+                    } else {
+                        format!("Current Bill: ₱{due}")
+                    }
                 } else if let Some(bal) = s.state.member_balance_centavos {
                     format!("Wallet Balance: {}", format_pesos_exact(bal))
                 } else {

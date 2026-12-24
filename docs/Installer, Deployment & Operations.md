@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.6.0
+status: phase-2-v1.6.1
 updated: 2026-12-24
 ---
 
@@ -130,6 +130,11 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
 
 - **Client Install Auto-Restart (Removed `"Launch Client Now"`):** Completing a fresh Client install or role-switch to Client in `LanCafe-Setup.exe` schedules an automatic Windows restart (`shutdown /r /t 4`, hidden `CREATE_NO_WINDOW`) with an immediate `[Restart Windows Now]` button instead of launching the lock overlay over Setup. Update/Repair restarts `LanCafeClientSvc` without forcing a reboot.
 - **Remote Client IPv4 & DNS Configuration (`src/service/network_cfg.rs`):** Server can remotely view and edit a Client PC's LAN IPv4 (DHCP or Static IP / Subnet Mask / Gateway) and DNS servers (DHCP or Primary/Secondary DNS, plus Bulk DNS for multi-selected PCs) via hidden `netsh interface ipv4`, with an automatic **30-second safety rollback** if a bad static IP breaks Server connectivity.
+
+## v1.6.1 Supervisor Mutex Check & Duplicate Launch Hardening
+
+- **`LanCafeClientSvc` Single-Instance Awareness (`src/service/launcher.rs` + `src/config.rs`):** Before spawning `--client-agent`, `run_agent_supervisor` checks `is_client_single_instance_active()` (`OpenMutexW(SYNCHRONIZE, 0, "Global\\LanCafeClientInstance")`). When an interactive agent is already running (e.g., started by LAN Auto-Updater), the supervisor waits cleanly (`500ms`) instead of spawning duplicate processes every `250ms`.
+- **Silent Duplicate `--client-agent` Exit (`src/bin/client.rs`):** Only explicit user launches (`--open-hub` via `LanCafe Games.lnk` or bare `LanCafeClient.exe`) signal `signal_open_client_hub`; background `--client-agent` launches exit silently without popping open a hidden Client Hub.
 
 ## Related Notes
 

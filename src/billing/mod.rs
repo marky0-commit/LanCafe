@@ -46,6 +46,42 @@ pub fn open_time_billable_centavos(elapsed_seconds: i64, seconds_per_peso: i64, 
     open_time_billable_pesos(elapsed_seconds, seconds_per_peso, min_open_pesos).saturating_mul(100)
 }
 
+/// Active Open Time session billable pesos (includes starting minimum floor even at `elapsed_seconds == 0`,
+/// so a session with Min ₱5 starts at ₱5 immediately and only climbs above ₱5 once usage exceeds ₱5 worth of time).
+/// Accidental starts can still be voided at ₱0 during the Cancel Grace window.
+pub fn open_time_session_billable_pesos(
+    elapsed_seconds: i64,
+    seconds_per_peso: i64,
+    min_open_pesos: i64,
+) -> i64 {
+    if seconds_per_peso <= 0 {
+        return 0;
+    }
+    let floor = min_open_pesos.max(0);
+    if elapsed_seconds <= 0 {
+        return floor;
+    }
+    let raw_pesos = (elapsed_seconds + seconds_per_peso - 1) / seconds_per_peso;
+    raw_pesos.max(floor)
+}
+
+pub fn open_time_session_billable_centavos(
+    elapsed_seconds: i64,
+    seconds_per_peso: i64,
+    min_open_pesos: i64,
+) -> i64 {
+    open_time_session_billable_pesos(elapsed_seconds, seconds_per_peso, min_open_pesos)
+        .saturating_mul(100)
+}
+
+/// Returns how many whole minutes the starting minimum Open Time charge covers before the bill climbs.
+pub fn open_time_included_minutes(seconds_per_peso: i64, min_open_pesos: i64) -> i64 {
+    if seconds_per_peso <= 0 || min_open_pesos <= 0 {
+        return 0;
+    }
+    min_open_pesos.saturating_mul(seconds_per_peso) / 60
+}
+
 pub fn can_void_in_cancel_grace(elapsed_seconds: i64, cancel_grace_seconds: i64) -> bool {
     cancel_grace_seconds > 0 && elapsed_seconds <= cancel_grace_seconds
 }
@@ -100,6 +136,25 @@ mod tests {
         assert_eq!(open_time_billable_pesos(240, 240, 1), 1); // PHP 1 = 4 min
         assert_eq!(open_time_billable_pesos(241, 240, 1), 2);
         assert_eq!(open_time_billable_pesos(3600, 240, 1), 15);
+    }
+
+    #[test]
+    fn open_time_starting_minimum_floor_and_climb() {
+        // PHP 1 = 6 min (360s), Min starting charge = PHP 5 (covers 0..=30 min)
+        assert_eq!(open_time_included_minutes(360, 5), 30);
+        assert_eq!(open_time_session_billable_pesos(0, 360, 5), 5);
+        assert_eq!(open_time_session_billable_pesos(1, 360, 5), 5);
+        assert_eq!(open_time_session_billable_pesos(600, 360, 5), 5);   // 10m -> still PHP 5
+        assert_eq!(open_time_session_billable_pesos(1800, 360, 5), 5);  // 30m -> still PHP 5
+        assert_eq!(open_time_session_billable_pesos(1801, 360, 5), 6);  // 30m 01s -> climbs to PHP 6
+        assert_eq!(open_time_session_billable_pesos(2160, 360, 5), 6);  // 36m -> PHP 6
+        assert_eq!(open_time_session_billable_pesos(2161, 360, 5), 7);  // 36m 01s -> PHP 7
+        assert_eq!(open_time_session_billable_pesos(3600, 360, 5), 10); // 60m -> PHP 10
+        assert_eq!(open_time_session_billable_pesos(3660, 360, 5), 11); // 61m -> PHP 11
+        // Custom min PHP 10 (covers first 60m)
+        assert_eq!(open_time_included_minutes(360, 10), 60);
+        assert_eq!(open_time_session_billable_pesos(3000, 360, 10), 10);
+        assert_eq!(open_time_session_billable_pesos(3601, 360, 10), 11);
     }
 
     #[test]

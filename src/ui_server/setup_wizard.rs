@@ -1,6 +1,7 @@
 use crate::config::{
     detect_hostname, hash_password, AppConfig, AppRole, DataPaths, ExistingInstallInfo,
-    APP_VERSION, DEFAULT_INSTALL_DIR, DEFAULT_SECONDS_PER_PESO, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
+    APP_VERSION, DEFAULT_INSTALL_DIR, DEFAULT_MIN_OPEN_PESOS, DEFAULT_SECONDS_PER_PESO,
+    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
 };
 use crate::net::discovery::{discover_server, DiscoveredServer};
 use crate::security::policies::{compute_drive_mask, format_drive_mask_label};
@@ -35,6 +36,7 @@ pub struct SetupWizardApp {
     admin_user: String,
     admin_pass: String,
     minutes_per_peso: i64,
+    min_open_pesos: i64,
     station_name: String,
     udp_port: u16,
     tcp_port: u16,
@@ -94,6 +96,7 @@ impl SetupWizardApp {
             // v1.4.1 Security Gate: blank required password on fresh installs (no hardcoded default)
             admin_pass: String::new(),
             minutes_per_peso: DEFAULT_SECONDS_PER_PESO / 60,
+            min_open_pesos: DEFAULT_MIN_OPEN_PESOS,
             station_name: if cfg.station_name.is_empty() {
                 detect_hostname()
             } else {
@@ -180,6 +183,7 @@ impl SetupWizardApp {
             admin_pass: String::new(),
             admin_pass_hash: None,
             default_rate_sec: DEFAULT_SECONDS_PER_PESO,
+            default_min_open_pesos: DEFAULT_MIN_OPEN_PESOS,
             is_server,
             preserve_existing_config: true,
         };
@@ -244,6 +248,7 @@ impl SetupWizardApp {
             admin_pass: String::new(),
             admin_pass_hash: Some(offline_hash),
             default_rate_sec: (self.minutes_per_peso.max(1)) * 60,
+            default_min_open_pesos: self.min_open_pesos.max(0),
             is_server: self.selected_role == AppRole::Server,
             preserve_existing_config: false,
         };
@@ -627,8 +632,24 @@ impl eframe::App for SetupWizardApp {
                                             RichText::new(format!(
                                                 "₱10 = {}m  |  61m Open = ₱{}",
                                                 self.minutes_per_peso * 10,
-                                                (61 + self.minutes_per_peso - 1) / self.minutes_per_peso
+                                                ((61 + self.minutes_per_peso - 1) / self.minutes_per_peso).max(self.min_open_pesos)
                                             ))
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Open Time Min Charge:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.min_open_pesos).range(0..=500).prefix("₱"))
+                                            .on_hover_text("Minimum starting charge for Open Time (e.g. ₱5 covers first 30m, only climbs after)");
+                                        let inc_m = self.min_open_pesos * self.minutes_per_peso;
+                                        ui.label(
+                                            RichText::new(if self.min_open_pesos > 0 {
+                                                format!("Starts at ₱{} (covers first {inc_m}m, climbs after)", self.min_open_pesos)
+                                            } else {
+                                                "No minimum floor (per-peso from minute 1)".into()
+                                            })
                                             .color(p.text_muted),
                                         );
                                     });

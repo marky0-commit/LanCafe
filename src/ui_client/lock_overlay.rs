@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT,
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -310,6 +310,13 @@ pub fn run_win32_client_loop(
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Support Esc key to cleanly hide Client Hub to tray from any child input control
+            if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize && !OVERLAY_PTR.is_null() {
+                let s = &mut *OVERLAY_PTR;
+                if s.hub.handle_escape_key(msg.hwnd) {
+                    continue;
+                }
+            }
             // Support Enter-key submission directly inside Lock Screen & Client Hub inputs
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize && !OVERLAY_PTR.is_null() {
                 let s = &mut *OVERLAY_PTR;

@@ -8,7 +8,7 @@ aliases:
   - Billing
   - Billing Engine
   - Tariffs
-status: phase-2-v1.6.0
+status: phase-2-v1.6.1
 updated: 2026-12-24
 ---
 
@@ -38,10 +38,12 @@ In the Server Left Inspector (and quick wallet controls on the Members tab):
 ## Core Billing Formulas (Default `₱1 = 6 minutes = 360s`)
 
 - **Prepaid:** $\text{AllocatedSeconds} = \text{PaidPesos} \times s_{\text{peso}}$.
-- **Open Time (Ceiling Peso Rounding):**
-  $$\text{BillablePesos} = \max\left(P_{\min}, \frac{S_{\text{elapsed}} + s_{\text{peso}} - 1}{s_{\text{peso}}}\right) \quad (S_{\text{elapsed}} > 0)$$
-  Examples at `360s`: `60m (3600s) → ₱10`, `61m (3660s) → ₱11`, `6m (360s) → ₱1`, `7m (420s) → ₱2`.
-- **Cancel Grace Void:** Open Time stopped within `cancel_grace_seconds` (`30s` default) can be voided as `₱0`.
+- **Open Time (Configurable Starting Minimum + Ceiling Peso Rounding, `v1.6.1`):**
+  - Default starting minimum charge is **`₱5`** (`DEFAULT_MIN_OPEN_PESOS = 5`, configurable live `₱0–₱500` in **Rates & Promos**, **Settings**, and **Server Setup Wizard**; existing upgraded databases preserve their saved value cleanly).
+  - Formula (`open_time_session_billable_pesos`):
+    $$\text{BillablePesos} = \begin{cases} P_{\min} & S_{\text{elapsed}} \le 0 \\ \max\left(P_{\min}, \left\lceil \frac{S_{\text{elapsed}}}{s_{\text{peso}}} \right\rceil\right) & S_{\text{elapsed}} > 0 \end{cases}$$
+  - Example at default `₱1 = 6 min (360s)` with **`Min ₱5`**: any session from `00:00:00` up to **`30:00`** bills **`₱5`** (customers who use less than ₱5 worth of time still pay ₱5), and the bill only climbs once usage exceeds `30m` (`30:01 → ₱6`, `36:01 → ₱7`, `60:00 → ₱10`, `61:00 → ₱11`).
+- **Cancel Grace Void:** Open Time stopped within `cancel_grace_seconds` (`30s` default) can still be voided at `₱0` via **`Void (Grace Period)`** in Checkout (logged to audit history).
 - **Promo Bundles, Vouchers, Transfers, Shifts/Z-Reading & CSV Export:** Unchanged and preserved cleanly from v1.0.
 
 ## Crash, Brownout & Offline Continuity

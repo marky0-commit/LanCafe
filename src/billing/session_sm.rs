@@ -1,5 +1,5 @@
 use crate::billing::{
-    member_accrued_deduction_centavos, open_time_billable_centavos,
+    member_accrued_deduction_centavos, open_time_session_billable_centavos,
 };
 use crate::config::now_utc_ms;
 use crate::net::protocol::ClientNetworkConfig;
@@ -92,7 +92,7 @@ impl ActiveSessionView {
 
     pub fn current_due_centavos(&self) -> i64 {
         match self.mode.as_str() {
-            "open_time" => open_time_billable_centavos(
+            "open_time" => open_time_session_billable_centavos(
                 self.elapsed_seconds,
                 self.rate_seconds_per_peso,
                 self.min_open_pesos,

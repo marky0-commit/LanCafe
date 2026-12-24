@@ -3,7 +3,7 @@ pub mod sqlite;
 
 use crate::config::{
     hash_password, now_utc_ms, DEFAULT_ALLOWLIST_CSV, DEFAULT_HIDDEN_DRIVES_MASK,
-    DEFAULT_SECONDS_PER_PESO,
+    DEFAULT_MIN_OPEN_PESOS, DEFAULT_SECONDS_PER_PESO,
 };
 use crate::error::AppResult;
 use parking_lot::Mutex;
@@ -57,11 +57,15 @@ impl Database {
             &[],
         );
 
-        // Seed default Standard Rate: PHP 1 = 6 minutes (360 seconds), PHP 10 = 60 min
+        // Seed default Standard Rate: PHP 1 = 6 minutes (360s), default Open Time min starting charge = PHP 5
         conn.execute(
             "INSERT OR IGNORE INTO tariffs (id, name, seconds_per_peso, min_open_pesos, is_default, updated_utc_ms) \
-             VALUES (1, 'Standard Rate', ?1, 1, 1, ?2)",
-            &[SqlParam::Int(DEFAULT_SECONDS_PER_PESO), SqlParam::Int(now)],
+             VALUES (1, 'Standard Rate', ?1, ?2, 1, ?3)",
+            &[
+                SqlParam::Int(DEFAULT_SECONDS_PER_PESO),
+                SqlParam::Int(DEFAULT_MIN_OPEN_PESOS),
+                SqlParam::Int(now),
+            ],
         )?;
 
         // Seed default Promo Bundles (#8)

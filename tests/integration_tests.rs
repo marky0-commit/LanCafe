@@ -909,3 +909,116 @@ fn rate_synced_prepaid_time_share_and_remote_network_config_loopback() {
     drop(server);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn open_time_starting_minimum_charge_and_live_owner_update() {
+    let scratch = test_scratch_dir("open_time_min_v161");
+    let srv_paths = DataPaths::from_root(scratch.join("server_data"));
+    srv_paths.ensure_dirs().unwrap();
+    let db = Database::open(&srv_paths.db_file).unwrap();
+
+    // Fresh DB defaults to PHP 5 starting minimum charge for Open Time (PHP 1 = 6 min -> covers 0..=30 min)
+    let def = db.default_tariff().unwrap();
+    assert_eq!(def.seconds_per_peso, 360);
+    assert_eq!(def.min_open_pesos, 5);
+
+    let server = LanServer::start(db.clone(), srv_paths, "127.0.0.1", 0, 0, "MinOpenCafe".into()).unwrap();
+    let cli_paths = DataPaths::from_root(scratch.join("pc01_data"));
+    cli_paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "PC-01".into(),
+        udp_port: server.udp_port,
+        tcp_port: server.tcp_port,
+        manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+        ..AppConfig::default()
+    };
+    let client = LanClient::start_with_hw_salt(
+        cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("open-time-min-pc01".into()),
+    )
+    .unwrap();
+
+    let mut pc1_opt = None;
+    for _ in 0..80 {
+        if let Some(s) = server.list_stations_snapshot().into_iter().find(|s| s.connected) {
+            pc1_opt = Some(s.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pc1 = pc1_opt.expect("PC-01 must connect");
+
+    let set_elapsed = |secs: i64| {
+        server
+            .state
+            .lock()
+            .stations
+            .get_mut(&pc1)
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .elapsed_seconds = secs;
+    };
+
+    // 1. Start Open Time with default Min PHP 5 -> starts immediately at PHP 5 (500 centavos)
+    server.start_open_time(&pc1, Some(1), 360, 5, "Guest").unwrap();
+    {
+        let st = server.state.lock();
+        let sess = st.stations.get(&pc1).unwrap().session.as_ref().unwrap();
+        assert_eq!(sess.current_due_centavos(), 500, "At 0s, Open Time must start at PHP 5");
+    }
+
+    // Play 10 minutes (600s < 30m) -> still PHP 5
+    set_elapsed(600);
+    assert_eq!(
+        server.state.lock().stations.get(&pc1).unwrap().session.as_ref().unwrap().current_due_centavos(),
+        500
+    );
+
+    // Play 30 minutes exact (1800s) -> still PHP 5; 30m 01s (1801s) -> climbs to PHP 6
+    set_elapsed(1800);
+    assert_eq!(
+        server.state.lock().stations.get(&pc1).unwrap().session.as_ref().unwrap().current_due_centavos(),
+        500
+    );
+    set_elapsed(1801);
+    assert_eq!(
+        server.state.lock().stations.get(&pc1).unwrap().session.as_ref().unwrap().current_due_centavos(),
+        600
+    );
+
+    // Stop at 10m (under PHP 5) -> Checkout total due MUST be PHP 5 (500 centavos)
+    set_elapsed(600);
+    let pc = server.stop_session(&pc1, StopReason::CashierStop).unwrap().unwrap();
+    assert_eq!(pc.amount_centavos, 500);
+    assert_eq!(pc.min_open_pesos, 5);
+    let _ = server.settle_checkout(&pc.session_id, 1000, None).unwrap();
+
+    // 2. Owner changes Open Time starting minimum to PHP 10 -> new session starts at PHP 10 and climbs at 60m 01s
+    db.upsert_tariff(Some(1), "Standard Rate", 360, 10, true).unwrap();
+    let updated = db.default_tariff().unwrap();
+    assert_eq!(updated.min_open_pesos, 10);
+    server.start_open_time(&pc1, Some(1), updated.seconds_per_peso, updated.min_open_pesos, "Guest").unwrap();
+    set_elapsed(1200); // 20 min -> still PHP 10
+    assert_eq!(
+        server.state.lock().stations.get(&pc1).unwrap().session.as_ref().unwrap().current_due_centavos(),
+        1000
+    );
+    set_elapsed(3601); // 60m 01s -> climbs to PHP 11
+    assert_eq!(
+        server.state.lock().stations.get(&pc1).unwrap().session.as_ref().unwrap().current_due_centavos(),
+        1100
+    );
+
+    client.stop();
+    server.stop();
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

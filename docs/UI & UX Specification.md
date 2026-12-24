@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.6.0
+status: phase-2-v1.6.1
 updated: 2026-12-24
 ---
 
@@ -93,6 +93,16 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 - **Multi-Select Bulk Time & Bulk DNS:** Toggle **`Multi`** (or `Ctrl+Click` cards/rows, or click **`Sel Idle`**) to select multiple PCs simultaneously and apply Quick Time (`+ Add` / `− Subtract`), custom duration, Open Time, or **`Bulk DNS`** in one click.
 - **Rate-Synced Partial Prepaid Time Share (`Give Time`):** Prepaid Guest modal allowing a PC (e.g., `17 min` left at `₱1 = 6 min`) to share whole-peso increments (`₱1 = 6m` or `₱2 = 12m`) to any connected Idle or Active Prepaid PC, keeping leftover minutes on the source PC by default (with optional `"Lock source PC after sharing"` checkbox).
 - **Remote Client Network Modal (`IP / DNS`):** Per-PC IPv4 & DNS editor (with Cloudflare/Google presets & 30s rollback warning) plus **`Bulk DNS`** modal for multi-selected PCs.
+
+## v1.6.1 Open Time Starting Charge & Client Hub Hide Fix
+
+- **Configurable Open Time Starting Charge (`Min ₱`):**
+  - Editable live in **both** Server **Rates & Promos** AND **Settings** (plus initial **Server Setup Wizard**) with 1-click quick presets (`₱1`, `₱5`, `₱10`, `₱15`, `₱20`) and a custom DragValue (`₱0–₱500`, default `₱5` on fresh installs).
+  - Live preview shows exact covered minutes and climb threshold (e.g., `Open Time starts at ₱5 (0–30m = ₱5) | 31m = ₱6 | 60m = ₱10 | 61m = ₱11`).
+  - Displayed consistently on the **`Start Open Time (Min ₱5)`** button, active Station cards/inspector, Checkout modal, Client Hub, Desktop Widget, and Timer Pill from `00:00:00` onward.
+- **Client Hub Hide / Close Fix:**
+  - Fixed the root cause where `LanCafeClientSvc` spawned duplicate `--client-agent` processes every `250ms` after a LAN auto-update/logon handover, which called `signal_open_client_hub` and popped the Client Hub back onto the screen immediately whenever the user tried to hide or close it.
+  - Clicking **`×`**, **`_`** (Minimize), **`Hide to Tray`**, or pressing **`Esc`** (even while typing inside Search/Promo/Chat boxes) now reliably hides `ClientHubWindow` cleanly to the System Tray until explicitly reopened via the Tray icon, Desktop Widget `[Open Hub]`, or `LanCafe Games.lnk --open-hub`.
 
 ## Related Notes
 

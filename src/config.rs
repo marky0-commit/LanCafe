@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.6.0";
+pub const APP_VERSION: &str = "1.6.1";
 pub const SERVER_EXE_NAME: &str = "LanCafeServer.exe";
 pub const CLIENT_EXE_NAME: &str = "LanCafeClient.exe";
 pub const SETUP_EXE_NAME: &str = "LanCafe-Setup.exe";
@@ -179,6 +179,7 @@ pub const DEFAULT_UDP_PORT: u16 = 49870;
 pub const DEFAULT_TCP_PORT: u16 = 49871;
 pub const DEFAULT_HIDDEN_DRIVES_MASK: u32 = 24; // D: (8) + E: (16)
 pub const DEFAULT_SECONDS_PER_PESO: i64 = 360; // PHP 1 = 6 minutes (PHP 10 = 60 min)
+pub const DEFAULT_MIN_OPEN_PESOS: i64 = 5; // Default Open Time minimum starting charge (PHP 5; configurable 0..=500)
 pub const DEFAULT_ALLOWLIST_CSV: &str =
     "nvcontainer.exe,rtkauduservice64.exe,lghub_agent.exe,vgtray.exe,igfxtray.exe,razercentralservice.exe";
 pub const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\LanCafe";
@@ -784,6 +785,37 @@ unsafe fn sddl_to_security_descriptor(sddl: &str) -> *mut core::ffi::c_void {
     } else {
         std::ptr::null_mut()
     }
+}
+
+/// Checks whether an interactive `LanCafeClient.exe --client-agent` already holds the
+/// single-instance mutex (`Global\LanCafeClientInstance`) without creating or taking ownership.
+/// Used by `LanCafeClientSvc` so it NEVER spawns a duplicate `--client-agent` every 250ms
+/// after an updater restart or logon race (which previously fired `signal_open_client_hub`
+/// repeatedly and prevented the user from hiding/closing the Client Hub!).
+pub fn is_client_single_instance_active(exec_mode: LockExecutionMode) -> bool {
+    if !exec_mode.is_live() {
+        return false;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+
+    for name in [r"Global\LanCafeClientInstance", r"Local\LanCafeClientInstance"] {
+        let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZE_ACCESS, 0, w.as_ptr());
+            if !h.is_null() {
+                let _ = CloseHandle(h);
+                return true;
+            }
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Acquires `Global\LanCafeClientInstance` with an explicit SDDL DACL + optional stale-PID lockfile.
