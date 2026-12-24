@@ -102,6 +102,51 @@ pub fn member_accrued_deduction_centavos(elapsed_seconds: i64, seconds_per_peso:
     pesos.saturating_mul(100)
 }
 
+/// Fair Cafe Prepaid Early-Refund Formula (anti-cheat, pure integer floor):
+/// 1. Only paid Guest Prepaid sessions (`paid_centavos > 0`) are eligible (Free Comp ₱0, Vouchers,
+///    Promo codes, and Shared-In sessions with `paid_centavos == 0` strictly return `0`).
+/// 2. Caps eligible unused whole pesos to `min(remaining / rate_s, paid_centavos / 100)` BEFORE
+///    applying `refund_percent` so redeeming free bonus promo minutes can NEVER inflate a cash refund.
+/// 3. Rounds strictly DOWN to whole pesos (`(eligible * refund_pct) / 100`).
+///    Example at default `50%` & `₱1 = 6m (360s)`:
+///      - `< 12m` left -> `₱0` (non-refundable)
+///      - `12m..=23m` left -> `₱1`
+///      - `30m` (`₱5` face) left -> `₱2`
+///      - `60m` (`₱10` face) left -> `₱5`
+pub fn prepaid_max_refund_pesos(
+    remaining_seconds: i64,
+    rate_seconds_per_peso: i64,
+    paid_centavos: i64,
+    refund_percent: i64,
+) -> i64 {
+    let pct = refund_percent.clamp(0, 100);
+    if pct == 0 || remaining_seconds <= 0 || rate_seconds_per_peso <= 0 || paid_centavos <= 0 {
+        return 0;
+    }
+    let unused_whole_pesos = remaining_seconds / rate_seconds_per_peso;
+    let paid_whole_pesos = paid_centavos / 100;
+    let eligible_pesos = unused_whole_pesos.min(paid_whole_pesos);
+    if eligible_pesos <= 0 {
+        return 0;
+    }
+    (eligible_pesos.saturating_mul(pct)) / 100
+}
+
+pub fn prepaid_max_refund_centavos(
+    remaining_seconds: i64,
+    rate_seconds_per_peso: i64,
+    paid_centavos: i64,
+    refund_percent: i64,
+) -> i64 {
+    prepaid_max_refund_pesos(
+        remaining_seconds,
+        rate_seconds_per_peso,
+        paid_centavos,
+        refund_percent,
+    )
+    .saturating_mul(100)
+}
+
 pub fn format_rate_summary(seconds_per_peso: i64) -> String {
     let mins = seconds_per_peso / 60;
     let secs = seconds_per_peso % 60;
@@ -155,6 +200,27 @@ mod tests {
         assert_eq!(open_time_included_minutes(360, 10), 60);
         assert_eq!(open_time_session_billable_pesos(3000, 360, 10), 10);
         assert_eq!(open_time_session_billable_pesos(3601, 360, 10), 11);
+    }
+
+    #[test]
+    fn prepaid_refund_policy_floor_and_anti_cheat_caps() {
+        // Default 50% at ₱1 = 6 min (360s)
+        assert_eq!(prepaid_max_refund_pesos(0, 360, 1000, 50), 0);
+        assert_eq!(prepaid_max_refund_pesos(660, 360, 1000, 50), 0);   // 11m (< 2 whole pesos) -> ₱0
+        assert_eq!(prepaid_max_refund_pesos(720, 360, 1000, 50), 1);   // 12m (₱2 face) -> ₱1
+        assert_eq!(prepaid_max_refund_pesos(1800, 360, 1000, 50), 2);  // 30m (₱5 face) -> ₱2
+        assert_eq!(prepaid_max_refund_pesos(3600, 360, 1000, 50), 5);  // 60m (₱10 face) -> ₱5
+        assert_eq!(prepaid_max_refund_centavos(1800, 360, 1000, 50), 200);
+
+        // Anti-cheat: Free Comp ₱0 / Voucher / Promo / Shared-in (paid_centavos = 0) -> strictly ₱0
+        assert_eq!(prepaid_max_refund_pesos(7200, 360, 0, 50), 0);
+
+        // Anti-cheat: Paid ₱5 (30m) + free +60m promo code (= 90m / ₱15 remaining)
+        // Must cap eligible unused pesos to ₱5 paid BEFORE applying 50% -> max ₱2 (NOT ₱5!)
+        assert_eq!(prepaid_max_refund_pesos(5400, 360, 500, 50), 2);
+
+        // Policy 0% disables refunds completely
+        assert_eq!(prepaid_max_refund_pesos(3600, 360, 2000, 0), 0);
     }
 
     #[test]

@@ -551,7 +551,14 @@ unsafe fn restore_timer_pill(s: &mut HudShared) {
         ShowWindow(s.btn_desk_end, if can_end { SW_SHOW } else { SW_HIDE });
         SetWindowTextW(
             s.btn_desk_end,
-            wide(if s.state.session.mode == "member" { "Log Out" } else { "End Session" }).as_ptr(),
+            wide(if s.state.session.mode == "member" {
+                "Log Out"
+            } else if s.state.session.mode == "open_time" {
+                "End & Pay"
+            } else {
+                "End Session"
+            })
+            .as_ptr(),
         );
         SetWindowPos(
             s.desk_hwnd,
@@ -690,7 +697,13 @@ unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
     AppendMenuW(menu, MF_STRING, MENU_OPEN_CHAT, wide("Quick Cashier Message...").as_ptr());
     if s.state.session.mode == "member" || s.state.allow_guest_end {
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let end_lbl = if s.state.session.mode == "member" { "Log Out & Save Balance" } else { "End Session" };
+        let end_lbl = if s.state.session.mode == "member" {
+            "Log Out & Save Balance"
+        } else if s.state.session.mode == "open_time" {
+            "End & Pay Cashier"
+        } else {
+            "End Session"
+        };
         AppendMenuW(menu, MF_STRING, MENU_END_SESSION, wide(end_lbl).as_ptr());
     }
     // Intentionally NO Exit / Quit / Close item so customers cannot terminate the client!

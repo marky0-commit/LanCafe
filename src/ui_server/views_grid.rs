@@ -103,32 +103,6 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
         ui.add_space(8.0);
     }
 
-    // Pending checkout alert bar
-    let pending_len = app.server.state.lock().pending_checkouts.len();
-    if pending_len > 0 && app.active_checkout.is_none() {
-        egui::Frame::none()
-            .fill(p.open_time.linear_multiply(0.18))
-            .stroke(Stroke::new(1.5_f32, p.open_time))
-            .rounding(8.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{pending_len} Open Time checkout(s) awaiting payment.")).strong());
-                    if ui
-                        .button("Open Checkout")
-                        .on_hover_text("Open the payment & change calculator modal")
-                        .clicked()
-                    {
-                        if let Some(pc) = app.server.state.lock().pending_checkouts.first().cloned() {
-                            app.tendered_pesos = pc.amount_centavos / 100;
-                            app.active_checkout = Some(pc);
-                        }
-                    }
-                });
-            });
-        ui.add_space(8.0);
-    }
-
     // Structured 32px Action Toolbar with clearly separated groups & vertical dividers
     egui::Frame::none()
         .fill(p.bg_panel)
@@ -1157,29 +1131,8 @@ fn handle_station_double_click(
         quick_start_open_time_for_idle(app, &st.id, &st.display_name);
         return;
     }
-    if let Some(ref sess) = st.session {
-        app.selected_terminal_id = Some(st.id.clone());
-        if sess.mode == "open_time" {
-            // Open Time immediately stops and opens the Checkout settlement modal
-            match app
-                .server
-                .stop_session(&st.id, crate::net::protocol::StopReason::CashierStop)
-            {
-                Ok(Some(pc)) => {
-                    app.tendered_pesos = pc.amount_centavos / 100;
-                    app.active_checkout = Some(pc);
-                }
-                Ok(None) => {}
-                Err(e) => app.toast_error = Some(e.to_string()),
-            }
-        } else {
-            // Prepaid / Member: 1-click confirmation modal prevents misclick loss of remaining time
-            app.confirm_end_station = Some((
-                st.id.clone(),
-                st.display_name.clone(),
-                sess.mode.clone(),
-            ));
-        }
+    if st.session.is_some() {
+        app.request_end_station_session(st);
     }
 }
 

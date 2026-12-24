@@ -25,12 +25,11 @@ struct InspectorMetrics {
 
 impl InspectorMetrics {
     fn for_viewport(avail_h: f32, has_session: bool) -> Self {
-        // Reserve exact non-button chrome (card borders/padding, titles, timer readout, tariff combo, gaps)
-        // so BOTH Idle and Active inspectors fit 100% inside the viewport with ZERO bottom clipping & ZERO scroll!
-        let chrome_h = if has_session { 270.0 } else { 188.0 };
-        let rows = if has_session { 8.6_f32 } else { 8.5_f32 };
-        let btn_h = ((avail_h - chrome_h) / rows).clamp(27.0, 42.0).floor();
-        let cta_h = (btn_h + 2.0).clamp(29.0, 44.0);
+        // Reserve exact non-button chrome (Live Screen & IP/DNS removed -> cleaner cashier focus & roomier buttons!)
+        let chrome_h = if has_session { 220.0 } else { 142.0 };
+        let rows = if has_session { 7.6_f32 } else { 7.5_f32 };
+        let btn_h = ((avail_h - chrome_h) / rows).clamp(28.0, 44.0).floor();
+        let cta_h = (btn_h + 2.0).clamp(30.0, 46.0);
         let card_pad = ((avail_h - 480.0) / 80.0 + 7.0).clamp(6.0, 12.0).floor();
         let section_gap = ((avail_h - 480.0) / 90.0 + 6.0).clamp(5.0, 11.0).floor();
         let row_gap = ((avail_h - 480.0) / 100.0 + 4.0).clamp(4.0, 8.0).floor();
@@ -298,39 +297,6 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 });
             });
         }
-
-        ui.add_space(m.row_gap);
-        ui.add_enabled_ui(st.connected, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                let live_btn = egui::Button::new(RichText::new("Live Screen").strong().size(m.font_btn))
-                    .stroke(Stroke::new(1.0_f32, if st.connected { p.accent.linear_multiply(0.85) } else { p.border }));
-                if ui
-                    .add_sized(Vec2::new(col2_w, m.btn_h), live_btn)
-                    .on_hover_text(if st.connected {
-                        "Open sharp 1280×720 live view (4–5 FPS) for this Client PC"
-                    } else {
-                        "Station must be connected to stream its screen"
-                    })
-                    .clicked()
-                {
-                    app.focus_live_station_id = Some(st.id.clone());
-                }
-
-                let net_btn = egui::Button::new(RichText::new("IP / DNS").strong().size(m.font_btn))
-                    .stroke(Stroke::new(1.0_f32, p.border));
-                if ui
-                    .add_sized(Vec2::new(col2_w, m.btn_h), net_btn)
-                    .on_hover_text("Remotely view or change this Client PC's IPv4 (DHCP/Static) and DNS servers (with 30s safety rollback)")
-                    .clicked()
-                {
-                    app.net_cfg_terminal_id = Some(st.id.clone());
-                    app.net_cfg_loaded_from_client = false;
-                    app.server.request_network_config(&st.id);
-                    app.show_net_cfg_modal = true;
-                }
-            });
-        });
     });
 
     ui.add_space(m.section_gap);
@@ -717,17 +683,10 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                             .fill(p.bg_panel)
                             .stroke(Stroke::new(1.0_f32, p.offline.linear_multiply(0.8))),
                     )
-                    .on_hover_text("End this session, close customer apps, wipe clipboard, and lock the PC (or double-click PC card)")
+                    .on_hover_text("End this session and lock the PC (Prepaid prompts for fair refund if eligible; otherwise ends immediately)")
                     .clicked()
                 {
-                    match app.server.stop_session(&st.id, crate::net::protocol::StopReason::CashierStop) {
-                        Ok(Some(pc)) => {
-                            app.tendered_pesos = pc.amount_centavos / 100;
-                            app.active_checkout = Some(pc);
-                        }
-                        Ok(None) => {}
-                        Err(e) => app.toast_error = Some(e.to_string()),
-                    }
+                    app.request_end_station_session(&st);
                 }
             } else if state == StationState::PendingApproval {
                 if ui
@@ -981,28 +940,18 @@ fn render_multi_select_inspector(
                 .color(p.prepaid),
         );
         ui.add_space(m.row_gap);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-            if ui
-                .add_sized(Vec2::new(col2_w, m.btn_h), egui::Button::new(RichText::new("Bulk DNS").size(m.font_btn)))
-                .on_hover_text("Push DNS servers (DHCP or Primary/Secondary) to all selected connected PCs")
-                .clicked()
-            {
-                app.show_bulk_dns_modal = true;
+        if ui
+            .add_sized(Vec2::new(inner_w, m.btn_h), egui::Button::new(RichText::new("Clear Multi-Selection").size(m.font_btn)))
+            .on_hover_text("Return to single-station selection (Shortcut: Esc). Bulk DNS is available in the top toolbar.")
+            .clicked()
+        {
+            app.selected_terminal_ids.clear();
+            app.multi_select_mode = false;
+            if let Some(first) = selected.first() {
+                app.selected_terminal_id = Some(first.id.clone());
+                app.selected_terminal_ids.insert(first.id.clone());
             }
-            if ui
-                .add_sized(Vec2::new(col2_w, m.btn_h), egui::Button::new(RichText::new("Clear Sel").size(m.font_btn)))
-                .on_hover_text("Return to single-station selection (Shortcut: Esc)")
-                .clicked()
-            {
-                app.selected_terminal_ids.clear();
-                app.multi_select_mode = false;
-                if let Some(first) = selected.first() {
-                    app.selected_terminal_id = Some(first.id.clone());
-                    app.selected_terminal_ids.insert(first.id.clone());
-                }
-            }
-        });
+        }
     });
 
     ui.add_space(m.section_gap);

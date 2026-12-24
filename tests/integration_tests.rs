@@ -1248,3 +1248,177 @@ fn atomic_session_swap_and_server_side_member_login() {
     drop(server);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn prepaid_refund_anti_cheat_and_offline_open_time_checkout_survival() {
+    let scratch = test_scratch_dir("v173_refund_offline_ot");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli1_paths = DataPaths::from_root(scratch.join("cli1").join("data"));
+    let cli2_paths = DataPaths::from_root(scratch.join("cli2").join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli1_paths.ensure_dirs().unwrap();
+    cli2_paths.ensure_dirs().unwrap();
+
+    let db1 = Database::open(&srv_paths.db_file).unwrap();
+    let shift_id = db1.open_shift(None, "admin", 50_000).unwrap();
+    let server1 = LanServer::start(db1.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "CafeV173".into()).unwrap();
+    let fixed_tcp = server1.tcp_port;
+
+    let c1 = LanClient::start_with_hw_salt(
+        AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+            ..AppConfig::default()
+        },
+        cli1_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("v173-pc01".into()),
+    )
+    .unwrap();
+    let c2 = LanClient::start_with_hw_salt(
+        AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-02".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+            ..AppConfig::default()
+        },
+        cli2_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("v173-pc02".into()),
+    )
+    .unwrap();
+
+    let mut both_up = false;
+    for _ in 0..80 {
+        let snaps = server1.list_stations_snapshot();
+        if snaps.len() == 2 && snaps.iter().all(|s| s.connected) {
+            both_up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(both_up, "Both clients must connect");
+
+    let snaps = server1.list_stations_snapshot();
+    let pc1 = snaps.iter().find(|s| s.display_name == "PC-01").unwrap().id.clone();
+    let pc2 = snaps.iter().find(|s| s.display_name == "PC-02").unwrap().id.clone();
+
+    // 1. Anti-cheat Prepaid Refund:
+    // Start ₱10 (60m) Prepaid on PC-01, simulate 30m used (1800s left = ₱5 face value).
+    // At default 50% policy -> max refund is ₱2 (₱3 MUST be rejected!).
+    server1.start_prepaid(&pc1, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+    let _ = server1.toggle_pause(&pc1).unwrap();
+    {
+        let mut st = server1.state.lock();
+        st.stations.get_mut(&pc1).unwrap().session.as_mut().unwrap().elapsed_seconds = 1800;
+    }
+    assert!(
+        server1.stop_and_refund_prepaid(&pc1, 3).is_err(),
+        "Refunding ₱3 when 50% of 30m (₱5) is ₱2 MUST be rejected"
+    );
+    let refunded_c = server1.stop_and_refund_prepaid(&pc1, 2).unwrap();
+    assert_eq!(refunded_c, 200);
+    // Double-refund MUST fail cleanly
+    assert!(server1.stop_and_refund_prepaid(&pc1, 1).is_err());
+
+    // Verify Shift Z-Reading deducted exact ₱2 (₱10 paid - ₱2 refund = ₱8 net sales)
+    let z = db1.compute_z_reading(Some(shift_id)).unwrap();
+    assert_eq!(z.prepaid_centavos, 1000);
+    assert_eq!(z.refund_void_centavos, -200);
+    assert_eq!(z.net_sales_centavos, 800);
+
+    // Anti-cheat: Free Comp ₱0 Prepaid MUST be rejected for any cash refund
+    server1.start_prepaid(&pc1, 0, 3600, Some(1), None, 360, "Guest (Comp)").unwrap();
+    assert!(
+        server1.stop_and_refund_prepaid(&pc1, 1).is_err(),
+        "Free Comp ₱0 session MUST NOT allow cash refund"
+    );
+    let _ = server1.stop_session(&pc1, StopReason::CashierStop).unwrap();
+
+    // Anti-cheat: Paid ₱5 (30m) + free +60m comp bonus (= 90m / ₱15 remaining) -> capped at 50% of ₱5 = ₱2!
+    server1.start_prepaid(&pc1, 500, 1800, Some(1), None, 360, "Guest").unwrap();
+    server1.adjust_session_time(&pc1, 3600, 0).unwrap();
+    assert!(
+        server1.stop_and_refund_prepaid(&pc1, 3).is_err(),
+        "Free bonus minutes must NEVER inflate refund above 50% of actual cash paid"
+    );
+    assert_eq!(server1.stop_and_refund_prepaid(&pc1, 2).unwrap(), 200);
+
+    // 2. Open Time Offline Self-End + Server Crash/Restart Survival (ZERO unpaid escape!)
+    let ot_rec = server1.start_open_time(&pc2, Some(1), 360, 5, "Guest").unwrap();
+    // Wait for Client PC-02 to receive SessionStart
+    let mut c2_active = false;
+    for _ in 0..60 {
+        if c2.state.lock().session_id.as_deref() == Some(ot_rec.id.as_str()) {
+            c2_active = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(c2_active, "PC-02 must receive Open Time start");
+
+    // Simulate Server crash/outage while PC-02 is playing Open Time
+    server1.stop();
+    drop(server1);
+    drop(db1);
+
+    // Wait for PC-02 to detect disconnect, then customer clicks "End & Pay Cashier" OFFLINE!
+    for _ in 0..80 {
+        if !c2.connected.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    {
+        // Give 40m elapsed (2400s -> ₱7 at ₱1/6m, > Min ₱5)
+        c2.state.lock().elapsed_seconds = 2400;
+    }
+    c2.request_self_end_session(ot_rec.id.clone(), false);
+    assert!(!c2.state.lock().active, "PC-02 must lock immediately on offline Open Time end");
+    assert!(c2.state.lock().completed_offline, "PC-02 must mark completed_offline for reconciliation");
+
+    // Bring Server back up on the same port -> PC-02 reconnects & reconciles into unpaid PendingCheckout!
+    let db2 = Database::open(&srv_paths.db_file).unwrap();
+    let server2 = LanServer::start(db2.clone(), srv_paths.clone(), "127.0.0.1", 0, fixed_tcp, "CafeV173".into()).unwrap();
+
+    let mut checkout_arrived = false;
+    for _ in 0..100 {
+        let st = server2.state.lock();
+        if let Some(pc) = st.pending_checkouts.iter().find(|p| p.session_id == ot_rec.id) {
+            assert_eq!(pc.amount_centavos, 700, "Offline-ended 40m Open Time must bill exact ₱7");
+            assert!(pc.from_client_self_end);
+            assert!(st.unpaid_alert_seq >= 1, "Unpaid alert sequence must trigger Server checkout popup");
+            checkout_arrived = true;
+            break;
+        }
+        drop(st);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(checkout_arrived, "Offline-ended Open Time MUST create an unpaid PendingCheckout on Server reconnect");
+
+    // Simulate a SECOND Server restart BEFORE cashier collects payment -> unpaid ₱7 bill MUST survive in SQLite!
+    server2.stop();
+    drop(server2);
+    drop(db2);
+    let db3 = Database::open(&srv_paths.db_file).unwrap();
+    let server3 = LanServer::start(db3, srv_paths, "127.0.0.1", 0, fixed_tcp, "CafeV173".into()).unwrap();
+    {
+        let st = server3.state.lock();
+        let survived = st.pending_checkouts.iter().find(|p| p.session_id == ot_rec.id);
+        assert!(survived.is_some(), "Unpaid checkout_pending MUST survive Server restart");
+        assert_eq!(survived.unwrap().amount_centavos, 700);
+    }
+
+    c1.stop();
+    c2.stop();
+    server3.stop();
+    drop(c1);
+    drop(c2);
+    drop(server3);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

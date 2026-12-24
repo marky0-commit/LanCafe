@@ -1489,6 +1489,46 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                                 ui.add(egui::DragValue::new(&mut pol.cancel_grace_seconds).range(0..=300).suffix(" sec"));
                                 ui.end_row();
 
+                                ui.label(RichText::new("Prepaid Early Refund").strong())
+                                    .on_hover_text("Fair cafe refund policy when ending paid Guest Prepaid sessions early (rounded down to whole pesos; Comp/Voucher/Promo sessions are always ₱0)");
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                        for (pct, lbl) in [(0i64, "0% (None)"), (25, "25%"), (50, "50%"), (75, "75%")] {
+                                            let active = pol.prepaid_refund_percent == pct;
+                                            let btn = egui::Button::new(
+                                                RichText::new(lbl)
+                                                    .strong()
+                                                    .color(if active { Color32::WHITE } else { p.text_primary }),
+                                            )
+                                            .fill(if active { p.accent } else { p.bg_panel })
+                                            .min_size(egui::vec2(48.0, 26.0));
+                                            if ui.add(btn).clicked() {
+                                                pol.prepaid_refund_percent = pct;
+                                            }
+                                        }
+                                        ui.add(
+                                            egui::DragValue::new(&mut pol.prepaid_refund_percent)
+                                                .range(0..=100)
+                                                .suffix("%"),
+                                        );
+                                    });
+                                    let ex_30m = crate::billing::prepaid_max_refund_pesos(1800, 360, 1000, pol.prepaid_refund_percent);
+                                    ui.label(
+                                        RichText::new(if pol.prepaid_refund_percent == 0 {
+                                            "Disabled — ending Prepaid sessions never issues a cash refund.".into()
+                                        } else {
+                                            format!(
+                                                "At {}%: 30m (₱5) left → max ₱{ex_30m} refund • Comp/Promo blocked",
+                                                pol.prepaid_refund_percent
+                                            )
+                                        })
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                    );
+                                });
+                                ui.end_row();
+
                                 ui.label(RichText::new("Process Allowlist (CSV)").strong())
                                     .on_hover_text("Comma-separated executable names spared during watchdog & session-end cleanup");
                                 ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width((body_w - 220.0).clamp(180.0, 420.0)));
@@ -1795,7 +1835,8 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
         || pol.auto_approve_clients != prev_pol.auto_approve_clients
         || pol.low_time_audio_chime != prev_pol.low_time_audio_chime
         || pol.idle_shutdown_enabled != prev_pol.idle_shutdown_enabled
-        || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes;
+        || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes
+        || pol.prepaid_refund_percent != prev_pol.prepaid_refund_percent;
 
     app.settings_draft = pol.clone();
     if live_changed {
@@ -1808,6 +1849,133 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     render_live_focus_modal(app, ctx);
+
+    // Fair Cafe Prepaid Early-Refund Modal (only shown when policy refund >= ₱1; non-refundable ends instantly!)
+    if let Some(mut prompt) = app.prepaid_refund_modal.clone() {
+        let p = app.theme.palette();
+        let mut keep_open = true;
+        egui::Window::new(format!("End Prepaid — {}", prompt.display_name))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(390.0);
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Remaining: {}  (Face value: ₱{}  •  Paid: ₱{})",
+                                format_duration_hms(prompt.remaining_seconds),
+                                prompt.unused_face_pesos,
+                                prompt.paid_pesos
+                            ))
+                            .strong()
+                            .size(12.5),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Cafe Refund Policy ({}%): max refundable is ₱{} (deducts from Shift Z-Reading)",
+                                prompt.policy_percent, prompt.max_refund_pesos
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
+
+                ui.add_space(10.0);
+                prompt.refund_pesos = prompt.refund_pesos.clamp(1, prompt.max_refund_pesos);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Cash Refund Amount:").strong());
+                    ui.add(
+                        egui::DragValue::new(&mut prompt.refund_pesos)
+                            .range(1..=prompt.max_refund_pesos)
+                            .prefix("₱"),
+                    )
+                    .on_hover_text("Adjust downward if needed (capped strictly at cafe policy maximum)");
+                    ui.label(
+                        RichText::new(format!("(max ₱{})", prompt.max_refund_pesos))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Refund ₱{} & End", prompt.refund_pesos))
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(p.prepaid)
+                            .min_size(egui::vec2(146.0, 34.0)),
+                        )
+                        .on_hover_text("End session, lock PC immediately, and record exact cash refund in Shift Z-Reading")
+                        .clicked()
+                    {
+                        match app
+                            .server
+                            .stop_and_refund_prepaid(&prompt.terminal_id, prompt.refund_pesos)
+                        {
+                            Ok(_) => {
+                                app.toast_info = Some(format!(
+                                    "{}: Ended with ₱{} cash refund.",
+                                    prompt.display_name, prompt.refund_pesos
+                                ));
+                                keep_open = false;
+                            }
+                            Err(e) => {
+                                app.toast_error = Some(e.to_string());
+                                keep_open = false;
+                            }
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("End Without Refund").strong().color(p.offline))
+                                .fill(p.bg_panel)
+                                .stroke(Stroke::new(1.0_f32, p.offline.linear_multiply(0.85)))
+                                .min_size(egui::vec2(146.0, 34.0)),
+                        )
+                        .on_hover_text("End session and lock PC immediately with ₱0 refund")
+                        .clicked()
+                    {
+                        match app.server.stop_session(
+                            &prompt.terminal_id,
+                            crate::net::protocol::StopReason::CashierStop,
+                        ) {
+                            Ok(_) => {
+                                app.toast_info = Some(format!(
+                                    "{}: Session ended (no refund).",
+                                    prompt.display_name
+                                ));
+                                keep_open = false;
+                            }
+                            Err(e) => {
+                                app.toast_error = Some(e.to_string());
+                                keep_open = false;
+                            }
+                        }
+                    }
+
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(egui::vec2(76.0, 34.0)))
+                        .clicked()
+                    {
+                        keep_open = false;
+                    }
+                });
+            });
+        app.prepaid_refund_modal = if keep_open { Some(prompt) } else { None };
+    }
 
     // Drag-and-Drop Action Choice Modal (Move / Atomic 2-PC Swap / Rate-Synced Give Time)
     if let Some((src_id, dst_id)) = app.drop_action_popup.clone() {
@@ -2161,12 +2329,37 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     }
 
     if let Some(pc) = app.active_checkout.clone() {
-        egui::Window::new(format!("Checkout — {}", pc.terminal_name))
+        let p = app.theme.palette();
+        let win_title = if pc.from_client_self_end {
+            format!("▲ OPEN TIME ENDED — {} (UNPAID)", pc.terminal_name)
+        } else {
+            format!("Checkout — {}", pc.terminal_name)
+        };
+        egui::Window::new(win_title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                ui.set_min_width(370.0);
                 let due_p = pc.amount_centavos / 100;
+                if pc.from_client_self_end {
+                    egui::Frame::none()
+                        .fill(p.open_time.linear_multiply(0.22))
+                        .stroke(Stroke::new(1.5_f32, p.open_time))
+                        .rounding(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} finished Open Time — PC is now LOCKED. Collect payment!",
+                                    pc.terminal_name
+                                ))
+                                .strong()
+                                .color(p.open_time),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
                 ui.label(format!("Elapsed Time: {}", format_duration_hms(pc.elapsed_seconds)));
                 ui.label(format!("Rate Snapshot: {}", format_rate_summary(pc.rate_seconds_per_peso)));
                 if pc.min_open_pesos > 0 {
@@ -2176,7 +2369,13 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                         pc.min_open_pesos
                     ));
                 }
-                ui.label(RichText::new(format!("Total Due: ₱{due_p}")).size(24.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("TOTAL DUE: ₱{due_p}"))
+                        .size(28.0)
+                        .strong()
+                        .color(p.open_time),
+                );
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Cash Tendered ₱:");
@@ -2203,11 +2402,15 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                 });
                 let change = (app.tendered_pesos - due_p).max(0);
                 ui.label(RichText::new(format!("Change: ₱{change}")).size(16.0).strong());
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .button("Confirm Paid")
-                        .on_hover_text("Record payment in the cashier ledger and clear checkout")
+                        .add(
+                            egui::Button::new(RichText::new("✓ Confirm Paid").strong().color(Color32::BLACK))
+                                .fill(p.prepaid)
+                                .min_size(egui::vec2(138.0, 36.0)),
+                        )
+                        .on_hover_text("Record payment in the cashier ledger and clear unpaid checkout")
                         .clicked()
                     {
                         let _ = app.server.settle_checkout(&pc.session_id, app.tendered_pesos * 100, None);
@@ -2215,14 +2418,18 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                     }
                     if pc.can_void_grace
                         && ui
-                            .button("Void (Grace Period)")
+                            .add(egui::Button::new("Void (Grace)").min_size(egui::vec2(96.0, 36.0)))
                             .on_hover_text("Cancel accidental start at ₱0 (logged to audit history)")
                             .clicked()
                     {
                         let _ = app.server.settle_checkout(&pc.session_id, 0, Some("Accidental start cancel grace"));
                         app.active_checkout = None;
                     }
-                    if ui.button("Cancel").on_hover_text("Keep checkout pending and close this dialog").clicked() {
+                    if ui
+                        .add(egui::Button::new("Pay Later").min_size(egui::vec2(88.0, 36.0)))
+                        .on_hover_text("Keep unpaid checkout pinned in the top orange banner across all tabs")
+                        .clicked()
+                    {
                         app.active_checkout = None;
                     }
                 });

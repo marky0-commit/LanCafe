@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.7.2-beta
+status: phase-2-v1.7.3-beta
 updated: 2026-12-24
 ---
 
@@ -124,6 +124,19 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 - **Low-Time Visual Card Highlights:** Active Prepaid/Member cards automatically highlight in **amber (`LOW`)** at `≤ 5 min` remaining and **bright red (`< 1m`)** at `≤ 1 min` remaining (card tint, border, timer readout, and progress bar).
 - **Upgraded Right-Click Quick Top-Up Menu:** Station cards and table rows expose instant **`+₱5 (30m)`**, **`+₱10 (60m)`**, and **`+₱20 (120m)`** actions directly in the context menu (starts Prepaid if Idle, adds time if Active), alongside `Start Open Time`, `Pause / Resume`, `Move / Change PC`, `Give Time`, `End Session`, and remote tools.
 - **Server-Side Member Login:** Idle Left Station Inspector includes a 3-way **`Prepaid` \| `Open Time` \| `Member`** mode bar so cashiers can pick any active Member and start their wallet session directly from the Server without needing the customer's password (duplicate logins across PCs are automatically blocked).
+
+## v1.7.3-beta Static Cashier Layout, Fair Prepaid Refund & Unpaid Open Time Alerts
+
+- **Static Non-Resizable Panels & Decluttered Left Inspector:**
+  - Locked both the **Left Station Inspector** (fixed resolution-adaptive width) and **Bottom Event Log / Messages Bar** to `.resizable(false)` to eliminate accidental drag distortion.
+  - Bottom Event Log starts **collapsed** as a sleek `30px` single-line strip (`▸ Event Log | Messages (N) | ▸ Show`) and expands cleanly on click to a fixed `108px` panel (state persisted in SQLite `ui_log_panel_expanded`).
+  - Removed **`Live Screen`**, **`IP / DNS`**, and multi-select **`Bulk DNS`** from the Left Inspector so it stays strictly cashier-focused (`Live Screen` remains on cards, `Live Screens` view, and Right-Click menu; `IP / DNS` remains in Right-Click menu and multi-select top toolbar).
+- **Smart Conditional Prepaid End & Refund Flow (`End Session`, Double-Click, Right-Click):**
+  - Ending a paid Guest Prepaid session with **`≥ ₱1` refundable** opens the **`End & Refund`** modal showing remaining time, face value, configurable policy cap (`50%` default in **Settings → General & Billing**), adjustable downward refund amount (`₱1..=cap`), **`Refund ₱X & End`**, and **`End Without Refund`**.
+  - Ending a Guest Prepaid session with **`₱0` refundable** (`< 12m` left at `50%`, Free Comp `₱0`, Voucher/Promo, or `0%` policy) ends **instantly** with zero popup!
+- **Big Unmissable Open Time Checkout Alert + Chime (`Option A`):**
+  - Client Hub, Desktop Widget, and Tray menu label Open Time end as **`End & Pay Cashier`** (confirming the exact live peso bill).
+  - When a customer ends Open Time (online or offline-reconciled), the Server plays an alert chime, auto-pops the prominent **`▲ OPEN TIME ENDED — TOTAL DUE: ₱XX`** Checkout modal on top of any active tab, and pins a global bright-orange **`UNPAID OPEN TIME CHECKOUT`** banner across all 8 tabs if deferred via `Pay Later`.
 
 ## Related Notes
 

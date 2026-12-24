@@ -16,6 +16,7 @@ pub struct GlobalPolicies {
     pub block_alt_tab_when_active: bool,
     pub disconnect_grace_seconds: i64,
     pub cancel_grace_seconds: i64,
+    pub prepaid_refund_percent: i64,
     pub allow_guest_self_end: bool,
     pub client_auto_open_hub: bool,
     pub client_desktop_widget_mode: bool,
@@ -267,6 +268,11 @@ impl Database {
             block_alt_tab_when_active: self.get_setting("block_alt_tab_when_active", "0") == "1",
             disconnect_grace_seconds: self.get_setting("disconnect_grace_seconds", "60").parse().unwrap_or(60),
             cancel_grace_seconds: self.get_setting("cancel_grace_seconds", "30").parse().unwrap_or(30),
+            prepaid_refund_percent: self
+                .get_setting("prepaid_refund_percent", "50")
+                .parse::<i64>()
+                .unwrap_or(50)
+                .clamp(0, 100),
             allow_guest_self_end: self.get_setting("allow_guest_self_end", "1") == "1",
             client_auto_open_hub: self.get_setting("client_auto_open_hub", "1") == "1",
             client_desktop_widget_mode: self.get_setting("client_desktop_widget_mode", "0") == "1",
@@ -290,6 +296,7 @@ impl Database {
         self.set_setting("block_alt_tab_when_active", if p.block_alt_tab_when_active { "1" } else { "0" })?;
         self.set_setting("disconnect_grace_seconds", &p.disconnect_grace_seconds.max(10).to_string())?;
         self.set_setting("cancel_grace_seconds", &p.cancel_grace_seconds.max(0).to_string())?;
+        self.set_setting("prepaid_refund_percent", &p.prepaid_refund_percent.clamp(0, 100).to_string())?;
         self.set_setting("allow_guest_self_end", if p.allow_guest_self_end { "1" } else { "0" })?;
         self.set_setting("client_auto_open_hub", if p.client_auto_open_hub { "1" } else { "0" })?;
         self.set_setting("client_desktop_widget_mode", if p.client_desktop_widget_mode { "1" } else { "0" })?;
@@ -1249,6 +1256,69 @@ impl Database {
         })?;
         drop(conn);
         let _ = self.log_audit(cashier_id, None, "SESSION_VOID", &serde_json::json!({ "session_id": session_id, "reason": reason }).to_string());
+        Ok(())
+    }
+
+    /// Atomically completes a Guest Prepaid session with a policy-capped early refund.
+    /// Records a negative `refund` entry in `ledger_transactions` so Shift Z-Reading cash-in-drawer
+    /// and Daily Reports deduct the exact cash handed back to the customer.
+    pub fn complete_prepaid_with_refund(
+        &self,
+        session_id: &str,
+        terminal_id: &str,
+        elapsed_s: i64,
+        refund_centavos: i64,
+        cashier_id: Option<i64>,
+        note: &str,
+    ) -> AppResult<()> {
+        let now = now_utc_ms();
+        let refund_c = refund_centavos.max(0);
+        let conn = self.inner.lock();
+        conn.with_tx(|c| {
+            let n = c.execute(
+                "UPDATE sessions SET state = 'completed', elapsed_seconds = ?1, \
+                 billed_centavos = MAX(0, billed_centavos - ?2), ended_utc_ms = ?3, last_tick_utc_ms = ?3 \
+                 WHERE id = ?4 AND state IN ('active', 'paused')",
+                &[
+                    SqlParam::Int(elapsed_s.max(0)),
+                    SqlParam::Int(refund_c),
+                    SqlParam::Int(now),
+                    SqlParam::from(session_id),
+                ],
+            )?;
+            if n == 0 {
+                return Err(AppError::Billing("Prepaid session already ended (cannot refund twice)".into()));
+            }
+            if refund_c > 0 {
+                let shift_id = get_open_shift_id_locked(c);
+                c.execute(
+                    "INSERT INTO ledger_transactions (session_id, shift_id, cashier_id, tx_type, amount_centavos, \
+                     tendered_centavos, change_centavos, note, created_utc_ms) \
+                     VALUES (?1, ?2, ?3, 'refund', ?4, 0, 0, ?5, ?6)",
+                    &[
+                        SqlParam::from(session_id),
+                        SqlParam::from(shift_id),
+                        SqlParam::from(cashier_id),
+                        SqlParam::Int(-refund_c),
+                        SqlParam::from(note),
+                        SqlParam::Int(now),
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        drop(conn);
+        let _ = self.log_audit(
+            cashier_id,
+            Some(terminal_id),
+            "PREPAID_REFUND",
+            &serde_json::json!({
+                "session_id": session_id,
+                "refund_centavos": refund_c,
+                "note": note
+            })
+            .to_string(),
+        );
         Ok(())
     }
 

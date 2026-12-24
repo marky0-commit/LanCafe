@@ -136,6 +136,7 @@ impl Default for ScreenStreamConfig {
 #[allow(dead_code)]
 pub struct LanClient {
     pub tx_out: Sender<WireMessage>,
+    pub tx_ui: Sender<ClientUiEvent>,
     pub rx_ui: Receiver<ClientUiEvent>,
     pub state: Arc<Mutex<ClientSessionSnapshot>>,
     pub policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
@@ -145,6 +146,8 @@ pub struct LanClient {
     pub connected: Arc<AtomicBool>,
     pub in_maint: Arc<AtomicBool>,
     pub hardware_id: String,
+    active_session_file: PathBuf,
+    key_seed: [u8; 32],
 }
 
 impl LanClient {
@@ -425,6 +428,8 @@ impl LanClient {
         let j_c = journal.clone();
         let hw_c = hardware_id.clone();
 
+        let active_session_file = paths.active_session_file.clone();
+        let tx_ui_ret = tx_ui.clone();
         thread::Builder::new()
             .name("lancafe-client-net".into())
             .spawn(move || {
@@ -454,6 +459,7 @@ impl LanClient {
 
         Ok(Self {
             tx_out,
+            tx_ui: tx_ui_ret,
             rx_ui,
             state,
             policy,
@@ -463,11 +469,55 @@ impl LanClient {
             connected,
             in_maint,
             hardware_id,
+            active_session_file,
+            key_seed,
         })
     }
 
     pub fn send(&self, msg: WireMessage) {
         let _ = self.tx_out.send(msg);
+    }
+
+    /// Ends the active session when initiated by the customer (Member Logout or Guest / Open Time End).
+    /// - When Server is online: sends the request over encrypted TCP so the Server locks the PC and
+    ///   triggers the immediate Checkout Alert for Open Time.
+    /// - When Server is offline: marks `completed_offline = true`, persists the encrypted local session
+    ///   file immediately (so even a reboot preserves the exact elapsed bill!), locks the PC right away,
+    ///   and reconciles cleanly into `checkout_pending` the moment the Server reconnects!
+    pub fn request_self_end_session(&self, session_id: String, is_member: bool) {
+        if self.connected.load(Ordering::Relaxed) {
+            if is_member {
+                self.send(WireMessage::MemberLogoutRequest { session_id });
+            } else {
+                self.send(WireMessage::GuestEndRequest { session_id });
+            }
+            return;
+        }
+        let reason = if is_member {
+            StopReason::MemberLogout
+        } else {
+            StopReason::GuestEnd
+        };
+        let (snap_clone, persist_opt) = {
+            let mut s = self.state.lock();
+            if s.session_id.as_deref() != Some(session_id.as_str()) {
+                return;
+            }
+            s.active = false;
+            s.completed_offline = true;
+            s.last_stop_reason = Some(reason);
+            let ps = s.to_persisted(&self.hardware_id, self.clock_sync.now_utc_ms());
+            (s.clone(), ps)
+        };
+        if let Some(ps) = persist_opt {
+            let _ = save_encrypted_session_state(
+                &self.active_session_file,
+                &self.key_seed,
+                &self.hardware_id,
+                &ps,
+            );
+        }
+        let _ = self.tx_ui.send(ClientUiEvent::SessionChanged(snap_clone));
     }
 
     pub fn stop(&self) {

@@ -8,7 +8,7 @@ aliases:
   - Billing
   - Billing Engine
   - Tariffs
-status: phase-2-v1.7.2-beta
+status: phase-2-v1.7.3-beta
 updated: 2026-12-24
 ---
 
@@ -81,6 +81,18 @@ Extends single-use vouchers with reusable **Custom Promo / Event Codes** (e.g., 
   - Works across **all session modes** (`prepaid`, `open_time`, `member`) with **zero seconds reduced or altered** on either PC; only rate-synced **Give Time** reduces the source PC's time when transferring whole-peso increments to another Guest Prepaid station.
 - **Server-Side Member Login (`LanServer::start_member_session_by_id`):**
   - Allows the cashier to start a registered active Member directly on an Idle PC using their wallet balance (`member_max_playable_seconds`, minimum `₱1`) while enforcing single-PC exclusivity so the same Member cannot be logged in on two PCs simultaneously.
+
+## v1.7.3-beta Anti-Cheat Prepaid Early Refund & Offline Open Time Checkout Survival
+
+- **Fair Cafe Prepaid Early-Refund Policy (`prepaid_max_refund_pesos` + `LanServer::stop_and_refund_prepaid`):**
+  - Configurable `prepaid_refund_percent` (`0%–100%`, default **`50%`** in Settings → General & Billing).
+  - Pure integer anti-cheat formula (caps eligible unused whole pesos to actual cash paid BEFORE applying the percentage, then floors to whole pesos):
+    $$\text{EligibleUnusedPesos} = \min\!\left(\left\lfloor \frac{S_{\text{rem}}}{s_{\text{peso}}} \right\rfloor,\ \left\lfloor \frac{\text{PaidCentavos}}{100} \right\rfloor\right), \quad \text{MaxRefundPesos} = \left\lfloor \frac{\text{EligibleUnusedPesos} \times \text{RefundPct}}{100} \right\rfloor$$
+  - At default `50%` (`₱1 = 6m`): `< 12m` left → `₱0` (non-refundable, ends instantly); `12–23m` → `₱1`; `30m (₱5)` → `₱2`; `60m (₱10)` → `₱5`.
+  - Strictly blocks cash refunds on **`Free ₱0` Comp**, **Voucher**, **Promo Code**, and **Shared-In (`paid = ₱0`)** sessions, prevents bonus promo minutes from inflating refunds above `50%` of cash paid, locks the Client immediately, prevents double-refunds in SQLite, and records a negative `refund` entry in `ledger_transactions` so Shift Z-Reading cash-in-drawer totals stay exact.
+- **Zero-Escape Offline Open Time Self-End (`LanClient::request_self_end_session` + `reconcile_client_session`):**
+  - If an Open Time customer clicks **`End & Pay Cashier`** while the Server is offline, the Client immediately locks the PC and persists `completed_offline = true` with exact `elapsed_seconds` in encrypted `active_session.bin` (surviving even a Client reboot).
+  - When the Server reconnects, `reconcile_client_session` records `checkout_pending` in SQLite (preserving exact `billed_centavos` across any subsequent Server restart) and fires the immediate Checkout Alert + chime on the Server.
 
 ## Related Notes
 

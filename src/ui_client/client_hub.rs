@@ -104,26 +104,33 @@ pub fn filter_hub_catalog<'a>(
 }
 
 /// Shows a clear 2-step confirmation prompt before logging out or ending a session.
-pub unsafe fn confirm_end_or_logout(owner: HWND, mode: &str) -> bool {
-    let (title, body) = if mode == "member" {
+pub unsafe fn confirm_end_or_logout(owner: HWND, session: &ClientSessionSnapshot) -> bool {
+    let (title, body): (&str, String) = if session.mode == "member" {
         (
             "Log Out & Save Balance",
-            "Log out of your Member account and lock this PC?\n\nAny remaining balance (including redeemed promo time) will be saved safely to your wallet for your next visit.",
+            "Log out of your Member account and lock this PC?\n\nAny remaining balance (including redeemed promo time) will be saved safely to your wallet for your next visit.".into(),
         )
-    } else if mode == "open_time" {
+    } else if session.mode == "open_time" {
+        let due_p = crate::billing::open_time_session_billable_pesos(
+            session.elapsed_seconds,
+            session.rate_seconds_per_peso,
+            session.min_open_pesos,
+        );
         (
-            "End Open Time Session",
-            "End your Open Time session now and lock this PC?\n\nYour elapsed time will be sent to the Cashier counter for final checkout payment.",
+            "End & Pay Cashier",
+            format!(
+                "End your Open Time session now and lock this PC?\n\nCurrent Total Due at Cashier: ₱{due_p}\nThe Cashier will be alerted immediately for checkout payment."
+            ),
         )
     } else {
         (
             "End Prepaid Session",
-            "End your Prepaid session now and lock this PC?\n\nWarning: Any unused prepaid time remaining on this session will be forfeited and cannot be resumed.",
+            "End your Prepaid session now and lock this PC?\n\nWarning: Any unused prepaid time remaining on this session will be forfeited and cannot be resumed.".into(),
         )
     };
     MessageBoxW(
         owner,
-        wide(body).as_ptr(),
+        wide(&body).as_ptr(),
         wide(title).as_ptr(),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
     ) == IDYES
@@ -133,14 +140,10 @@ pub unsafe fn send_end_or_logout_with_confirm(owner: HWND, client: &LanClient, s
     let Some(sid) = session.session_id.clone() else {
         return false;
     };
-    if !confirm_end_or_logout(owner, &session.mode) {
+    if !confirm_end_or_logout(owner, session) {
         return false;
     }
-    if session.mode == "member" {
-        client.send(WireMessage::MemberLogoutRequest { session_id: sid });
-    } else {
-        client.send(WireMessage::GuestEndRequest { session_id: sid });
-    }
+    client.request_self_end_session(sid, session.mode == "member");
     true
 }
 
@@ -458,6 +461,8 @@ impl ClientHubWindow {
             s.btn_end_session,
             wide(if s.session.mode == "member" {
                 "Log Out & Save Balance"
+            } else if s.session.mode == "open_time" {
+                "End & Pay Cashier"
             } else {
                 "End Session"
             })

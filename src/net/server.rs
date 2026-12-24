@@ -1,7 +1,7 @@
 use crate::billing::session_sm::{tick_station_one_second, ActiveSessionView, StationRuntime, StationState, TickEvent};
 use crate::billing::{
     can_void_in_cancel_grace, member_accrued_deduction_centavos, member_max_playable_seconds,
-    open_time_session_billable_centavos,
+    open_time_session_billable_centavos, prepaid_max_refund_pesos,
 };
 use crate::config::{monotonic_ms, now_utc_ms, DataPaths, DEFAULT_MIN_OPEN_PESOS};
 use crate::db::repo::SessionRecord;
@@ -52,6 +52,7 @@ pub struct PendingCheckout {
     pub min_open_pesos: i64,
     pub amount_centavos: i64,
     pub can_void_grace: bool,
+    pub from_client_self_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +85,7 @@ pub struct ServerState {
     pub next_frame_seq: u64,
     pub logs: Vec<ServerLogEntry>,
     pub pending_checkouts: Vec<PendingCheckout>,
+    pub unpaid_alert_seq: u64,
     pub recovered_banner_count: usize,
     pub active_cashier_id: Option<i64>,
     pub active_cashier_name: String,
@@ -251,11 +253,13 @@ impl LanServer {
         for rec in recovered {
             if let Some(st) = stations.get_mut(&rec.terminal_id) {
                 if rec.state == "checkout_pending" {
-                    let amt = open_time_session_billable_centavos(
+                    let computed = open_time_session_billable_centavos(
                         rec.elapsed_seconds,
                         rec.rate_seconds_per_peso,
                         default_min,
                     );
+                    // Preserve the exact saved unpaid bill even if tariff rates changed before restart
+                    let amt = rec.billed_centavos.max(computed);
                     let policies = db.load_global_policies();
                     pending_checkouts.push(PendingCheckout {
                         terminal_id: st.id.clone(),
@@ -269,6 +273,7 @@ impl LanServer {
                             rec.elapsed_seconds,
                             policies.cancel_grace_seconds,
                         ),
+                        from_client_self_end: false,
                     });
                 } else {
                     recovered_count += 1;
@@ -304,6 +309,7 @@ impl LanServer {
             active_streams: HashMap::new(),
             next_frame_seq: 0,
             logs: Vec::new(),
+            unpaid_alert_seq: if pending_checkouts.is_empty() { 0 } else { 1 },
             pending_checkouts,
             recovered_banner_count: recovered_count,
             active_cashier_id: None,
@@ -1265,6 +1271,83 @@ impl LanServer {
         Ok(sent)
     }
 
+    /// Ends a paid Guest Prepaid session early with a policy-capped cash refund.
+    /// Enforces `prepaid_max_refund_pesos` strictly server-side (zero loopholes: Free Comp ₱0,
+    /// Vouchers, Promo-boosted minutes, and double-refunds are rejected), locks the Client immediately,
+    /// and writes a negative `refund` entry in `ledger_transactions` so Shift Z-Reading stays exact.
+    pub fn stop_and_refund_prepaid(&self, terminal_id: &str, refund_pesos: i64) -> AppResult<i64> {
+        if refund_pesos < 1 {
+            return Err(AppError::Billing("Refund amount must be at least ₱1".into()));
+        }
+        let (db, cashier_id, rt_name, sess, refund_pct) = {
+            let mut st = self.state.lock();
+            let db = st.db.clone();
+            let cashier_id = st.active_cashier_id;
+            let refund_pct = db.load_global_policies().prepaid_refund_percent;
+            let rt = st
+                .stations
+                .get_mut(terminal_id)
+                .ok_or_else(|| AppError::Billing("Station not found".into()))?;
+            let sess_ref = rt
+                .session
+                .as_ref()
+                .ok_or_else(|| AppError::Billing("No active session".into()))?;
+            if sess_ref.mode != "prepaid" {
+                return Err(AppError::Billing(
+                    "Early cash refund is only available for Guest Prepaid sessions".into(),
+                ));
+            }
+            let max_p = prepaid_max_refund_pesos(
+                sess_ref.remaining_seconds(),
+                sess_ref.rate_seconds_per_peso,
+                sess_ref.billed_centavos,
+                refund_pct,
+            );
+            if max_p < 1 {
+                return Err(AppError::Billing(
+                    "Session is not eligible for cash refund (below minimum unused time, comp/promo, or 0% policy)".into(),
+                ));
+            }
+            if refund_pesos > max_p {
+                return Err(AppError::Billing(format!(
+                    "Refund ₱{refund_pesos} exceeds policy cap of ₱{max_p} ({refund_pct}%)"
+                )));
+            }
+            let name = rt.display_name.clone();
+            let sess = rt.session.take().unwrap();
+            rt.mark_idle_now();
+            (db, cashier_id, name, sess, refund_pct)
+        };
+
+        let refund_c = refund_pesos.saturating_mul(100);
+        let rem_mins = sess.remaining_seconds() / 60;
+        let note = format!(
+            "Prepaid early refund ({rt_name}, {rem_mins}m unused, {refund_pct}% policy)"
+        );
+        db.complete_prepaid_with_refund(
+            &sess.id,
+            terminal_id,
+            sess.elapsed_seconds,
+            refund_c,
+            cashier_id,
+            &note,
+        )?;
+
+        let mut st = self.state.lock();
+        st.send_to(
+            terminal_id,
+            WireMessage::SessionStop {
+                session_id: sess.id,
+                reason: StopReason::CashierStop,
+            },
+        );
+        st.log(
+            format!("{rt_name}: Prepaid ended with ₱{refund_pesos} refund ({rem_mins}m unused, {refund_pct}% policy)"),
+            true,
+        );
+        Ok(refund_c)
+    }
+
     pub fn stop_session(&self, terminal_id: &str, reason: StopReason) -> AppResult<Option<PendingCheckout>> {
         let (db, rt_name, sess) = {
             let mut st = self.state.lock();
@@ -1301,6 +1384,7 @@ impl LanServer {
                     min_open_pesos: sess.min_open_pesos,
                     amount_centavos: amount,
                     can_void_grace: can_void_in_cancel_grace(sess.elapsed_seconds, policies.cancel_grace_seconds),
+                    from_client_self_end: false,
                 };
                 let mut st = self.state.lock();
                 st.pending_checkouts.push(pc.clone());
@@ -2128,24 +2212,33 @@ fn process_client_message(
                         let amt = open_time_session_billable_centavos(sess.elapsed_seconds, sess.rate_seconds_per_peso, min_open);
                         let _ = db.set_session_state(&sess.id, "checkout_pending", sess.elapsed_seconds, amt);
                         let grace = db.load_global_policies().cancel_grace_seconds;
-                        state.lock().pending_checkouts.push(PendingCheckout {
-                            terminal_id: tid.to_string(),
-                            terminal_name: name.clone(),
-                            session_id: sess.id.clone(),
-                            elapsed_seconds: sess.elapsed_seconds,
-                            rate_seconds_per_peso: sess.rate_seconds_per_peso,
-                            min_open_pesos: min_open,
-                            amount_centavos: amt,
-                            can_void_grace: can_void_in_cancel_grace(sess.elapsed_seconds, grace),
-                        });
+                        let mut st = state.lock();
+                        if !st.pending_checkouts.iter().any(|p| p.session_id == sess.id) {
+                            st.pending_checkouts.push(PendingCheckout {
+                                terminal_id: tid.to_string(),
+                                terminal_name: name.clone(),
+                                session_id: sess.id.clone(),
+                                elapsed_seconds: sess.elapsed_seconds,
+                                rate_seconds_per_peso: sess.rate_seconds_per_peso,
+                                min_open_pesos: min_open,
+                                amount_centavos: amt,
+                                can_void_grace: can_void_in_cancel_grace(sess.elapsed_seconds, grace),
+                                from_client_self_end: true,
+                            });
+                            st.unpaid_alert_seq = st.unpaid_alert_seq.wrapping_add(1);
+                        }
+                        st.log(
+                            format!("{name}: Customer ended Open Time — UNPAID TOTAL DUE ₱{}", amt / 100),
+                            true,
+                        );
                     } else {
                         let _ = db.set_session_state(&sess.id, "completed", sess.elapsed_seconds, sess.billed_centavos);
+                        state.lock().log(format!("{name}: Guest ended session"), true);
                     }
                     let _ = tx.send(WireMessage::SessionStop {
                         session_id: sess.id,
                         reason: StopReason::GuestEnd,
                     });
-                    state.lock().log(format!("{name}: Guest ended session"), true);
                 }
             }
         }
@@ -2342,19 +2435,57 @@ fn reconcile_client_session(
     };
 
     if report.completed_offline {
-        // Client finished Prepaid/Member while Server was offline -> finalize cleanly
+        // Client finished Prepaid/Member/Open Time while Server was offline -> finalize cleanly (ZERO unpaid escape!)
         let mut st = state.lock();
         let mut name_opt = None;
+        let mut saved_elapsed = report.elapsed_seconds;
         if let Some(rt) = st.stations.get_mut(tid) {
+            if let Some(existing) = rt.session.as_ref().filter(|s| s.id == report.session_id) {
+                saved_elapsed = saved_elapsed.max(existing.elapsed_seconds);
+            }
             if rt.session.as_ref().map(|s| s.id == report.session_id).unwrap_or(false) {
                 rt.mark_idle_now();
             }
             name_opt = Some(rt.display_name.clone());
         }
+        let pc_name = name_opt.clone().unwrap_or_else(|| tid.to_string());
+        if report.mode == "open_time" {
+            let amt = open_time_session_billable_centavos(
+                saved_elapsed,
+                report.rate_seconds_per_peso,
+                report.min_open_pesos,
+            );
+            let grace = db.load_global_policies().cancel_grace_seconds;
+            if !st.pending_checkouts.iter().any(|p| p.session_id == report.session_id) {
+                st.pending_checkouts.push(PendingCheckout {
+                    terminal_id: tid.to_string(),
+                    terminal_name: pc_name.clone(),
+                    session_id: report.session_id.clone(),
+                    elapsed_seconds: saved_elapsed,
+                    rate_seconds_per_peso: report.rate_seconds_per_peso,
+                    min_open_pesos: report.min_open_pesos,
+                    amount_centavos: amt,
+                    can_void_grace: can_void_in_cancel_grace(saved_elapsed, grace),
+                    from_client_self_end: true,
+                });
+                st.unpaid_alert_seq = st.unpaid_alert_seq.wrapping_add(1);
+            }
+            st.log(
+                format!("{pc_name}: Reconciled offline-ended Open Time — UNPAID TOTAL DUE ₱{}", amt / 100),
+                true,
+            );
+            if let Some(rt) = st.stations.get(tid) {
+                let sync = st.build_session_sync(rt);
+                let _ = tx.send(sync);
+            }
+            drop(st);
+            let _ = db.set_session_state(&report.session_id, "checkout_pending", saved_elapsed, amt);
+            return;
+        }
         if let Some(name) = name_opt {
             let sync = st.stations.get(tid).map(|rt| st.build_session_sync(rt));
             st.log(
-                format!("{name}: Reconciled offline-completed session ({}s)", report.elapsed_seconds),
+                format!("{name}: Reconciled offline-completed session ({}s)", saved_elapsed),
                 true,
             );
             if let Some(sync) = sync {
@@ -2364,19 +2495,19 @@ fn reconcile_client_session(
         drop(st);
         if report.mode == "member" {
             if let Some(uid) = report.user_id {
-                let deduct = member_accrued_deduction_centavos(report.elapsed_seconds, report.rate_seconds_per_peso);
+                let deduct = member_accrued_deduction_centavos(saved_elapsed, report.rate_seconds_per_peso);
                 let _ = db.deduct_member_session(
                     &report.session_id,
                     uid,
-                    report.elapsed_seconds,
+                    saved_elapsed,
                     deduct,
                     "Offline member session reconciled",
                 );
             } else {
-                let _ = db.set_session_state(&report.session_id, "completed", report.elapsed_seconds, 0);
+                let _ = db.set_session_state(&report.session_id, "completed", saved_elapsed, 0);
             }
         } else {
-            let _ = db.set_session_state(&report.session_id, "completed", report.elapsed_seconds, 0);
+            let _ = db.set_session_state(&report.session_id, "completed", saved_elapsed, 0);
         }
         return;
     }

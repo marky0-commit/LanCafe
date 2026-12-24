@@ -58,6 +58,31 @@ pub enum StationViewMode {
 }
 
 #[cfg(feature = "server")]
+#[derive(Debug, Clone)]
+pub struct PrepaidRefundPrompt {
+    pub terminal_id: String,
+    pub display_name: String,
+    pub remaining_seconds: i64,
+    pub unused_face_pesos: i64,
+    pub paid_pesos: i64,
+    pub policy_percent: i64,
+    pub max_refund_pesos: i64,
+    pub refund_pesos: i64,
+}
+
+#[cfg(feature = "server")]
+pub fn play_server_alert_chime() {
+    if std::env::var("LANCAFE_DEV_SAFE").map(|v| v == "1").unwrap_or(false) {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        const MB_ICONEXCLAMATION: u32 = 0x00000030;
+        let _ = MessageBeep(MB_ICONEXCLAMATION);
+    }
+}
+
+#[cfg(feature = "server")]
 pub struct ServerConsoleApp {
     pub server: LanServer,
     pub theme: UiTheme,
@@ -71,6 +96,9 @@ pub struct ServerConsoleApp {
     pub selected_member_id: Option<i64>,
     pub drag_source_terminal_id: Option<String>,
     pub drop_action_popup: Option<(String, String)>, // (from_tid, to_tid)
+    pub prepaid_refund_modal: Option<PrepaidRefundPrompt>,
+    pub log_panel_expanded: bool,
+    pub last_seen_unpaid_alert_seq: u64,
     pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
     pub free_comp_mode: bool, // Feature C: Free bonus/comp time (₱0 cash, preserves Shift Z-Reading)
     pub quick_minutes: i64,
@@ -150,11 +178,12 @@ pub struct ServerConsoleApp {
 #[cfg(feature = "server")]
 impl ServerConsoleApp {
     pub fn new(server: LanServer) -> Self {
-        let (theme_key, text_size_key, pol, def_tariff_id) = {
+        let (theme_key, text_size_key, log_expanded, pol, def_tariff_id) = {
             let st = server.state.lock();
             (
                 st.db.get_setting("ui_theme", "slate_dark"),
                 st.db.get_setting("ui_text_size", "normal"),
+                st.db.get_setting("ui_log_panel_expanded", "0") == "1",
                 st.db.load_global_policies(),
                 st.db.default_tariff().ok().map(|t| t.id),
             )
@@ -172,6 +201,9 @@ impl ServerConsoleApp {
             selected_member_id: None,
             drag_source_terminal_id: None,
             drop_action_popup: None,
+            prepaid_refund_modal: None,
+            log_panel_expanded: log_expanded,
+            last_seen_unpaid_alert_seq: 0,
             time_add_mode: true,
             free_comp_mode: false,
             quick_minutes: 60,
@@ -257,6 +289,93 @@ impl ServerConsoleApp {
             .lock()
             .db
             .set_setting("ui_text_size", size.key());
+    }
+
+    pub fn set_log_panel_expanded(&mut self, expanded: bool) {
+        self.log_panel_expanded = expanded;
+        let _ = self
+            .server
+            .state
+            .lock()
+            .db
+            .set_setting("ui_log_panel_expanded", if expanded { "1" } else { "0" });
+    }
+
+    /// Unified End Session entry point (used by Left Inspector button, Double-Click, & Right-Click):
+    /// - Open Time -> stops immediately and opens Checkout modal.
+    /// - Member -> opens 1-click confirmation modal (unused balance saves back to wallet).
+    /// - Guest Prepaid -> if policy refund >= ₱1, opens the `End & Refund` modal; if ₱0 (e.g. < 12m left
+    ///   or Free Comp / Voucher / Promo / 0% policy), ends immediately with zero popup!
+    pub fn request_end_station_session(&mut self, st: &crate::billing::session_sm::StationRuntime) {
+        let Some(ref sess) = st.session else {
+            return;
+        };
+        self.selected_terminal_id = Some(st.id.clone());
+        if sess.mode == "open_time" {
+            match self
+                .server
+                .stop_session(&st.id, crate::net::protocol::StopReason::CashierStop)
+            {
+                Ok(Some(pc)) => {
+                    self.tendered_pesos = pc.amount_centavos / 100;
+                    self.active_checkout = Some(pc);
+                }
+                Ok(None) => {}
+                Err(e) => self.toast_error = Some(e.to_string()),
+            }
+        } else if sess.mode == "member" {
+            self.confirm_end_station = Some((
+                st.id.clone(),
+                st.display_name.clone(),
+                sess.mode.clone(),
+            ));
+        } else {
+            // Guest Prepaid: conditional fair refund check
+            let refund_pct = self
+                .server
+                .state
+                .lock()
+                .db
+                .load_global_policies()
+                .prepaid_refund_percent;
+            let rem_s = sess.remaining_seconds();
+            let max_p = crate::billing::prepaid_max_refund_pesos(
+                rem_s,
+                sess.rate_seconds_per_peso,
+                sess.billed_centavos,
+                refund_pct,
+            );
+            if max_p >= 1 {
+                let unused_face_p = if sess.rate_seconds_per_peso > 0 {
+                    rem_s / sess.rate_seconds_per_peso
+                } else {
+                    0
+                };
+                self.prepaid_refund_modal = Some(PrepaidRefundPrompt {
+                    terminal_id: st.id.clone(),
+                    display_name: st.display_name.clone(),
+                    remaining_seconds: rem_s,
+                    unused_face_pesos: unused_face_p,
+                    paid_pesos: sess.billed_centavos / 100,
+                    policy_percent: refund_pct,
+                    max_refund_pesos: max_p,
+                    refund_pesos: max_p,
+                });
+            } else {
+                match self
+                    .server
+                    .stop_session(&st.id, crate::net::protocol::StopReason::CashierStop)
+                {
+                    Ok(_) => {
+                        self.toast_info = Some(format!(
+                            "{}: Session ended (no refund).",
+                            st.display_name
+                        ));
+                    }
+                    Err(e) => self.toast_error = Some(e.to_string()),
+                }
+            }
+        }
     }
 
     pub fn sync_live_stream_subscriptions(&mut self, ctx: &Context) {
@@ -415,6 +534,24 @@ impl ServerConsoleApp {
         self.sync_live_stream_subscriptions(ctx);
         let p = self.theme.palette();
 
+        // Auto-pop Big Checkout Alert + chime whenever a Client ends Open Time (online or offline-reconciled!)
+        {
+            let (alert_seq, latest_pc) = {
+                let st = self.server.state.lock();
+                (st.unpaid_alert_seq, st.pending_checkouts.last().cloned())
+            };
+            if alert_seq != self.last_seen_unpaid_alert_seq {
+                self.last_seen_unpaid_alert_seq = alert_seq;
+                if let Some(pc) = latest_pc {
+                    play_server_alert_chime();
+                    if self.active_checkout.is_none() {
+                        self.tendered_pesos = pc.amount_centavos / 100;
+                        self.active_checkout = Some(pc);
+                    }
+                }
+            }
+        }
+
         // Zone 1: Partitioned Zero-Overlap Flex Top Navigation Bar
         egui::TopBottomPanel::top("top_ribbon")
             .frame(
@@ -539,6 +676,63 @@ impl ServerConsoleApp {
                 }
             });
 
+        // Global Unpaid Open Time Alert Banner (visible across ALL 8 tabs so no checkout is ever missed!)
+        let pending_list = self.server.state.lock().pending_checkouts.clone();
+        if !pending_list.is_empty() {
+            egui::TopBottomPanel::top("global_unpaid_banner")
+                .resizable(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.open_time.linear_multiply(0.24))
+                        .stroke(egui::Stroke::new(1.5_f32, p.open_time))
+                        .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let summary: String = pending_list
+                            .iter()
+                            .take(4)
+                            .map(|pc| format!("{} ({})", pc.terminal_name, format_pesos(pc.amount_centavos)))
+                            .collect::<Vec<_>>()
+                            .join("  •  ");
+                        let more = if pending_list.len() > 4 {
+                            format!(" +{} more", pending_list.len() - 4)
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "▲ UNPAID OPEN TIME CHECKOUT ({}):  {summary}{more}",
+                                pending_list.len()
+                            ))
+                            .strong()
+                            .size(13.5)
+                            .color(p.open_time),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Collect Payment Now")
+                                            .strong()
+                                            .color(egui::Color32::BLACK),
+                                    )
+                                    .fill(p.open_time)
+                                    .min_size(egui::vec2(150.0, 26.0)),
+                                )
+                                .on_hover_text("Open the payment & change calculator immediately")
+                                .clicked()
+                            {
+                                if let Some(pc) = pending_list.first().cloned() {
+                                    self.tendered_pesos = pc.amount_centavos / 100;
+                                    self.active_checkout = Some(pc);
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+
         // Zone 4b: Dynamic Auto-Wrapping Status Bar
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
@@ -579,30 +773,60 @@ impl ServerConsoleApp {
                 });
             });
 
-        // Zone 4a: Bottom Docked Event Log & Client Chat (compact so center + inspector never need scrolling)
-        let log_max_h = (ctx.screen_rect().height() * 0.24).clamp(84.0, 200.0);
+        // Zone 4a: Static Non-Resizable Collapsible Event Log & Client Chat (zero resize distortion!)
+        let panel_h = if self.log_panel_expanded { 108.0 } else { 30.0 };
         egui::TopBottomPanel::bottom("log_panel")
-            .resizable(true)
-            .default_height(98.0)
-            .height_range(76.0..=log_max_h)
+            .resizable(false)
+            .exact_height(panel_h)
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_panel)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
+            )
             .show(ctx, |ui| {
                 let unread = self.server.state.lock().db.unread_chat_count();
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    let log_lbl = if self.log_panel_expanded { "▾ Event Log" } else { "▸ Event Log" };
                     if ui
-                        .selectable_label(!self.bottom_chat_tab, "Event Log")
-                        .on_hover_text("Live billing, connection, reconciliation, and security events")
+                        .selectable_label(self.log_panel_expanded && !self.bottom_chat_tab, log_lbl)
+                        .on_hover_text("Toggle live billing, connection, and security event log")
                         .clicked()
                     {
-                        self.bottom_chat_tab = false;
+                        if !self.log_panel_expanded {
+                            self.bottom_chat_tab = false;
+                            self.set_log_panel_expanded(true);
+                        } else if !self.bottom_chat_tab {
+                            self.set_log_panel_expanded(false);
+                        } else {
+                            self.bottom_chat_tab = false;
+                        }
                     }
-                    let msg_lbl = if unread > 0 { format!("Messages ({unread})") } else { "Messages".into() };
+                    let msg_lbl = if unread > 0 {
+                        format!("Messages ({unread})")
+                    } else {
+                        "Messages".into()
+                    };
+                    let msg_text = if unread > 0 {
+                        RichText::new(msg_lbl).strong().color(p.open_time)
+                    } else {
+                        RichText::new(msg_lbl)
+                    };
                     if ui
-                        .selectable_label(self.bottom_chat_tab, msg_lbl)
-                        .on_hover_text("Two-way quick chat with the selected Client station")
+                        .selectable_label(self.log_panel_expanded && self.bottom_chat_tab, msg_text)
+                        .on_hover_text("Open two-way quick chat with the selected Client station")
                         .clicked()
                     {
-                        self.bottom_chat_tab = true;
-                        let _ = self.server.state.lock().db.mark_chat_read();
+                        if !self.log_panel_expanded {
+                            self.bottom_chat_tab = true;
+                            self.set_log_panel_expanded(true);
+                            let _ = self.server.state.lock().db.mark_chat_read();
+                        } else if self.bottom_chat_tab {
+                            self.set_log_panel_expanded(false);
+                        } else {
+                            self.bottom_chat_tab = true;
+                            let _ = self.server.state.lock().db.mark_chat_read();
+                        }
                     }
                     if let Some(msg) = self.toast_info.clone() {
                         ui.separator();
@@ -618,60 +842,76 @@ impl ServerConsoleApp {
                             self.toast_error = None;
                         }
                     }
-                });
-                ui.separator();
-                if !self.bottom_chat_tab {
-                    let logs = self.server.state.lock().logs.clone();
-                    ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                        for entry in logs.iter().rev().take(60).rev() {
-                            let ts = chrono::DateTime::from_timestamp_millis(entry.ts_utc_ms)
-                                .map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
-                                .unwrap_or_default();
-                            let col = if entry.is_alert { p.open_time } else { p.text_muted };
-                            ui.label(RichText::new(format!("{ts}  {}", entry.text)).monospace().size(11.5).color(col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_lbl = if self.log_panel_expanded { "▾ Hide" } else { "▸ Show" };
+                        if ui
+                            .small_button(toggle_lbl)
+                            .on_hover_text(if self.log_panel_expanded {
+                                "Collapse Event Log / Messages to a slim bar"
+                            } else {
+                                "Expand Event Log / Messages panel"
+                            })
+                            .clicked()
+                        {
+                            self.set_log_panel_expanded(!self.log_panel_expanded);
                         }
                     });
-                } else {
-                    let chats = self
-                        .server
-                        .state
-                        .lock()
-                        .db
-                        .list_recent_chat(self.selected_terminal_id.as_deref(), 40)
-                        .unwrap_or_default();
-                    ui.vertical(|ui| {
-                        let chat_scroll_h = (ui.available_height() - 34.0).max(32.0);
-                        ScrollArea::vertical().max_height(chat_scroll_h).stick_to_bottom(true).show(ui, |ui| {
-                            for c in chats {
-                                let col = if c.sender_role == "client" { p.member } else { p.prepaid };
-                                ui.label(RichText::new(format!("{}: {}", c.sender_name, c.body)).color(col).size(12.0));
+                });
+                if self.log_panel_expanded {
+                    ui.separator();
+                    if !self.bottom_chat_tab {
+                        let logs = self.server.state.lock().logs.clone();
+                        ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                            for entry in logs.iter().rev().take(60).rev() {
+                                let ts = chrono::DateTime::from_timestamp_millis(entry.ts_utc_ms)
+                                    .map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                                    .unwrap_or_default();
+                                let col = if entry.is_alert { p.open_time } else { p.text_muted };
+                                ui.label(RichText::new(format!("{ts}  {}", entry.text)).monospace().size(11.5).color(col));
                             }
                         });
-                        ui.horizontal(|ui| {
-                            let target_label = self
-                                .selected_terminal_id
-                                .as_ref()
-                                .and_then(|id| self.server.state.lock().stations.get(id).map(|s| s.display_name.clone()))
-                                .unwrap_or_else(|| "Select PC".into());
-                            ui.label(format!("To {target_label}:"));
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.chat_reply_text)
-                                    .hint_text("Type a message...")
-                                    .desired_width((ui.available_width() - 80.0).max(80.0)),
-                            );
-                            let send = ui
-                                .button("Send")
-                                .on_hover_text("Send message to the selected station as a non-focus-stealing toast")
-                                .clicked()
-                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                            if send {
-                                if let Some(tid) = self.selected_terminal_id.clone() {
-                                    self.server.send_chat(&tid, &self.chat_reply_text);
-                                    self.chat_reply_text.clear();
+                    } else {
+                        let chats = self
+                            .server
+                            .state
+                            .lock()
+                            .db
+                            .list_recent_chat(self.selected_terminal_id.as_deref(), 40)
+                            .unwrap_or_default();
+                        ui.vertical(|ui| {
+                            let chat_scroll_h = (ui.available_height() - 32.0).max(26.0);
+                            ScrollArea::vertical().max_height(chat_scroll_h).stick_to_bottom(true).show(ui, |ui| {
+                                for c in chats {
+                                    let col = if c.sender_role == "client" { p.member } else { p.prepaid };
+                                    ui.label(RichText::new(format!("{}: {}", c.sender_name, c.body)).color(col).size(12.0));
                                 }
-                            }
+                            });
+                            ui.horizontal(|ui| {
+                                let target_label = self
+                                    .selected_terminal_id
+                                    .as_ref()
+                                    .and_then(|id| self.server.state.lock().stations.get(id).map(|s| s.display_name.clone()))
+                                    .unwrap_or_else(|| "Select PC".into());
+                                ui.label(format!("To {target_label}:"));
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.chat_reply_text)
+                                        .hint_text("Type a message...")
+                                        .desired_width((ui.available_width() - 80.0).max(80.0)),
+                                );
+                                let send = ui
+                                    .button("Send")
+                                    .on_hover_text("Send message to the selected station as a non-focus-stealing toast")
+                                    .clicked()
+                                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                                if send {
+                                    if let Some(tid) = self.selected_terminal_id.clone() {
+                                        self.server.send_chat(&tid, &self.chat_reply_text);
+                                        self.chat_reply_text.clear();
+                                    }
+                                }
+                            });
                         });
-                    });
+                    }
                 }
             });
 
@@ -680,6 +920,8 @@ impl ServerConsoleApp {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 if self.drag_source_terminal_id.is_some() {
                     self.drag_source_terminal_id = None;
+                } else if self.prepaid_refund_modal.is_some() {
+                    self.prepaid_refund_modal = None;
                 } else if self.drop_action_popup.is_some() {
                     self.drop_action_popup = None;
                 } else if self.confirm_end_station.is_some() {
@@ -705,6 +947,7 @@ impl ServerConsoleApp {
                 }
             } else if self.active_tab == ServerTab::Stations
                 && self.active_checkout.is_none()
+                && self.prepaid_refund_modal.is_none()
                 && self.confirm_end_station.is_none()
                 && self.drop_action_popup.is_none()
                 && !self.show_rename_modal
@@ -721,15 +964,13 @@ impl ServerConsoleApp {
             }
         }
 
-        // Zone 2: Direct Zero-Scroll Left Station Inspector (dynamically adapts to screen width, height & DPI!)
+        // Zone 2: Static Non-Resizable Zero-Scroll Left Station Inspector (no accidental drag distortion!)
         if self.active_tab == ServerTab::Stations {
             let screen_w = ctx.screen_rect().width().max(800.0);
-            let default_w = (screen_w * 0.245).clamp(306.0, 356.0);
-            let max_w = (screen_w * 0.32).clamp(336.0, 420.0);
+            let static_w = (screen_w * 0.245).clamp(306.0, 352.0).round();
             egui::SidePanel::left("station_inspector")
-                .resizable(true)
-                .default_width(default_w)
-                .width_range(296.0..=max_w)
+                .resizable(false)
+                .exact_width(static_w)
                 .frame(
                     egui::Frame::none()
                         .fill(p.bg_panel)
@@ -974,6 +1215,7 @@ mod tests {
             min_open_pesos: 1,
             amount_centavos: 1100,
             can_void_grace: true,
+            from_client_self_end: true,
         });
 
         let ctx = Context::default();
@@ -1417,27 +1659,41 @@ mod tests {
         }
         let mut tex_store: HashMap<egui::TextureId, (usize, usize, Vec<[u8; 4]>)> = HashMap::new();
 
-        let scenarios: Vec<(&str, ServerTab, u8, u8, Option<String>, Option<(String, String)>, f32, f32)> = vec![
-            ("01_stations_idle_1366x768", ServerTab::Stations, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("01b_stations_member_tab_1366x768", ServerTab::Stations, 0, 2, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("02_stations_active_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, 1366.0, 768.0),
-            ("02b_drop_swap_modal_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), Some((pc2.clone(), pc3.clone())), 1366.0, 768.0),
-            ("03_stations_active_1920x1080", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, 1920.0, 1080.0),
-            ("04_settings_general_1366x768", ServerTab::Settings, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("07_reports_daily_1366x768", ServerTab::Reports, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("08_shift_1366x768", ServerTab::Shift, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("09_rates_1366x768", ServerTab::Rates, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("10_members_1366x768", ServerTab::Members, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
-            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+        let scenarios: Vec<(&str, ServerTab, u8, u8, Option<String>, Option<(String, String)>, bool, f32, f32)> = vec![
+            ("01_stations_idle_1366x768", ServerTab::Stations, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("01b_stations_member_tab_1366x768", ServerTab::Stations, 0, 2, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("02_stations_active_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, false, 1366.0, 768.0),
+            ("02c_refund_modal_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, true, 1366.0, 768.0),
+            ("03_stations_active_1920x1080", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, false, 1920.0, 1080.0),
+            ("04_settings_general_1366x768", ServerTab::Settings, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("07_reports_daily_1366x768", ServerTab::Reports, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("08_shift_1366x768", ServerTab::Shift, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("09_rates_1366x768", ServerTab::Rates, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("10_members_1366x768", ServerTab::Members, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
+            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, 0, Some(pc1.clone()), None, false, 1366.0, 768.0),
         ];
 
-        for (name, tab, sub, insp_mode, sel_id, drop_popup, w, h) in scenarios {
+        for (name, tab, sub, insp_mode, sel_id, drop_popup, show_refund, w, h) in scenarios {
             app.active_tab = tab;
             app.settings_section = sub;
             app.inspector_mode = insp_mode;
             app.drop_action_popup = drop_popup;
+            app.prepaid_refund_modal = if show_refund {
+                Some(PrepaidRefundPrompt {
+                    terminal_id: pc2.clone(),
+                    display_name: "PC-02".into(),
+                    remaining_seconds: 1800,
+                    unused_face_pesos: 5,
+                    paid_pesos: 10,
+                    policy_percent: 50,
+                    max_refund_pesos: 2,
+                    refund_pesos: 2,
+                })
+            } else {
+                None
+            };
             app.selected_terminal_id = sel_id;
             app.selected_terminal_ids.clear();
             if let Some(ref s) = app.selected_terminal_id {
