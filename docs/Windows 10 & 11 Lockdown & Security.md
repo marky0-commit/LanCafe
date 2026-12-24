@@ -10,7 +10,7 @@ aliases:
   - Security & Lockdown
   - Lockdown
   - NoDrives
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -71,6 +71,23 @@ $$\text{DriveMask} = \sum_{d \in \text{Hidden}} 2^{(\text{ASCII}(d) - \text{ASCI
 
 ### 3. Maintenance-Mode-Gated Client Uninstall
 - Running `--uninstall` (or Add/Remove Programs) on an installed **Client** refuses unless the Client is currently in **Maintenance Mode** (or the admin verifies the Admin password offline when Server is unreachable).
+
+## v1.4 Maintenance Mode Fix (Root-Cause Audit)
+
+Real Windows VM testing of `v1.3.0` showed Task Manager (`DisableTaskMgr`), Control Panel/Settings (`NoControlPanel`), Registry Editor (`DisableRegistryTools`), and hidden drives (`NoDrives`/`NoViewOnDrive`) staying restricted even with Maintenance Mode ON. Code audit confirmed **three interlocking root causes**:
+
+1. **Primary Root Cause — `SYSTEM` (`S-1-5-18`) vs. Active Console User (`HKEY_USERS\<User-SID>`) `HKCU` Hive Mismatch:**
+   - `LanCafeClientSvc` (`src/service/launcher.rs`) spawns `lancafe.exe --client-agent` with a duplicated **`NT AUTHORITY\SYSTEM` (`S-1-5-18`)** token retargeted to `TokenSessionId` (acquiring `Global\LanCafeClientInstance` first on boot).
+   - `WinRegBackend` (`src/security/mod.rs`) maps `RegRoot::Hkcu` to `HKEY_CURRENT_USER`, which under `SYSTEM` resolves to **`HKEY_USERS\.DEFAULT` (`S-1-5-18`)** — **not** the active logged-in interactive user's hive **`HKEY_USERS\S-1-5-21-...`**.
+   - Restriction keys previously written into the real interactive user's `HKCU` hive were never cleared when `lift_all_lockdown_policies` ran as `SYSTEM`. Because Windows enforces policies if **either** `HKLM` **or** the interactive user's `HKCU` contains them, restrictions remained active.
+   - **Planned Fix:** Upgrade `WinRegBackend` / `policies.rs` to clear (and apply) restriction keys across **`HKEY_LOCAL_MACHINE` (`KEY_WOW64_64KEY` + `KEY_WOW64_32KEY`)**, **`HKEY_CURRENT_USER`**, the active console user's SID resolved via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`, **and** every loaded interactive `HKEY_USERS\S-1-5-21-*` hive (excluding `_Classes`).
+2. **Secondary Root Cause — Split `in_maintenance` Flags & Reconnect / Ticker Re-Lock Race:**
+   - Maintenance state was split across three separate values: `OverlayShared.in_maint` (`src/ui_client/lock_overlay.rs`), `SharedHookState.in_maintenance` (`src/security/kbd_hook.rs`), and `ClientSessionSnapshot.in_maintenance` (`src/net/client.rs`).
+   - Local unlock (`submit_admin_unlock`) did not update `ClientSessionSnapshot.in_maintenance`, so a queued 1 Hz `SessionChanged` event or reconnect `ClientReconcile` → `SessionSync` delivered `in_maintenance == false`, invoking `apply_maintenance_toggle(s, false)` and silently re-applying every restriction.
+   - **Planned Fix:** Share a **single `Arc<AtomicBool>`** across `LanClient`, `OverlayShared`, `SharedHookState`, and `spawn_process_watchdog`; include `in_maintenance` inside `ClientSessionReport` (`ClientReconcile`); and guard every policy-apply and watchdog loop on that single atomic flag.
+3. **Tertiary Root Cause — `SYSTEM`-Context Explorer/App Launch & Drive Change Notification:**
+   - `restart_current_session_explorer` (`src/security/policies.rs`) fell back to `Command::new("explorer.exe").spawn()` after `500ms`, and `session_hud.rs` launched catalog apps with `Command::new(&app.exe_path).spawn()`. Under a `SYSTEM`-token agent, child shells and apps must be launched with the **interactive logged-in user's token** (`WTSQueryUserToken` → `DuplicateTokenEx` → `CreateEnvironmentBlock` → `CreateProcessAsUserW`).
+   - Broadcast `WM_SETTINGCHANGE` (`"Policy"` + `"ShellState"`) via `SendMessageTimeoutW`, `SHChangeNotify(SHCNE_ASSOCCHANGED)`, and per-drive `SHChangeNotify(SHCNE_DRIVEADD` / `SHCNE_DRIVEREMOVED)` so Task Manager, Control Panel, Regedit, and Explorer drives unlock immediately without a reboot.
 
 ## Related Notes
 

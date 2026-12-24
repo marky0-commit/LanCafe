@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -57,7 +57,7 @@ When `lancafe.exe` is launched on a fresh Windows 10 or Windows 11 PC (where `da
 | Role | Desktop Shortcut | Start Menu Shortcut | Rationale |
 | :--- | :--- | :--- | :--- |
 | **Server Mode** | **`LanCafe Server.lnk`** (`Public Desktop`) | **`LanCafe\LanCafe Server.lnk`** (`ProgramData Start Menu`) | Easy one-click access for Owner / Cashiers |
-| **Client Mode** | **None** *(explicitly removed if present)* | **None** *(explicitly removed if present)* | Prevents customers from seeing or tampering with shortcuts; app launcher lives solely inside the Client's `[≡] → Allowed Apps` catalog |
+| **Client Mode (`v1.4`)** | **`LanCafe Games.lnk`** (`Public Desktop` → `--open-hub`) | **None** *(explicitly removed if present)* | Safely reopens/focuses the running **Client Hub** without exposing `--setup`, `--uninstall`, or admin controls (removed cleanly on `--uninstall`) |
 
 ## Remote Power Automation
 

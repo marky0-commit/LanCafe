@@ -21,7 +21,7 @@ use crate::service::power::send_wol_magic_packet;
 use crate::service::updater::{build_update_signing_transcript, sha256_hex, UPDATE_CHUNK_SIZE};
 use crossbeam_channel::{unbounded, Sender};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -72,6 +72,7 @@ pub struct ServerState {
     pub stations: HashMap<String, StationRuntime>,
     pub tx_map: HashMap<String, Sender<WireMessage>>,
     pub conn_epochs: HashMap<String, u64>,
+    pub v14_peers: HashSet<String>,
     pub live_frames: HashMap<String, LiveFrameEntry>,
     pub active_streams: HashMap<String, StreamTargetSpec>,
     pub next_frame_seq: u64,
@@ -125,6 +126,14 @@ impl ServerState {
             min_open_pesos: t.as_ref().map(|x| x.min_open_pesos).unwrap_or(1),
             app_allowlist_csv: p.app_allowlist_csv,
             app_catalog: catalog,
+        }
+    }
+
+    fn build_policy_ext_v14(&self) -> WireMessage {
+        let p = self.db.load_global_policies();
+        WireMessage::PolicyExtV14 {
+            client_desktop_widget_mode: p.client_desktop_widget_mode,
+            client_auto_open_hub: p.client_auto_open_hub,
         }
     }
 
@@ -276,6 +285,7 @@ impl LanServer {
             stations,
             tx_map: HashMap::new(),
             conn_epochs: HashMap::new(),
+            v14_peers: HashSet::new(),
             live_frames: HashMap::new(),
             active_streams: HashMap::new(),
             next_frame_seq: 0,
@@ -1049,8 +1059,12 @@ impl LanServer {
     pub fn broadcast_policies(&self) {
         let st = self.state.lock();
         let payload = st.build_policy_payload();
-        for tx in st.tx_map.values() {
+        let ext = st.build_policy_ext_v14();
+        for (tid, tx) in &st.tx_map {
             let _ = tx.send(WireMessage::PolicyUpdate(payload.clone()));
+            if st.v14_peers.contains(tid) {
+                let _ = tx.send(ext.clone());
+            }
         }
     }
 
@@ -1325,9 +1339,23 @@ fn handle_client_connection(
             entry.approved = term_rec.approved;
             entry.display_name.clone()
         };
+        let supports_v14 = !hello.client_version.is_empty()
+            && !hello.client_version.starts_with("1.0")
+            && !hello.client_version.starts_with("1.1")
+            && !hello.client_version.starts_with("1.2")
+            && !hello.client_version.starts_with("1.3");
+        if supports_v14 {
+            st.v14_peers.insert(tid.clone());
+        } else {
+            st.v14_peers.remove(&tid);
+        }
         let policy = st.build_policy_payload();
+        let ext_v14 = st.build_policy_ext_v14();
         st.tx_map.insert(tid.clone(), tx.clone());
         let _ = tx.send(WireMessage::PolicyUpdate(policy));
+        if supports_v14 {
+            let _ = tx.send(ext_v14);
+        }
         st.log(format!("{name}: Connected ({peer_ip}, epoch {epoch})"), false);
         epoch
     };
@@ -1366,6 +1394,7 @@ fn handle_client_connection(
     // Only mark offline if no newer socket has already rebound this hardware ID
     if st.conn_epochs.get(&tid) == Some(&my_epoch) {
         st.tx_map.remove(&tid);
+        st.v14_peers.remove(&tid);
         st.active_streams.remove(&tid);
         st.live_frames.remove(&tid);
         if let Some(rt) = st.stations.get_mut(&tid) {
@@ -1476,84 +1505,24 @@ fn process_client_message(
             }
         }
         WireMessage::RedeemVoucherRequest { code } => {
-            let db = state.lock().db.clone();
-            let tariff = db.default_tariff().ok();
-            let rate = tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
-            let min_open = tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
-            let label = format!("Voucher {}", code.trim().to_ascii_uppercase());
-            // Create pending session ID to link voucher atomically
-            let tmp_rec = match db.create_session_with_ledger(
-                tid,
-                None,
-                tariff.as_ref().map(|t| t.id),
-                None,
-                "prepaid",
-                rate,
-                1,
-                0,
-                &label,
-                None,
-                None,
-                "Voucher redeem",
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
-                        ok: false,
-                        message: e.to_string(),
-                        allocated_seconds: 0,
-                    });
-                    return;
-                }
-            };
-            match db.redeem_voucher(&code, tid, &tmp_rec.id) {
-                Ok((alloc_sec, price_c)) => {
-                    let _ = db.topup_session_prepaid(&tmp_rec.id, alloc_sec - 1, price_c, None, &label);
-                    let mut st = state.lock();
-                    if let Some(rt) = st.stations.get_mut(tid) {
-                        let name = rt.display_name.clone();
-                        rt.in_maintenance = false;
-                        rt.session = Some(ActiveSessionView {
-                            id: tmp_rec.id.clone(),
-                            mode: "prepaid".to_string(),
-                            user_id: None,
-                            tariff_id: tariff.as_ref().map(|t| t.id),
-                            rate_seconds_per_peso: rate,
-                            min_open_pesos: min_open,
-                            allocated_seconds: alloc_sec,
-                            elapsed_seconds: 0,
-                            billed_centavos: price_c,
-                            display_label: label.clone(),
-                            started_utc_ms: tmp_rec.started_utc_ms,
-                            paused: false,
-                            warned_5m: false,
-                            warned_1m: false,
-                            recovered_from_crash: false,
-                        });
-                        st.log(format!("{name}: Redeemed {label} ({} min)", alloc_sec / 60), false);
-                    }
-                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
-                        ok: true,
-                        message: format!("Unlocked {} min!", alloc_sec / 60),
-                        allocated_seconds: alloc_sec,
-                    });
-                    let _ = tx.send(WireMessage::SessionStart {
-                        session_id: tmp_rec.id,
-                        mode: "prepaid".to_string(),
-                        display_user: label,
-                        allocated_seconds: alloc_sec,
-                        rate_seconds_per_peso: rate,
-                        min_open_pesos: min_open,
-                        server_utc_ms: now_utc_ms(),
-                    });
-                }
-                Err(e) => {
-                    let _ = db.void_session(&tmp_rec.id, "Invalid voucher attempt", None);
-                    let _ = tx.send(WireMessage::RedeemVoucherResponse {
-                        ok: false,
-                        message: e.to_string(),
-                        allocated_seconds: 0,
-                    });
+            handle_code_redemption(tid, &code, None, state, tx, false);
+        }
+        WireMessage::RedeemCodeRequest { code, session_id } => {
+            handle_code_redemption(tid, &code, session_id.as_deref(), state, tx, true);
+        }
+        WireMessage::ClientMaintenanceSync { in_maintenance } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                if rt.in_maintenance != in_maintenance {
+                    rt.in_maintenance = in_maintenance;
+                    let n = rt.display_name.clone();
+                    st.log(
+                        format!(
+                            "{n}: Local Maintenance Mode {}",
+                            if in_maintenance { "ON" } else { "OFF (re-locked)" }
+                        ),
+                        true,
+                    );
                 }
             }
         }
@@ -1836,5 +1805,323 @@ fn reconcile_client_session(
     );
     if let Some(sm) = sync_msg {
         let _ = tx.send(sm);
+    }
+}
+
+fn send_redeem_reply(
+    tx: &Sender<WireMessage>,
+    send_v14_resp: bool,
+    ok: bool,
+    message: String,
+    added_seconds: i64,
+    new_balance_centavos: Option<i64>,
+) {
+    if send_v14_resp {
+        let _ = tx.send(WireMessage::RedeemCodeResponse {
+            ok,
+            message,
+            added_seconds,
+            new_balance_centavos,
+        });
+    } else {
+        let _ = tx.send(WireMessage::RedeemVoucherResponse {
+            ok,
+            message,
+            allocated_seconds: added_seconds,
+        });
+    }
+}
+
+fn handle_code_redemption(
+    tid: &str,
+    raw_code: &str,
+    _session_id_hint: Option<&str>,
+    state: &Arc<Mutex<ServerState>>,
+    tx: &Sender<WireMessage>,
+    send_v14_resp: bool,
+) {
+    let code = raw_code.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        send_redeem_reply(tx, send_v14_resp, false, "Please enter a voucher or promo code.".into(), 0, None);
+        return;
+    }
+
+    let (db, active_opt) = {
+        let st = state.lock();
+        let active = st.stations.get(tid).and_then(|r| r.session.clone());
+        (st.db.clone(), active)
+    };
+    let tariff = db.default_tariff().ok();
+    let default_rate = tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+    let default_min_open = tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
+
+    // Check if code is a Custom Event Promo Code (otherwise fall back to single-use Voucher)
+    let is_promo = db.promo_code_exists(&code);
+
+    if let Some(active_sess) = active_opt {
+        if active_sess.mode == "open_time" {
+            send_redeem_reply(
+                tx,
+                send_v14_resp,
+                false,
+                "Codes cannot be applied to an Open Time session. Ask Cashier to settle first.".into(),
+                0,
+                None,
+            );
+            return;
+        }
+
+        if is_promo {
+            match db.redeem_promo_code(
+                &code,
+                active_sess.user_id,
+                tid,
+                Some(&active_sess.id),
+                active_sess.rate_seconds_per_peso,
+            ) {
+                Ok(outcome) => {
+                    let _ = db.topup_session_prepaid(
+                        &active_sess.id,
+                        outcome.credited_seconds,
+                        0,
+                        None,
+                        &outcome.summary_label,
+                    );
+                    let new_bal = active_sess.user_id.and_then(|uid| {
+                        db.list_users(Some("member"))
+                            .ok()
+                            .and_then(|list| list.into_iter().find(|u| u.id == uid))
+                            .map(|u| u.balance_centavos)
+                    });
+                    let adjust_msg = {
+                        let mut st = state.lock();
+                        let mut msg_opt = None;
+                        if let Some(rt) = st.stations.get_mut(tid) {
+                            let name = rt.display_name.clone();
+                            if let Some(s) = rt.session.as_mut().filter(|x| x.id == active_sess.id) {
+                                s.allocated_seconds += outcome.credited_seconds;
+                                msg_opt = Some(WireMessage::SessionTimeAdjust {
+                                    session_id: s.id.clone(),
+                                    new_allocated_seconds: s.allocated_seconds,
+                                    new_elapsed_seconds: s.elapsed_seconds,
+                                    server_utc_ms: now_utc_ms(),
+                                });
+                            }
+                            st.log(
+                                format!("{name}: Redeemed {} ({} min added)", outcome.summary_label, outcome.credited_seconds / 60),
+                                false,
+                            );
+                        }
+                        msg_opt
+                    };
+                    if let Some(am) = adjust_msg {
+                        let _ = tx.send(am);
+                    }
+                    send_redeem_reply(
+                        tx,
+                        send_v14_resp,
+                        true,
+                        format!("{} applied!", outcome.summary_label),
+                        outcome.credited_seconds,
+                        new_bal,
+                    );
+                }
+                Err(e) => {
+                    send_redeem_reply(tx, send_v14_resp, false, e.to_string(), 0, None);
+                }
+            }
+        } else {
+            // Single-use Voucher redeemed mid-session (extends active Prepaid/Member session live!)
+            match db.redeem_voucher(&code, tid, &active_sess.id) {
+                Ok((alloc_sec, price_c)) => {
+                    let _ = db.topup_session_prepaid(
+                        &active_sess.id,
+                        alloc_sec,
+                        0,
+                        None,
+                        &format!("Voucher {code} mid-session"),
+                    );
+                    let mut new_bal = None;
+                    if let Some(uid) = active_sess.user_id {
+                        if price_c > 0 {
+                            new_bal = db
+                                .adjust_member_balance(uid, price_c, None, &format!("Voucher {code} redeemed"))
+                                .ok();
+                        }
+                    }
+                    let adjust_msg = {
+                        let mut st = state.lock();
+                        let mut msg_opt = None;
+                        if let Some(rt) = st.stations.get_mut(tid) {
+                            let name = rt.display_name.clone();
+                            if let Some(s) = rt.session.as_mut().filter(|x| x.id == active_sess.id) {
+                                s.allocated_seconds += alloc_sec;
+                                msg_opt = Some(WireMessage::SessionTimeAdjust {
+                                    session_id: s.id.clone(),
+                                    new_allocated_seconds: s.allocated_seconds,
+                                    new_elapsed_seconds: s.elapsed_seconds,
+                                    server_utc_ms: now_utc_ms(),
+                                });
+                            }
+                            st.log(format!("{name}: Redeemed Voucher {code} (+{} min)", alloc_sec / 60), false);
+                        }
+                        msg_opt
+                    };
+                    if let Some(am) = adjust_msg {
+                        let _ = tx.send(am);
+                    }
+                    send_redeem_reply(
+                        tx,
+                        send_v14_resp,
+                        true,
+                        format!("Voucher {code}: +{} min added!", alloc_sec / 60),
+                        alloc_sec,
+                        new_bal,
+                    );
+                }
+                Err(e) => {
+                    send_redeem_reply(tx, send_v14_resp, false, e.to_string(), 0, None);
+                }
+            }
+        }
+        return;
+    }
+
+    // Idle / Lock Screen redemption (unlocks PC if valid voucher or public promo code)
+    let label = if is_promo {
+        format!("Promo {code}")
+    } else {
+        format!("Voucher {code}")
+    };
+    let tmp_rec = match db.create_session_with_ledger(
+        tid,
+        None,
+        tariff.as_ref().map(|t| t.id),
+        None,
+        "prepaid",
+        default_rate,
+        1,
+        0,
+        &label,
+        None,
+        None,
+        "Code redeem",
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            send_redeem_reply(tx, send_v14_resp, false, e.to_string(), 0, None);
+            return;
+        }
+    };
+
+    if is_promo {
+        match db.redeem_promo_code(&code, None, tid, Some(&tmp_rec.id), default_rate) {
+            Ok(outcome) => {
+                let _ = db.topup_session_prepaid(
+                    &tmp_rec.id,
+                    (outcome.credited_seconds - 1).max(0),
+                    0,
+                    None,
+                    &outcome.summary_label,
+                );
+                let mut st = state.lock();
+                if let Some(rt) = st.stations.get_mut(tid) {
+                    let name = rt.display_name.clone();
+                    rt.in_maintenance = false;
+                    rt.session = Some(ActiveSessionView {
+                        id: tmp_rec.id.clone(),
+                        mode: "prepaid".to_string(),
+                        user_id: None,
+                        tariff_id: tariff.as_ref().map(|t| t.id),
+                        rate_seconds_per_peso: default_rate,
+                        min_open_pesos: default_min_open,
+                        allocated_seconds: outcome.credited_seconds,
+                        elapsed_seconds: 0,
+                        billed_centavos: 0,
+                        display_label: outcome.summary_label.clone(),
+                        started_utc_ms: tmp_rec.started_utc_ms,
+                        paused: false,
+                        warned_5m: false,
+                        warned_1m: false,
+                        recovered_from_crash: false,
+                    });
+                    st.log(
+                        format!("{name}: Unlocked with {} ({} min)", outcome.summary_label, outcome.credited_seconds / 60),
+                        false,
+                    );
+                }
+                send_redeem_reply(
+                    tx,
+                    send_v14_resp,
+                    true,
+                    format!("Unlocked {} min!", outcome.credited_seconds / 60),
+                    outcome.credited_seconds,
+                    None,
+                );
+                let _ = tx.send(WireMessage::SessionStart {
+                    session_id: tmp_rec.id,
+                    mode: "prepaid".to_string(),
+                    display_user: outcome.summary_label,
+                    allocated_seconds: outcome.credited_seconds,
+                    rate_seconds_per_peso: default_rate,
+                    min_open_pesos: default_min_open,
+                    server_utc_ms: now_utc_ms(),
+                });
+            }
+            Err(e) => {
+                let _ = db.void_session(&tmp_rec.id, "Promo rejected", None);
+                send_redeem_reply(tx, send_v14_resp, false, e.to_string(), 0, None);
+            }
+        }
+    } else {
+        match db.redeem_voucher(&code, tid, &tmp_rec.id) {
+            Ok((alloc_sec, price_c)) => {
+                let _ = db.topup_session_prepaid(&tmp_rec.id, alloc_sec - 1, price_c, None, &label);
+                let mut st = state.lock();
+                if let Some(rt) = st.stations.get_mut(tid) {
+                    let name = rt.display_name.clone();
+                    rt.in_maintenance = false;
+                    rt.session = Some(ActiveSessionView {
+                        id: tmp_rec.id.clone(),
+                        mode: "prepaid".to_string(),
+                        user_id: None,
+                        tariff_id: tariff.as_ref().map(|t| t.id),
+                        rate_seconds_per_peso: default_rate,
+                        min_open_pesos: default_min_open,
+                        allocated_seconds: alloc_sec,
+                        elapsed_seconds: 0,
+                        billed_centavos: price_c,
+                        display_label: label.clone(),
+                        started_utc_ms: tmp_rec.started_utc_ms,
+                        paused: false,
+                        warned_5m: false,
+                        warned_1m: false,
+                        recovered_from_crash: false,
+                    });
+                    st.log(format!("{name}: Redeemed {label} ({} min)", alloc_sec / 60), false);
+                }
+                send_redeem_reply(
+                    tx,
+                    send_v14_resp,
+                    true,
+                    format!("Unlocked {} min!", alloc_sec / 60),
+                    alloc_sec,
+                    None,
+                );
+                let _ = tx.send(WireMessage::SessionStart {
+                    session_id: tmp_rec.id,
+                    mode: "prepaid".to_string(),
+                    display_user: label,
+                    allocated_seconds: alloc_sec,
+                    rate_seconds_per_peso: default_rate,
+                    min_open_pesos: default_min_open,
+                    server_utc_ms: now_utc_ms(),
+                });
+            }
+            Err(e) => {
+                let _ = db.void_session(&tmp_rec.id, "Invalid voucher attempt", None);
+                send_redeem_reply(tx, send_v14_resp, false, e.to_string(), 0, None);
+            }
+        }
     }
 }

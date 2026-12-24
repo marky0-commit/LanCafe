@@ -70,6 +70,14 @@ pub struct ServerConsoleApp {
     pub voucher_batch_count: i64,
     pub voucher_minutes: i64,
     pub voucher_price_pesos: i64,
+    pub vouchers_subtab: u8,
+    pub promo_code_input: String,
+    pub promo_reward_is_pesos: bool,
+    pub promo_reward_amount: i64,
+    pub promo_members_only: bool,
+    pub promo_max_total: i64,
+    pub promo_max_per_member: i64,
+    pub promo_expiry_days: i64,
     pub edit_rate_seconds: i64,
     pub edit_min_open_pesos: i64,
     pub new_promo_name: String,
@@ -132,6 +140,14 @@ impl ServerConsoleApp {
             voucher_batch_count: 5,
             voucher_minutes: 60,
             voucher_price_pesos: 10,
+            vouchers_subtab: 0,
+            promo_code_input: String::new(),
+            promo_reward_is_pesos: false,
+            promo_reward_amount: 60,
+            promo_members_only: true,
+            promo_max_total: 50,
+            promo_max_per_member: 1,
+            promo_expiry_days: 0,
             edit_rate_seconds: 0,
             edit_min_open_pesos: 1,
             new_promo_name: String::new(),
@@ -871,6 +887,18 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // Verify all 3 Vouchers & Promos subtabs render cleanly with zero overlaps
+        app.active_tab = ServerTab::Vouchers;
+        for sub in 0u8..=2u8 {
+            app.vouchers_subtab = sub;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1366.0, 768.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.render_ui(c));
+            assert!(!app.last_header_left_rect.intersects(app.last_header_right_rect));
         }
 
         // Verify Live Screens grid + 720p Focus modal render cleanly with a real decoded JPEG frame

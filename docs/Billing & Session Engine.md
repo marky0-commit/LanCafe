@@ -8,7 +8,7 @@ aliases:
   - Billing
   - Billing Engine
   - Tariffs
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -48,6 +48,21 @@ In the Server Left Inspector (and quick wallet controls on the Members tab):
 
 - **Server:** Batched SQLite WAL checkpoint every `10s`; recovers unfinished sessions as `paused` after sudden Server outage.
 - **Client:** Saves `ChaCha20-Poly1305` encrypted `active_session.bin` every `3s` and keeps ticking monotonically while Server is unreachable. Upon reconnect, `ClientReconcile` restores the Server to the true elapsed time and clears the paused recovery flag seamlessly. See [[Network Protocol & LAN Discovery#Offline Session Continuity & Reconnect Reconciliation]].
+
+## v1.4 Custom Promo & Event Code Redemption
+
+Extends single-use vouchers with reusable **Custom Promo / Event Codes** (e.g., `CHRISTMAS2026`, `WEEKEND50`) stored in `promo_codes` and tracked per redemption in `promo_code_redemptions` (see [[Database Schema]]):
+
+- **Case-Insensitive Normalization:** Stored and matched trimmed uppercase ASCII (`"christmas2026"` == `"CHRISTMAS2026"`).
+- **Reward Types:** Either **Bonus Minutes** (`reward_kind = 'minutes'`, adds `reward_value * 60` seconds live via `SessionTimeAdjust`) or **Peso Credit** (`reward_kind = 'pesos'`, adds centavos to Member wallet or equivalent prepaid duration).
+- **Configurable Rules & Guardrails:**
+  - `members_only` (**default ON**): Guests attempting to redeem are prompted to register/log in as a Member first.
+  - `max_total_uses` (`0` = unlimited or capped integer, e.g., `50` total players).
+  - `max_uses_per_member` (default **`1`** per Member account).
+  - Optional `expires_utc_ms` expiration timestamp and `is_active` pause/resume switch.
+  - When `members_only = 0` (public Guest event code), limit abuse by tracking `session_id` and `terminal_id` (`hardware_id`) within a 24-hour cooldown window.
+- **Z-Reading Cash Accounting:** Promotional giveaways record **`₱0` cash tendered** in Shift Z-Reading physical cash-in-drawer totals (tracked separately as promotional credits) so drawer counts stay exact.
+- **Atomic Redemption:** Validated and incremented inside a single SQLite transaction checking `is_active`, expiry, total cap, per-member cap, and Guest cooldown.
 
 ## Related Notes
 

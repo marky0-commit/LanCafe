@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.3.0";
+pub const APP_VERSION: &str = "1.4.0";
+pub const OPEN_HUB_EVENT_GLOBAL: &str = "Global\\LanCafeShowHubEvent";
+pub const OPEN_HUB_EVENT_LOCAL: &str = "Local\\LanCafeShowHubEvent";
+pub const WM_APP_OPEN_HUB: u32 = 0x8000 + 78; // WM_APP + 78
 pub const DEFAULT_UDP_PORT: u16 = 49870;
 pub const DEFAULT_TCP_PORT: u16 = 49871;
 pub const DEFAULT_HIDDEN_DRIVES_MASK: u32 = 24; // D: (8) + E: (16)
@@ -561,6 +564,119 @@ pub fn format_pesos_exact(centavos: i64) -> String {
     format!("{sign}₱{}.{:02}", abs / 100, abs % 100)
 }
 
+/// Creates the auto-reset named event listened to by the running Client agent for `LanCafe Games.lnk --open-hub`.
+/// Uses a permissive NULL DACL in `Live` mode so even an un-elevated interactive desktop process can signal
+/// an event created by a `SYSTEM`-token agent.
+pub fn create_open_hub_listener_event(exec_mode: LockExecutionMode) -> Option<isize> {
+    if !exec_mode.is_live() {
+        return None;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    unsafe {
+        use windows_sys::Win32::Security::{
+            InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR,
+        };
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        const SD_REVISION: u32 = 1;
+
+        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        if InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, SD_REVISION) != 0
+            && SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0) != 0
+        {
+            sa.lpSecurityDescriptor = &mut sd as *mut _ as *mut _;
+        }
+        let sa_ptr = if sa.lpSecurityDescriptor.is_null() {
+            std::ptr::null()
+        } else {
+            &sa as *const _
+        };
+
+        for name in [OPEN_HUB_EVENT_GLOBAL, OPEN_HUB_EVENT_LOCAL] {
+            let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+            let h = CreateEventW(sa_ptr, 0, 0, w.as_ptr());
+            if !h.is_null() {
+                return Some(h as isize);
+            }
+        }
+        None
+    }
+}
+
+/// Non-blocking poll for `--open-hub` IPC signal.
+pub fn poll_open_hub_event(handle: Option<isize>) -> bool {
+    let Some(h) = handle else {
+        return false;
+    };
+    if h == 0 {
+        return false;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        WaitForSingleObject(h as _, 0) == WAIT_OBJECT_0
+    }
+}
+
+/// Releases the `--open-hub` listener event handle cleanly on shutdown.
+pub fn close_open_hub_event(handle: Option<isize>) {
+    if let Some(h) = handle {
+        if h != 0 {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(h as _);
+            }
+        }
+    }
+}
+
+/// Signals the running LanCafe Client agent to show and focus the **Client Hub** window.
+/// Used by the safe Desktop shortcut `LanCafe Games.lnk` (`lancafe.exe --open-hub`).
+pub fn signal_open_client_hub(exec_mode: LockExecutionMode) -> bool {
+    if !exec_mode.is_live() {
+        return true;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let mut signaled = false;
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+        for name in [OPEN_HUB_EVENT_GLOBAL, OPEN_HUB_EVENT_LOCAL] {
+            let w: Vec<u16> = OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, w.as_ptr());
+            if !h.is_null() {
+                if SetEvent(h) != 0 {
+                    signaled = true;
+                }
+                let _ = CloseHandle(h);
+                if signaled {
+                    break;
+                }
+            }
+        }
+
+        let cls: Vec<u16> = OsStr::new("LanCafeMinimalPill")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if !hwnd.is_null() {
+            if PostMessageW(hwnd, WM_APP_OPEN_HUB, 0, 0) != 0 {
+                signaled = true;
+            }
+        }
+    }
+    signaled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +728,13 @@ mod tests {
         assert!(load_encrypted_session_state(&path, &seed, hw).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_hub_ipc_is_safe_noop_in_headless_mode() {
+        assert!(create_open_hub_listener_event(LockExecutionMode::SimulatedHeadless).is_none());
+        assert!(!poll_open_hub_event(None));
+        assert!(signal_open_client_hub(LockExecutionMode::SimulatedHeadless));
     }
 
     #[test]

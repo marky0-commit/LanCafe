@@ -76,6 +76,25 @@ impl Database {
             &[SqlParam::Int(now)],
         )?;
 
+        // Idempotent v1.4 migration: enable Guest/Prepaid End Session by default (with 2-step confirmation)
+        let has_v2 = conn
+            .query_opt(
+                "SELECT 1 FROM schema_migrations WHERE version = 2",
+                &[],
+                |_| 1,
+            )?
+            .is_some();
+        if !has_v2 {
+            let _ = conn.execute(
+                "UPDATE settings SET value = '1', updated_utc_ms = ?1 WHERE key = 'allow_guest_self_end'",
+                &[SqlParam::Int(now)],
+            );
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_utc_ms) VALUES (2, ?1)",
+                &[SqlParam::Int(now)],
+            )?;
+        }
+
         // Seed default settings
         let defaults = [
             ("cafe_name", "LanCafe".to_string()),
@@ -89,7 +108,9 @@ impl Database {
             ("block_alt_tab_when_active", "0".to_string()),
             ("disconnect_grace_seconds", "60".to_string()),
             ("cancel_grace_seconds", "30".to_string()),
-            ("allow_guest_self_end", "0".to_string()),
+            ("allow_guest_self_end", "1".to_string()),
+            ("client_auto_open_hub", "1".to_string()),
+            ("client_desktop_widget_mode", "0".to_string()),
             ("close_launchers_on_end", "1".to_string()),
             ("timer_time_only_mode", "1".to_string()),
             ("low_time_audio_chime", "1".to_string()),
@@ -231,6 +252,35 @@ CREATE TABLE IF NOT EXISTS vouchers (
     redeemed_utc_ms       INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS promo_codes (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                 TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    description          TEXT NOT NULL DEFAULT '',
+    reward_kind          TEXT NOT NULL CHECK (reward_kind IN ('minutes', 'pesos')),
+    reward_value         INTEGER NOT NULL CHECK (reward_value > 0),
+    members_only         INTEGER NOT NULL DEFAULT 1 CHECK (members_only IN (0, 1)),
+    max_total_uses       INTEGER NOT NULL DEFAULT 0 CHECK (max_total_uses >= 0),
+    total_uses           INTEGER NOT NULL DEFAULT 0 CHECK (total_uses >= 0),
+    max_uses_per_member  INTEGER NOT NULL DEFAULT 1 CHECK (max_uses_per_member >= 1),
+    expires_utc_ms       INTEGER,
+    is_active            INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_by_user_id   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_utc_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS promo_code_redemptions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    promo_code_id      INTEGER NOT NULL REFERENCES promo_codes(id) ON DELETE CASCADE,
+    user_id            INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    terminal_id        TEXT REFERENCES terminals(id) ON DELETE SET NULL,
+    session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    reward_kind        TEXT NOT NULL,
+    reward_value       INTEGER NOT NULL,
+    credited_seconds   INTEGER NOT NULL DEFAULT 0,
+    credited_centavos  INTEGER NOT NULL DEFAULT 0,
+    redeemed_utc_ms    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS shifts (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     cashier_user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -297,4 +347,7 @@ CREATE INDEX IF NOT EXISTS idx_ledger_created ON ledger_transactions(created_utc
 CREATE INDEX IF NOT EXISTS idx_chat_terminal_time ON chat_messages(terminal_id, created_utc_ms);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_utc_ms);
 CREATE INDEX IF NOT EXISTS idx_vouchers_status ON vouchers(status);
+CREATE INDEX IF NOT EXISTS idx_promo_codes_code ON promo_codes(code);
+CREATE INDEX IF NOT EXISTS idx_promo_redemptions_code_user ON promo_code_redemptions(promo_code_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_promo_redemptions_term_time ON promo_code_redemptions(promo_code_id, terminal_id, redeemed_utc_ms);
 "#;

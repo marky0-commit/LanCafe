@@ -206,6 +206,7 @@ pub fn create_shortcut_lnk(
                 .map_err(|e| AppError::Policy(format!("SetWorkingDirectory failed: {e}")))?;
             link.SetDescription(PCWSTR(desc_h.as_ptr()))
                 .map_err(|e| AppError::Policy(format!("SetDescription failed: {e}")))?;
+            let _ = link.SetIconLocation(PCWSTR(target_h.as_ptr()), 0);
 
             let persist: IPersistFile = link
                 .cast()
@@ -260,9 +261,22 @@ fn server_shortcut_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     (desktop, start_menu)
 }
 
-/// Role-based shortcuts policy:
-/// - Server Mode: creates Desktop + Start Menu `LanCafe Server.lnk`.
-/// - Client Mode: creates NO shortcuts and deletes any leftover `LanCafe Server.lnk` so customers see zero icons.
+fn client_games_shortcut_path() -> Option<PathBuf> {
+    std::env::var("PUBLIC")
+        .ok()
+        .map(|p| PathBuf::from(p).join("Desktop").join("LanCafe Games.lnk"))
+        .filter(|p| p.parent().map(|d| d.exists()).unwrap_or(false))
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| PathBuf::from(p).join("Desktop").join("LanCafe Games.lnk"))
+        })
+}
+
+/// Role-based shortcuts policy (`v1.4`):
+/// - Server Mode: creates Desktop + Start Menu `LanCafe Server.lnk` (`--server`), removes `LanCafe Games.lnk`.
+/// - Client Mode: creates a single safe Desktop **`LanCafe Games.lnk`** (`--open-hub`) so customers can reopen
+///   the Client Hub without exposing setup/uninstall/admin controls, and removes any `LanCafe Server.lnk`.
 pub fn manage_role_shortcuts(
     exec_mode: LockExecutionMode,
     is_server: bool,
@@ -272,6 +286,7 @@ pub fn manage_role_shortcuts(
         return Ok(());
     }
     let (desktop, start_menu) = server_shortcut_paths();
+    let client_games = client_games_shortcut_path();
     let work_dir = installed_exe.parent().unwrap_or_else(|| Path::new("."));
     if is_server {
         if let Some(d) = desktop {
@@ -279,6 +294,9 @@ pub fn manage_role_shortcuts(
         }
         if let Some(sm) = start_menu {
             let _ = create_shortcut_lnk(installed_exe, "--server", work_dir, "LanCafe Server Console", &sm);
+        }
+        if let Some(cg) = client_games {
+            let _ = std::fs::remove_file(cg);
         }
     } else {
         if let Some(d) = desktop {
@@ -290,8 +308,37 @@ pub fn manage_role_shortcuts(
                 let _ = std::fs::remove_dir(folder);
             }
         }
+        if let Some(cg) = client_games {
+            let _ = create_shortcut_lnk(
+                installed_exe,
+                "--open-hub",
+                work_dir,
+                "Open LanCafe Client Hub — Browse Games, Redeem Codes & Chat",
+                &cg,
+            );
+        }
     }
     Ok(())
+}
+
+/// Removes all Server and Client shortcuts during uninstall.
+pub fn remove_all_shortcuts(exec_mode: LockExecutionMode) {
+    if !exec_mode.is_live() {
+        return;
+    }
+    let (desktop, start_menu) = server_shortcut_paths();
+    if let Some(d) = desktop {
+        let _ = std::fs::remove_file(d);
+    }
+    if let Some(sm) = start_menu {
+        let _ = std::fs::remove_file(&sm);
+        if let Some(folder) = sm.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+    if let Some(cg) = client_games_shortcut_path() {
+        let _ = std::fs::remove_file(cg);
+    }
 }
 
 /// Firewall rules scoped strictly to Private & Domain LAN profiles.
@@ -581,7 +628,7 @@ pub fn run_uninstall(
         clear_legacy_run_entries();
         let _ = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
             .delete_subkey_all(UNINSTALL_KEY_PATH);
-        let _ = manage_role_shortcuts(exec_mode, false, Path::new("lancafe.exe"));
+        remove_all_shortcuts(exec_mode);
 
         // Unconditionally clear every LanCafe HKLM + HKCU policy so Windows is 100% restored
         let backend = WinRegBackend;

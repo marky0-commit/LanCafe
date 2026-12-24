@@ -9,7 +9,7 @@ aliases:
   - Networking
   - LAN Discovery
   - Wire Protocol
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -88,6 +88,14 @@ Planned `ClientPolicyPayload` additions:
 - `idle_shutdown_minutes: i64` — idle timeout before `20s` cancelable countdown starts (`5`, `10`, `15`, `30`, or custom).
 - `RenameStation` — live Server-to-Client station rename with Windows Computer Name sync.
 - `ClientHello.client_version` — reports installed binary version for Server `"Update Available"` tracking.
+
+## v1.4 Protocol Extensions
+
+- **`ClientSessionReport.in_maintenance: bool`:** Reports active local Maintenance Mode state during `ClientReconcile` so Server reconnect syncs never accidentally flip Maintenance Mode OFF and re-lock the Client.
+- **Unified Voucher & Custom Promo Redemption:** Extends `RedeemVoucherRequest` / adds `RedeemCodeRequest { code: String, session_id: Option<String> }` so both the **Lock Screen** (`session_id: None`) and the **Client Hub** (`session_id: Some(...)`) redeem single-use vouchers or custom event promo codes (`CHRISTMAS2026`) seamlessly, returning live `SessionTimeAdjust` / Member balance updates or clear `Members Only` / limit / expiry messages.
+- **`ClientPolicyPayload` Additions:**
+  - `client_desktop_widget_mode: bool` — default Desktop-Only non-topmost session widget preference (`HWND_BOTTOM`).
+  - `client_auto_open_hub: bool` — auto-open **LanCafe Client Hub** when a session starts.
 
 ## Related Notes
 

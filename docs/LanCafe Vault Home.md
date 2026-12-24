@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -20,7 +20,7 @@ updated: 2026-12-24
 > - **RAM:** `< 100 MB` strictly enforced — target **~8–18 MB** on Client, **~30–75 MB** on Server
 > - **Idle CPU:** `< 1%` — target **0.00–0.2%** when idle or locked
 > - **GPU:** **Near-zero** — **0.00% GPU** pure Win32 GDI on Client (zero 3D context, zero anti-cheat conflict); reactive event-driven Server UI (`Glow` primary with `Wgpu` fallback, **0% GPU** when minimized)
-> - **Single-File Windows Installer:** When run uninstalled, `lancafe.exe` acts as a real Windows Installer copying itself to `C:\Program Files\LanCafe\` (or chosen folder), configuring Firewall rules, auto-start / `LanCafeClientSvc`, Add/Remove Programs uninstall registration, and **role-based shortcuts** (Server = Desktop + Start Menu; Client = zero shortcuts).
+> - **Single-File Windows Installer:** When run uninstalled, `lancafe.exe` acts as a real Windows Installer copying itself to `C:\Program Files\LanCafe\` (or chosen folder), configuring Firewall rules, auto-start / `LanCafeClientSvc`, Add/Remove Programs uninstall registration, and **role-based shortcuts** (Server = Desktop + Start Menu `LanCafe Server.lnk`; Client = single safe Desktop `LanCafe Games.lnk` shortcut opening the Client Hub via `--open-hub`).
 
 ## System Knowledge Graph
 
@@ -91,6 +91,14 @@ Based on real Windows VM testing, v1.3 targets six critical fixes and UX upgrade
 5. **Canonical Data Path, 1-Click LAN Updater & Protected Uninstaller:** Eliminates `Downloads\data` pollution via Uninstall registry `InstallLocation`, adds chunked SHA-256 + Ed25519 LAN self-update (`lancafe.exe.old` swap, active-session queue), and blocks Client uninstall outside Maintenance Mode with `Keep Data` vs `Delete Everything`. See [[Network Protocol & LAN Discovery]].
 6. **Customizable Idle Auto-Shutdown:** ON/OFF toggle + `5 / 10 / 15 / 30 min` presets + custom timeout and a cancelable `20–30s` Lock Screen countdown (skipped during Maintenance Mode). See [[Database Schema]].
 
+## v1.4 Fixes & Features
+
+Based on real Windows VM testing of `v1.3.0`, `v1.4.0` ships one critical root-cause bug fix and two major UX/feature upgrades:
+
+1. **Multi-Hive Maintenance Mode Unlock & Unified Atomic Guard (Critical Fix):** Clears restriction keys across `HKLM` (64-bit & 32-bit), `HKEY_CURRENT_USER`, the active console user's SID resolved via `WTSQueryUserToken`, and every loaded interactive `HKEY_USERS\S-1-5-21-*` hive; unifies `in_maintenance` into a single `Arc<AtomicBool>` synced in `ClientReconcile`; and spawns Explorer/catalog apps with the interactive user token instead of `SYSTEM`. See [[Windows 10 & 11 Lockdown & Security]].
+2. **Polished `LanCafe Client Hub` + `LanCafe Games` Shortcut + `Desktop-Only Mode` Session Widget:** Pure Win32 GDI dark-themed Client Hub (`0.00% GPU`) matching the Server Console aesthetic (game grid with native `.exe` icons, account controls, promo/voucher redemption, Cashier chat, close-to-tray), single safe `LanCafe Games.lnk` Desktop shortcut (`--open-hub`), and non-topmost `HWND_BOTTOM` desktop-level session widget option. See [[UI & UX Specification]].
+3. **Custom Promo & Event Redeemable Codes (e.g., `CHRISTMAS2026`, `WEEKEND50`):** Extends Vouchers with custom case-insensitive promo codes supporting bonus minutes or peso credits, `members_only` (default ON), total & per-member caps, optional expiration, and non-cash `₱0` promotional accounting so Shift Z-Reading cash-in-drawer stays exact. See [[Billing & Session Engine]] and [[Database Schema]].
+
 ## Phase Roadmap
 
 - [x] **Phase 1:** Obsidian architecture vault (`docs/`)
@@ -98,3 +106,4 @@ Based on real Windows VM testing, v1.3 targets six critical fixes and UX upgrade
 - [x] **Phase 2 (v1.1):** Installer upgrade, offline/monotonic resilience, dual-hive drive fix, single-instance dedup, responsive UI polish & hover tooltips
 - [x] **Phase 2 (v1.2):** Structured dashboard alignment, on-demand Live Screen View (`Cards` / `Table` / `Live Screens` + 720p focus), embedded `requireAdministrator` manifest & icon, Client tray/`Ctrl+Alt+T` pill recovery, and Windows Device Name sync
 - [x] **Phase 2 (v1.3):** Eliminated `"Restrictions"` modal, unconditional Maintenance Mode unlock, bottom-right time-only timer pill + auto-fading toast with optional audio chime, `RunLevel Highest` auto-start + fixed `SYSTEM` token supervisor, canonical `<InstallDir>\data`, 1-click LAN updater, protected uninstaller, Idle Auto-Shutdown 20s countdown, version badges, maintenance banners, and remote station rename — see [[Testing Strategy & Dev Safety]]
+- [x] **Phase 2 (v1.4):** Multi-hive `HKEY_USERS\<User-SID>` Maintenance Mode fix + unified atomic guard + user-token launcher, `LanCafe Client Hub` + `LanCafe Games.lnk` (`--open-hub`) + `Desktop-Only Mode` session widget (`HWND_BOTTOM`), and Custom Promo & Event Redeemable Codes (`CHRISTMAS2026`)

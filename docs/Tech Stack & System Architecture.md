@@ -8,7 +8,7 @@ tags:
 aliases:
   - Architecture
   - Tech Stack
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -59,6 +59,12 @@ During development & automated tests (`--data-dir` / `LANCAFE_DEV_SAFE=1`), runt
 3. **Atomic LAN Self-Updater Lifecycle:**
    - Verified binary is staged as `<InstallDir>\lancafe.exe.new` (SHA-256 + Server Ed25519 signature check).
    - Applied immediately when Idle/Maintenance or queued until session end if an active paid session is running: renames `lancafe.exe` → `lancafe.exe.old`, moves `lancafe.exe.new` → `lancafe.exe`, restarts cleanly, and removes `lancafe.exe.old` on boot while preserving `<InstallDir>\data\`.
+
+## v1.4 Architecture Additions
+
+1. **Multi-Hive `HKEY_USERS\<User-SID>` Registry Resolution:** `WinRegBackend` resolves `HKLM` (64-bit & 32-bit views), `HKEY_CURRENT_USER`, the active console user's SID via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`, and every loaded interactive `HKEY_USERS\S-1-5-21-*` hive (excluding `_Classes`) so a `SYSTEM`-token agent never misses the logged-in user's `HKCU` restrictions.
+2. **Interactive User-Token Process Launching:** Catalog game/app launches and Explorer restarts triggered by the `SYSTEM`-token `--client-agent` use `WTSQueryUserToken` → `DuplicateTokenEx` → `CreateEnvironmentBlock` → `CreateProcessAsUserW` so games, browsers, and Explorer always run as the logged-in desktop user (never `SYSTEM`).
+3. **`--open-hub` Named Event IPC (`Global\LanCafeShowHubEvent`):** Launching the safe Client Desktop shortcut `LanCafe Games.lnk` (`"<InstallDir>\lancafe.exe" --open-hub`) signals a Win32 Named Event (`Global\LanCafeShowHubEvent` with `Local\` fallback) and exits `0` immediately — focusing the running Client Hub without duplicating the client process or requiring admin prompts.
 
 ## Single-Instance & Hardware Identity Architecture
 

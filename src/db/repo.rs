@@ -17,6 +17,8 @@ pub struct GlobalPolicies {
     pub disconnect_grace_seconds: i64,
     pub cancel_grace_seconds: i64,
     pub allow_guest_self_end: bool,
+    pub client_auto_open_hub: bool,
+    pub client_desktop_widget_mode: bool,
     pub close_launchers_on_end: bool,
     pub timer_time_only_mode: bool,
     pub low_time_audio_chime: bool,
@@ -114,12 +116,53 @@ pub struct ShiftRecord {
     pub closed_utc_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoCodeRecord {
+    pub id: i64,
+    pub code: String,
+    pub description: String,
+    pub reward_kind: String, // "minutes" | "pesos"
+    pub reward_value: i64,   // minutes OR centavos
+    pub members_only: bool,
+    pub max_total_uses: i64, // 0 = unlimited
+    pub total_uses: i64,
+    pub max_uses_per_member: i64,
+    pub expires_utc_ms: Option<i64>,
+    pub is_active: bool,
+    pub created_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoRedemptionRecord {
+    pub id: i64,
+    pub code: String,
+    pub username: String,
+    pub terminal_name: String,
+    pub reward_kind: String,
+    pub reward_value: i64,
+    pub credited_seconds: i64,
+    pub credited_centavos: i64,
+    pub redeemed_utc_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PromoRedeemOutcome {
+    pub code: String,
+    pub reward_kind: String,
+    pub reward_value: i64,
+    pub credited_seconds: i64,
+    pub credited_centavos: i64,
+    pub summary_label: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZReadingSummary {
     pub shift_id: Option<i64>,
     pub opening_float_centavos: i64,
     pub prepaid_centavos: i64,
     pub promo_centavos: i64,
+    pub promo_redemptions_count: i64,
     pub open_time_centavos: i64,
     pub member_topup_centavos: i64,
     pub voucher_issue_centavos: i64,
@@ -210,7 +253,9 @@ impl Database {
             block_alt_tab_when_active: self.get_setting("block_alt_tab_when_active", "0") == "1",
             disconnect_grace_seconds: self.get_setting("disconnect_grace_seconds", "60").parse().unwrap_or(60),
             cancel_grace_seconds: self.get_setting("cancel_grace_seconds", "30").parse().unwrap_or(30),
-            allow_guest_self_end: self.get_setting("allow_guest_self_end", "0") == "1",
+            allow_guest_self_end: self.get_setting("allow_guest_self_end", "1") == "1",
+            client_auto_open_hub: self.get_setting("client_auto_open_hub", "1") == "1",
+            client_desktop_widget_mode: self.get_setting("client_desktop_widget_mode", "0") == "1",
             close_launchers_on_end: self.get_setting("close_launchers_on_end", "1") == "1",
             timer_time_only_mode: self.get_setting("timer_time_only_mode", "1") == "1",
             low_time_audio_chime: self.get_setting("low_time_audio_chime", "1") == "1",
@@ -232,6 +277,8 @@ impl Database {
         self.set_setting("disconnect_grace_seconds", &p.disconnect_grace_seconds.max(10).to_string())?;
         self.set_setting("cancel_grace_seconds", &p.cancel_grace_seconds.max(0).to_string())?;
         self.set_setting("allow_guest_self_end", if p.allow_guest_self_end { "1" } else { "0" })?;
+        self.set_setting("client_auto_open_hub", if p.client_auto_open_hub { "1" } else { "0" })?;
+        self.set_setting("client_desktop_widget_mode", if p.client_desktop_widget_mode { "1" } else { "0" })?;
         self.set_setting("close_launchers_on_end", if p.close_launchers_on_end { "1" } else { "0" })?;
         self.set_setting("timer_time_only_mode", if p.timer_time_only_mode { "1" } else { "0" })?;
         self.set_setting("low_time_audio_chime", if p.low_time_audio_chime { "1" } else { "0" })?;
@@ -1149,7 +1196,12 @@ impl Database {
                         &[SqlParam::from(code.as_str())],
                         |_| 1,
                     )?;
-                    if exists.is_none() {
+                    let exists_promo = c.query_opt(
+                        "SELECT 1 FROM promo_codes WHERE code = ?1 COLLATE NOCASE",
+                        &[SqlParam::from(code.as_str())],
+                        |_| 1,
+                    )?;
+                    if exists.is_none() && exists_promo.is_none() {
                         break;
                     }
                 }
@@ -1257,6 +1309,405 @@ impl Database {
         })
     }
 
+    // --- Custom Event Promo Codes (v1.4) ---
+    pub fn normalize_promo_code(raw: &str) -> AppResult<String> {
+        let norm = raw.trim().to_ascii_uppercase();
+        if norm.len() < 3 || norm.len() > 32 {
+            return Err(AppError::Billing("Promo code must be 3 to 32 characters".into()));
+        }
+        if !norm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(AppError::Billing(
+                "Promo code may contain only letters, numbers, '-' or '_'".into(),
+            ));
+        }
+        Ok(norm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_promo_code(
+        &self,
+        raw_code: &str,
+        description: &str,
+        reward_kind: &str,
+        reward_value: i64,
+        members_only: bool,
+        max_total_uses: i64,
+        max_uses_per_member: i64,
+        expires_utc_ms: Option<i64>,
+        created_by: Option<i64>,
+    ) -> AppResult<PromoCodeRecord> {
+        let code = Self::normalize_promo_code(raw_code)?;
+        if reward_kind != "minutes" && reward_kind != "pesos" {
+            return Err(AppError::Billing("Reward type must be 'minutes' or 'pesos'".into()));
+        }
+        if reward_value <= 0 {
+            return Err(AppError::Billing("Reward value must be greater than zero".into()));
+        }
+        let max_tot = max_total_uses.max(0);
+        let max_per = max_uses_per_member.max(1);
+        let now = now_utc_ms();
+
+        let conn = self.inner.lock();
+        let id = conn.with_tx(|c| {
+            if c.query_opt(
+                "SELECT 1 FROM vouchers WHERE code = ?1",
+                &[SqlParam::from(code.as_str())],
+                |_| 1,
+            )?
+            .is_some()
+            {
+                return Err(AppError::Billing(format!(
+                    "Code '{code}' already exists as a single-use voucher"
+                )));
+            }
+            if c.query_opt(
+                "SELECT 1 FROM promo_codes WHERE code = ?1 COLLATE NOCASE",
+                &[SqlParam::from(code.as_str())],
+                |_| 1,
+            )?
+            .is_some()
+            {
+                return Err(AppError::Billing(format!("Promo code '{code}' already exists")));
+            }
+            c.execute(
+                "INSERT INTO promo_codes (code, description, reward_kind, reward_value, members_only, \
+                 max_total_uses, total_uses, max_uses_per_member, expires_utc_ms, is_active, created_by_user_id, created_utc_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, 1, ?9, ?10)",
+                &[
+                    SqlParam::from(code.as_str()),
+                    SqlParam::from(description.trim()),
+                    SqlParam::from(reward_kind),
+                    SqlParam::Int(reward_value),
+                    SqlParam::from(members_only),
+                    SqlParam::Int(max_tot),
+                    SqlParam::Int(max_per),
+                    SqlParam::from(expires_utc_ms),
+                    SqlParam::from(created_by),
+                    SqlParam::Int(now),
+                ],
+            )?;
+            Ok(c.last_insert_rowid())
+        })?;
+        drop(conn);
+        let _ = self.log_audit(
+            created_by,
+            None,
+            "PROMO_CREATED",
+            &serde_json::json!({ "code": code, "reward_kind": reward_kind, "reward_value": reward_value, "members_only": members_only }).to_string(),
+        );
+        Ok(PromoCodeRecord {
+            id,
+            code,
+            description: description.trim().to_string(),
+            reward_kind: reward_kind.to_string(),
+            reward_value,
+            members_only,
+            max_total_uses: max_tot,
+            total_uses: 0,
+            max_uses_per_member: max_per,
+            expires_utc_ms,
+            is_active: true,
+            created_utc_ms: now,
+        })
+    }
+
+    pub fn set_promo_code_active(&self, id: i64, is_active: bool) -> AppResult<()> {
+        let conn = self.inner.lock();
+        conn.execute(
+            "UPDATE promo_codes SET is_active = ?1 WHERE id = ?2",
+            &[SqlParam::from(is_active), SqlParam::Int(id)],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_promo_code(&self, id: i64) -> AppResult<()> {
+        let conn = self.inner.lock();
+        conn.execute("DELETE FROM promo_codes WHERE id = ?1", &[SqlParam::Int(id)])?;
+        Ok(())
+    }
+
+    pub fn list_promo_codes(&self) -> AppResult<Vec<PromoCodeRecord>> {
+        let conn = self.inner.lock();
+        conn.query_all(
+            "SELECT id, code, description, reward_kind, reward_value, members_only, max_total_uses, \
+                    total_uses, max_uses_per_member, expires_utc_ms, is_active, created_utc_ms \
+             FROM promo_codes ORDER BY created_utc_ms DESC, id DESC",
+            &[],
+            |r| PromoCodeRecord {
+                id: r.get_i64(0),
+                code: r.get_string(1),
+                description: r.get_string(2),
+                reward_kind: r.get_string(3),
+                reward_value: r.get_i64(4),
+                members_only: r.get_bool(5),
+                max_total_uses: r.get_i64(6),
+                total_uses: r.get_i64(7),
+                max_uses_per_member: r.get_i64(8),
+                expires_utc_ms: r.get_opt_i64(9),
+                is_active: r.get_bool(10),
+                created_utc_ms: r.get_i64(11),
+            },
+        )
+    }
+
+    pub fn promo_code_exists(&self, raw_code: &str) -> bool {
+        let norm = raw_code.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return false;
+        }
+        let conn = self.inner.lock();
+        conn.query_opt(
+            "SELECT 1 FROM promo_codes WHERE code = ?1 COLLATE NOCASE",
+            &[SqlParam::from(norm.as_str())],
+            |_| 1,
+        )
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub fn list_promo_redemptions(&self, limit: usize) -> AppResult<Vec<PromoRedemptionRecord>> {
+        let conn = self.inner.lock();
+        conn.query_all(
+            "SELECT r.id, p.code, COALESCE(u.username, 'Guest'), COALESCE(t.display_name, COALESCE(r.terminal_id, '-')), \
+                    r.reward_kind, r.reward_value, r.credited_seconds, r.credited_centavos, r.redeemed_utc_ms \
+             FROM promo_code_redemptions r \
+             JOIN promo_codes p ON p.id = r.promo_code_id \
+             LEFT JOIN users u ON u.id = r.user_id \
+             LEFT JOIN terminals t ON t.id = r.terminal_id \
+             ORDER BY r.redeemed_utc_ms DESC, r.id DESC LIMIT ?1",
+            &[SqlParam::Int(limit as i64)],
+            |r| PromoRedemptionRecord {
+                id: r.get_i64(0),
+                code: r.get_string(1),
+                username: r.get_string(2),
+                terminal_name: r.get_string(3),
+                reward_kind: r.get_string(4),
+                reward_value: r.get_i64(5),
+                credited_seconds: r.get_i64(6),
+                credited_centavos: r.get_i64(7),
+                redeemed_utc_ms: r.get_i64(8),
+            },
+        )
+    }
+
+    pub fn export_promo_redemptions_csv(&self, exports_dir: &Path) -> AppResult<PathBuf> {
+        std::fs::create_dir_all(exports_dir)?;
+        let rows = self.list_promo_redemptions(5000)?;
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let path = exports_dir.join(format!("lancafe_promo_redemptions_{ts}.csv"));
+        let mut out = String::from("id,redeemed_utc_ms,code,user,station,reward_kind,reward_value,credited_minutes,credited_php\n");
+        for r in rows {
+            out.push_str(&format!(
+                "{},{},{},\"{}\",\"{}\",{},{},{},{:.2}\n",
+                r.id,
+                r.redeemed_utc_ms,
+                r.code,
+                r.username.replace('"', "\"\""),
+                r.terminal_name.replace('"', "\"\""),
+                r.reward_kind,
+                r.reward_value,
+                r.credited_seconds / 60,
+                r.credited_centavos as f64 / 100.0
+            ));
+        }
+        std::fs::write(&path, out)?;
+        Ok(path)
+    }
+
+    /// Atomic redemption of a custom event promo code (e.g., `CHRISTMAS2026`).
+    /// - Records **`₱0` cash tendered** in `ledger_transactions` so Shift Z-Reading physical cash totals stay exact.
+    /// - For Members: credits wallet balance immediately so unused bonus minutes/pesos persist on early logout!
+    /// - For public Guest codes (`members_only = false`): enforces 1 use per session + per-PC 24-hour cooldown.
+    pub fn redeem_promo_code(
+        &self,
+        raw_code: &str,
+        user_id: Option<i64>,
+        terminal_id: &str,
+        session_id: Option<&str>,
+        rate_seconds_per_peso: i64,
+    ) -> AppResult<PromoRedeemOutcome> {
+        let code = raw_code.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            return Err(AppError::Billing("Please enter a voucher or promo code".into()));
+        }
+        let rate = rate_seconds_per_peso.max(10);
+        let now = now_utc_ms();
+
+        let conn = self.inner.lock();
+        let outcome = conn.with_tx(|c| {
+            let row = c.query_opt(
+                "SELECT id, code, reward_kind, reward_value, members_only, max_total_uses, \
+                        total_uses, max_uses_per_member, expires_utc_ms, is_active \
+                 FROM promo_codes WHERE code = ?1 COLLATE NOCASE",
+                &[SqlParam::from(code.as_str())],
+                |r| {
+                    (
+                        r.get_i64(0),
+                        r.get_string(1),
+                        r.get_string(2),
+                        r.get_i64(3),
+                        r.get_bool(4),
+                        r.get_i64(5),
+                        r.get_i64(6),
+                        r.get_i64(7),
+                        r.get_opt_i64(8),
+                        r.get_bool(9),
+                    )
+                },
+            )?;
+            let Some((pid, canon_code, rkind, rval, members_only, max_tot, total_uses, max_per, expires_opt, is_active)) = row else {
+                return Err(AppError::Billing("Promo or voucher code not found".into()));
+            };
+            if !is_active {
+                return Err(AppError::Billing(format!("Promo code '{canon_code}' is currently paused")));
+            }
+            if let Some(exp) = expires_opt {
+                if now > exp {
+                    return Err(AppError::Billing(format!("Promo code '{canon_code}' has expired")));
+                }
+            }
+            if max_tot > 0 && total_uses >= max_tot {
+                return Err(AppError::Billing(format!(
+                    "Promo code '{canon_code}' has reached its redemption limit"
+                )));
+            }
+            if members_only && user_id.is_none() {
+                return Err(AppError::Billing(format!(
+                    "'{canon_code}' is for Members only — please log in with a Member account first!"
+                )));
+            }
+
+            if let Some(uid) = user_id {
+                let used_by_user = c
+                    .query_opt(
+                        "SELECT COUNT(*) FROM promo_code_redemptions WHERE promo_code_id = ?1 AND user_id = ?2",
+                        &[SqlParam::Int(pid), SqlParam::Int(uid)],
+                        |r| r.get_i64(0),
+                    )?
+                    .unwrap_or(0);
+                if used_by_user >= max_per {
+                    return Err(AppError::Billing(format!(
+                        "You already reached the limit ({max_per}×) for '{canon_code}'"
+                    )));
+                }
+            } else {
+                // Public Guest event code: 1 per session + 24h per-PC (`hardware_id`) cooldown
+                if let Some(sid) = session_id {
+                    let used_in_sess = c
+                        .query_opt(
+                            "SELECT COUNT(*) FROM promo_code_redemptions WHERE promo_code_id = ?1 AND session_id = ?2",
+                            &[SqlParam::Int(pid), SqlParam::from(sid)],
+                            |r| r.get_i64(0),
+                        )?
+                        .unwrap_or(0);
+                    if used_in_sess > 0 {
+                        return Err(AppError::Billing(format!(
+                            "'{canon_code}' was already redeemed during this session"
+                        )));
+                    }
+                }
+                let day_ago = now.saturating_sub(86_400_000);
+                let used_on_pc_24h = c
+                    .query_opt(
+                        "SELECT COUNT(*) FROM promo_code_redemptions \
+                         WHERE promo_code_id = ?1 AND user_id IS NULL AND terminal_id = ?2 AND redeemed_utc_ms >= ?3",
+                        &[SqlParam::Int(pid), SqlParam::from(terminal_id), SqlParam::Int(day_ago)],
+                        |r| r.get_i64(0),
+                    )?
+                    .unwrap_or(0);
+                if used_on_pc_24h >= 1 {
+                    return Err(AppError::Billing(format!(
+                        "Guest cooldown active: '{canon_code}' was already used on this PC in the last 24 hours"
+                    )));
+                }
+            }
+
+            let (credited_seconds, credited_centavos, summary_label) = if rkind == "minutes" {
+                let sec = rval.saturating_mul(60);
+                let cent = ((sec.saturating_mul(100)) + rate - 1) / rate;
+                (sec, cent, format!("Promo {canon_code} (+{rval} min)"))
+            } else {
+                // "pesos" stored in centavos
+                let sec = (rval.saturating_mul(rate)) / 100;
+                (sec, rval, format!("Promo {canon_code} (+₱{:.2})", rval as f64 / 100.0))
+            };
+
+            let upd = if max_tot > 0 {
+                c.execute(
+                    "UPDATE promo_codes SET total_uses = total_uses + 1 WHERE id = ?1 AND is_active = 1 AND total_uses < max_total_uses",
+                    &[SqlParam::Int(pid)],
+                )?
+            } else {
+                c.execute(
+                    "UPDATE promo_codes SET total_uses = total_uses + 1 WHERE id = ?1 AND is_active = 1",
+                    &[SqlParam::Int(pid)],
+                )?
+            };
+            if upd != 1 {
+                return Err(AppError::Billing("Promo redemption race detected".into()));
+            }
+
+            if let Some(uid) = user_id {
+                if credited_centavos > 0 {
+                    c.execute(
+                        "UPDATE users SET balance_centavos = balance_centavos + ?1 WHERE id = ?2",
+                        &[SqlParam::Int(credited_centavos), SqlParam::Int(uid)],
+                    )?;
+                }
+            }
+
+            c.execute(
+                "INSERT INTO promo_code_redemptions (promo_code_id, user_id, terminal_id, session_id, \
+                 reward_kind, reward_value, credited_seconds, credited_centavos, redeemed_utc_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                &[
+                    SqlParam::Int(pid),
+                    SqlParam::from(user_id),
+                    SqlParam::from(terminal_id),
+                    SqlParam::from(session_id),
+                    SqlParam::from(rkind.as_str()),
+                    SqlParam::Int(rval),
+                    SqlParam::Int(credited_seconds),
+                    SqlParam::Int(credited_centavos),
+                    SqlParam::Int(now),
+                ],
+            )?;
+
+            // Non-cash promotional audit entry (amount = ₱0 so physical cash-in-drawer Z-Reading stays exact!)
+            let shift_id = get_open_shift_id_locked(c);
+            c.execute(
+                "INSERT INTO ledger_transactions (session_id, shift_id, user_id, tx_type, amount_centavos, \
+                 tendered_centavos, change_centavos, note, created_utc_ms) \
+                 VALUES (?1, ?2, ?3, 'promo_start', 0, 0, 0, ?4, ?5)",
+                &[
+                    SqlParam::from(session_id),
+                    SqlParam::from(shift_id),
+                    SqlParam::from(user_id),
+                    SqlParam::from(format!("{summary_label} (non-cash promo credit)")),
+                    SqlParam::Int(now),
+                ],
+            )?;
+
+            Ok(PromoRedeemOutcome {
+                code: canon_code,
+                reward_kind: rkind,
+                reward_value: rval,
+                credited_seconds,
+                credited_centavos,
+                summary_label,
+            })
+        })?;
+        drop(conn);
+        let _ = self.log_audit(
+            user_id,
+            Some(terminal_id),
+            "PROMO_REDEEMED",
+            &serde_json::json!({ "code": outcome.code, "credited_seconds": outcome.credited_seconds, "credited_centavos": outcome.credited_centavos }).to_string(),
+        );
+        Ok(outcome)
+    }
+
     // --- Shifts & Z-Reading (#5) ---
     pub fn current_open_shift(&self) -> AppResult<Option<ShiftRecord>> {
         let conn = self.inner.lock();
@@ -1319,7 +1770,13 @@ impl Database {
         for (ty, amt) in rows {
             match ty.as_str() {
                 "prepaid_start" | "prepaid_topup" => summary.prepaid_centavos += amt,
-                "promo_start" => summary.promo_centavos += amt,
+                "promo_start" => {
+                    if amt == 0 {
+                        summary.promo_redemptions_count += 1;
+                    } else {
+                        summary.promo_centavos += amt;
+                    }
+                }
                 "open_time_settle" => summary.open_time_centavos += amt,
                 "member_topup" => summary.member_topup_centavos += amt,
                 "voucher_issue" => summary.voucher_issue_centavos += amt,

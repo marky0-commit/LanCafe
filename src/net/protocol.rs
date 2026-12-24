@@ -236,4 +236,22 @@ pub enum WireMessage {
     Pong {
         server_utc_ms: i64,
     },
+    // --- v1.4 extensions (appended strictly at end for v1.3.0 wire compatibility) ---
+    PolicyExtV14 {
+        client_desktop_widget_mode: bool,
+        client_auto_open_hub: bool,
+    },
+    ClientMaintenanceSync {
+        in_maintenance: bool,
+    },
+    RedeemCodeRequest {
+        code: String,
+        session_id: Option<String>,
+    },
+    RedeemCodeResponse {
+        ok: bool,
+        message: String,
+        added_seconds: i64,
+        new_balance_centavos: Option<i64>,
+    },
 }

@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -53,6 +53,13 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
 - **Chunked LAN Updater Verification & Queueing:** Transfers a mock binary over loopback in `64 KiB` encrypted chunks, verifies SHA-256 + Ed25519 signature rejection on tampering, and confirms active paid sessions queue the swap until session end.
 - **Protected Uninstaller Gate:** Verifies `--uninstall` refuses on a locked Client outside Maintenance Mode without valid Admin password, and succeeds when authorized (testing both `Keep Data` and `Delete Everything`).
 - **Idle Auto-Shutdown Countdown:** Verifies timeout triggers countdown only when Idle (never in Maintenance Mode or active session), and canceling resets the idle timer cleanly.
+
+## v1.4 Verification Suite Additions
+
+- **Multi-Hive Maintenance Mode Lift & Re-Lock:** Simulates `SYSTEM` (`S-1-5-18`) + interactive user SID (`S-1-5-21-*`) + `HKLM` hives in `InMemoryRegBackend` and asserts `lift_all_lockdown_policies` clears every restriction & drive-hide key across **all** hives, including after reconnect `ClientReconcile`.
+- **Unified Maintenance Atomic State:** Verifies local unlock updates the single shared `Arc<AtomicBool>` so 1 Hz ticker events and `SessionSync` reconnects never silently re-lock Maintenance Mode.
+- **Custom Promo & Event Codes:** Tests case-insensitive matching (`christmas2026` / `CHRISTMAS2026`), `members_only` rejection for Guests, `max_total_uses`, `max_uses_per_member`, `expires_utc_ms`, 24-hour Guest PC cooldown, mid-session live time credit, Member bonus persistence on logout, and `₱0` non-cash Shift Z-Reading accuracy.
+- **Client Hub, Desktop-Only Widget & `--open-hub` IPC:** Verifies Hub category/search filtering, `Desktop-Only Mode` toggle state, and `Global\LanCafeShowHubEvent` signaling safely inside `SimulatedHeadless`.
 
 ## Related Notes
 

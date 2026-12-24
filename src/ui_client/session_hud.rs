@@ -1,9 +1,12 @@
 use crate::billing::open_time_billable_pesos;
-use crate::config::{format_duration_hms, monotonic_ms};
+use crate::config::{format_duration_hms, format_pesos_exact, monotonic_ms, WM_APP_OPEN_HUB};
 use crate::db::repo::AppCatalogEntry;
 use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::WireMessage;
+use crate::service::launcher::spawn_as_interactive_user;
+use crate::ui_client::client_hub::send_end_or_logout_with_confirm;
 use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};
+use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -28,8 +31,12 @@ const IDC_APPS_BASE: usize = 1000;
 const IDC_CHAT_EDIT: usize = 230;
 const IDC_CHAT_SEND: usize = 231;
 const IDC_CHAT_CLOSE: usize = 232;
+const IDC_DESK_OPEN_HUB: usize = 240;
+const IDC_DESK_END_SESSION: usize = 241;
 
+const MENU_OPEN_HUB: usize = 300;
 const MENU_TOGGLE_TIMER: usize = 301;
+const MENU_TOGGLE_WIDGET_MODE: usize = 305;
 const MENU_OPEN_APPS: usize = 302;
 const MENU_OPEN_CHAT: usize = 303;
 const MENU_END_SESSION: usize = 304;
@@ -45,6 +52,8 @@ const PILL_FULL_W: i32 = 166;
 const PILL_FULL_H: i32 = 32;
 const MAINT_BANNER_W: i32 = 296;
 const MAINT_BANNER_H: i32 = 30;
+const DESK_WIDGET_W: i32 = 276;
+const DESK_WIDGET_H: i32 = 132;
 const TOAST_HOLD_MS: u64 = 3800;
 const TOAST_FADE_MS: u64 = 1000;
 
@@ -69,6 +78,9 @@ pub struct SessionHudState {
     pub session: ClientSessionSnapshot,
     pub allow_guest_end: bool,
     pub time_only_mode: bool,
+    pub desktop_widget_mode: bool,
+    pub member_balance_centavos: Option<i64>,
+    pub unread_chat: u32,
     pub catalog: Vec<AppCatalogEntry>,
 }
 
@@ -76,8 +88,11 @@ impl Default for SessionHudState {
     fn default() -> Self {
         Self {
             session: ClientSessionSnapshot::default(),
-            allow_guest_end: false,
+            allow_guest_end: true,
             time_only_mode: true,
+            desktop_widget_mode: false,
+            member_balance_centavos: None,
+            unread_chat: 0,
             catalog: Vec::new(),
         }
     }
@@ -85,6 +100,7 @@ impl Default for SessionHudState {
 
 pub struct SessionHudWindow {
     hwnd: HWND,
+    desk_hwnd: HWND,
     toast_hwnd: HWND,
     maint_hwnd: HWND,
     apps_hwnd: HWND,
@@ -95,6 +111,8 @@ struct HudShared {
     state: SessionHudState,
     client: LanClient,
     pill_hwnd: HWND,
+    desk_hwnd: HWND,
+    btn_desk_end: HWND,
     btn_menu: HWND,
     btn_hide: HWND,
     toast_hwnd: HWND,
@@ -110,9 +128,12 @@ struct HudShared {
     auto_unhid_5m: bool,
     session_visible: bool,
     hide_hint_shown: bool,
+    open_hub_requested: bool,
+    toggle_widget_mode_requested: bool,
     toast_text: String,
     toast_shown_mono: u64,
     font_timer: HFONT,
+    font_desk_timer: HFONT,
     font_ui: HFONT,
     font_small: HFONT,
     br_dark_edit: HBRUSH,
@@ -124,6 +145,7 @@ static mut HUD_PTR: *mut HudShared = null_mut();
 impl SessionHudWindow {
     pub unsafe fn create(hinst: HINSTANCE, client: LanClient) -> Self {
         let cls_pill = wide("LanCafeMinimalPill");
+        let cls_desk = wide("LanCafeDesktopWidget");
         let cls_toast = wide("LanCafeToast");
         let cls_maint = wide("LanCafeMaintBanner");
         let cls_apps = wide("LanCafeAppsCard");
@@ -145,6 +167,7 @@ impl SessionHudWindow {
 
         for (c, proc_fn, bg) in [
             (&cls_pill, hud_wnd_proc as _, rgb(0x11, 0x18, 0x22)),
+            (&cls_desk, desk_widget_wnd_proc as _, rgb(0x16, 0x1D, 0x27)),
             (&cls_toast, toast_wnd_proc as _, rgb(0x1B, 0x24, 0x32)),
             (&cls_maint, maint_wnd_proc as _, rgb(0x0D, 0x22, 0x24)),
             (&cls_apps, apps_wnd_proc as _, rgb(0x13, 0x1A, 0x24)),
@@ -176,6 +199,22 @@ impl SessionHudWindow {
             work.bottom - PILL_TIME_ONLY_H - 8,
             PILL_TIME_ONLY_W,
             PILL_TIME_ONLY_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+
+        // Desktop-Only Session Widget (non-topmost HWND_BOTTOM — sits behind games, visible on desktop!)
+        let desk_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls_desk.as_ptr(),
+            wide("LanCafe Session Widget").as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            work.right - DESK_WIDGET_W - 14,
+            work.bottom - DESK_WIDGET_H - 12,
+            DESK_WIDGET_W,
+            DESK_WIDGET_H,
             null_mut(),
             null_mut(),
             hinst,
@@ -248,9 +287,18 @@ impl SessionHudWindow {
         let btn_cls = wide("BUTTON");
         let edit_cls = wide("EDIT");
         let font_timer = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Consolas").as_ptr());
+        let font_desk_timer = CreateFontW(26, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Consolas").as_ptr());
         let font_ui = CreateFontW(14, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let font_small = CreateFontW(12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let br_dark_edit = CreateSolidBrush(rgb(0x1C, 0x25, 0x32));
+
+        let btn_desk_hub = CreateWindowExW(0, btn_cls.as_ptr(), wide("Open Hub").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 12, DESK_WIDGET_H - 38, 120, 28, desk_hwnd, IDC_DESK_OPEN_HUB as _, hinst, std::ptr::null());
+        let btn_desk_end = CreateWindowExW(0, btn_cls.as_ptr(), wide("End Session").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 140, DESK_WIDGET_H - 38, 124, 28, desk_hwnd, IDC_DESK_END_SESSION as _, hinst, std::ptr::null());
+        SendMessageW(btn_desk_hub, WM_SETFONT, font_ui as usize, 1);
+        SendMessageW(btn_desk_end, WM_SETFONT, font_ui as usize, 1);
+        let tip_desk = create_tooltip_host(hinst, desk_hwnd);
+        attach_win32_tooltip(tip_desk, desk_hwnd, btn_desk_hub, "Open LanCafe Games Client Hub (Games, Promo Codes & Chat)");
+        attach_win32_tooltip(tip_desk, desk_hwnd, btn_desk_end, "Log out (Members save balance) or End Session (with confirmation)");
 
         let btn_menu = CreateWindowExW(0, btn_cls.as_ptr(), wide("≡").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, PILL_FULL_W - 50, 4, 22, 24, hwnd, IDC_PILL_MENU as _, hinst, std::ptr::null());
         let btn_hide = CreateWindowExW(0, btn_cls.as_ptr(), wide("–").as_ptr(), WS_CHILD | BS_PUSHBUTTON as u32, PILL_FULL_W - 26, 4, 22, 24, hwnd, IDC_PILL_HIDE as _, hinst, std::ptr::null());
@@ -280,6 +328,8 @@ impl SessionHudWindow {
             state: SessionHudState::default(),
             client,
             pill_hwnd: hwnd,
+            desk_hwnd,
+            btn_desk_end,
             btn_menu,
             btn_hide,
             toast_hwnd,
@@ -295,9 +345,12 @@ impl SessionHudWindow {
             auto_unhid_5m: false,
             session_visible: false,
             hide_hint_shown: false,
+            open_hub_requested: false,
+            toggle_widget_mode_requested: false,
             toast_text: String::new(),
             toast_shown_mono: 0,
             font_timer,
+            font_desk_timer,
             font_ui,
             font_small,
             br_dark_edit,
@@ -308,6 +361,7 @@ impl SessionHudWindow {
 
         Self {
             hwnd,
+            desk_hwnd,
             toast_hwnd,
             maint_hwnd,
             apps_hwnd,
@@ -398,9 +452,30 @@ impl SessionHudWindow {
             s.auto_unhid_5m = false;
         }
         ShowWindow(self.hwnd, SW_HIDE);
+        ShowWindow(self.desk_hwnd, SW_HIDE);
         ShowWindow(self.toast_hwnd, SW_HIDE);
         ShowWindow(self.apps_hwnd, SW_HIDE);
         ShowWindow(self.chat_hwnd, SW_HIDE);
+    }
+
+    pub unsafe fn take_open_hub_request(&self) -> bool {
+        if HUD_PTR.is_null() {
+            return false;
+        }
+        let s = &mut *HUD_PTR;
+        let v = s.open_hub_requested;
+        s.open_hub_requested = false;
+        v
+    }
+
+    pub unsafe fn take_toggle_widget_mode_request(&self) -> bool {
+        if HUD_PTR.is_null() {
+            return false;
+        }
+        let s = &mut *HUD_PTR;
+        let v = s.toggle_widget_mode_requested;
+        s.toggle_widget_mode_requested = false;
+        v
     }
 
     pub unsafe fn show_toast(&self, text: &str) {
@@ -450,6 +525,29 @@ unsafe fn restore_timer_pill(s: &mut HudShared) {
         return;
     }
     let work = primary_work_area();
+    if s.state.desktop_widget_mode {
+        // Desktop-Only Mode: hide topmost pill, show non-topmost card strictly at HWND_BOTTOM
+        ShowWindow(s.pill_hwnd, SW_HIDE);
+        let can_end = s.state.session.mode == "member" || s.state.allow_guest_end;
+        ShowWindow(s.btn_desk_end, if can_end { SW_SHOW } else { SW_HIDE });
+        SetWindowTextW(
+            s.btn_desk_end,
+            wide(if s.state.session.mode == "member" { "Log Out" } else { "End Session" }).as_ptr(),
+        );
+        SetWindowPos(
+            s.desk_hwnd,
+            HWND_BOTTOM,
+            work.right - DESK_WIDGET_W - 14,
+            work.bottom - DESK_WIDGET_H - 12,
+            DESK_WIDGET_W,
+            DESK_WIDGET_H,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        InvalidateRect(s.desk_hwnd, std::ptr::null(), 1);
+        return;
+    }
+
+    ShowWindow(s.desk_hwnd, SW_HIDE);
     let (pw, ph) = if s.state.time_only_mode {
         (PILL_TIME_ONLY_W, PILL_TIME_ONLY_H)
     } else {
@@ -475,6 +573,7 @@ unsafe fn restore_timer_pill(s: &mut HudShared) {
 unsafe fn hide_timer_pill(s: &mut HudShared) {
     s.user_hidden = true;
     ShowWindow(s.pill_hwnd, SW_HIDE);
+    ShowWindow(s.desk_hwnd, SW_HIDE);
     if !s.hide_hint_shown {
         s.hide_hint_shown = true;
         show_toast_inner(
@@ -557,14 +656,22 @@ unsafe fn rebuild_and_show_apps_popup(s: &mut HudShared) {
 
 unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
     let menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, MENU_OPEN_HUB, wide("Open LanCafe Games Hub...").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    let mode_lbl = if s.state.desktop_widget_mode {
+        "Switch to Compact Topmost Pill"
+    } else {
+        "Switch to Desktop-Only Widget"
+    };
+    AppendMenuW(menu, MF_STRING, MENU_TOGGLE_WIDGET_MODE, wide(mode_lbl).as_ptr());
     let toggle_lbl = if s.user_hidden { "Show Timer" } else { "Hide Timer" };
     AppendMenuW(menu, MF_STRING, MENU_TOGGLE_TIMER, wide(toggle_lbl).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, MENU_OPEN_APPS, wide("Allowed Apps...").as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_OPEN_CHAT, wide("Message Cashier...").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_OPEN_APPS, wide("Quick Apps Menu...").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_OPEN_CHAT, wide("Quick Cashier Message...").as_ptr());
     if s.state.session.mode == "member" || s.state.allow_guest_end {
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let end_lbl = if s.state.session.mode == "member" { "Logout & Save Balance" } else { "End Session" };
+        let end_lbl = if s.state.session.mode == "member" { "Log Out & Save Balance" } else { "End Session" };
         AppendMenuW(menu, MF_STRING, MENU_END_SESSION, wide(end_lbl).as_ptr());
     }
     // Intentionally NO Exit / Quit / Close item so customers cannot terminate the client!
@@ -576,6 +683,8 @@ unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
     DestroyMenu(menu);
 
     match cmd as usize {
+        MENU_OPEN_HUB => s.open_hub_requested = true,
+        MENU_TOGGLE_WIDGET_MODE => s.toggle_widget_mode_requested = true,
         MENU_TOGGLE_TIMER => toggle_or_restore_pill(s),
         MENU_OPEN_APPS => rebuild_and_show_apps_popup(s),
         MENU_OPEN_CHAT => {
@@ -593,13 +702,7 @@ unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
             let _ = windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(s.chat_edit);
         }
         MENU_END_SESSION => {
-            if let Some(sid) = s.state.session.session_id.clone() {
-                if s.state.session.mode == "member" {
-                    s.client.send(WireMessage::MemberLogoutRequest { session_id: sid });
-                } else {
-                    s.client.send(WireMessage::GuestEndRequest { session_id: sid });
-                }
-            }
+            let _ = send_end_or_logout_with_confirm(hwnd, &s.client, &s.state.session);
         }
         _ => {}
     }
@@ -617,6 +720,12 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     match msg {
         WM_CLOSE => 0,
         WM_NCHITTEST => HTCLIENT as isize, // Fixed position — NON-DRAGGABLE!
+        WM_APP_OPEN_HUB => {
+            if !HUD_PTR.is_null() {
+                (*HUD_PTR).open_hub_requested = true;
+            }
+            0
+        }
         WM_RBUTTONUP | WM_CONTEXTMENU => {
             if !HUD_PTR.is_null() {
                 show_pill_or_tray_menu(hwnd, &mut *HUD_PTR);
@@ -636,6 +745,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     if s.session_visible {
                         restore_timer_pill(s);
+                        s.open_hub_requested = true;
                     }
                 } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_pill_or_tray_menu(hwnd, s);
@@ -745,6 +855,113 @@ unsafe extern "system" fn maint_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
     }
 }
 
+unsafe extern "system" fn desk_widget_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => 0,
+        WM_NCHITTEST => HTCLIENT as isize,
+        WM_WINDOWPOSCHANGING => {
+            // Keep strictly at desktop level (HWND_BOTTOM), never jumping over fullscreen games!
+            if lparam != 0 {
+                let wp = &mut *(lparam as *mut WINDOWPOS);
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+            0
+        }
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            if !HUD_PTR.is_null() {
+                show_pill_or_tray_menu(hwnd, &mut *HUD_PTR);
+            }
+            0
+        }
+        WM_COMMAND => {
+            if !HUD_PTR.is_null() {
+                let s = &mut *HUD_PTR;
+                match wparam & 0xFFFF {
+                    IDC_DESK_OPEN_HUB => s.open_hub_requested = true,
+                    IDC_DESK_END_SESSION => {
+                        let _ = send_end_or_logout_with_confirm(hwnd, &s.client, &s.state.session);
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let bg = CreateSolidBrush(rgb(0x16, 0x1D, 0x27));
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg);
+
+                let accent = if s.state.session.mode == "open_time" {
+                    rgb(0xF5, 0x9E, 0x0B)
+                } else if s.state.session.mode == "member" {
+                    rgb(0xA8, 0x55, 0xF7)
+                } else if s.state.session.remaining_seconds() <= 300 {
+                    rgb(0xEF, 0x44, 0x44)
+                } else {
+                    rgb(0x22, 0xC5, 0x5E)
+                };
+                let pen = CreatePen(PS_SOLID, 1, rgb(0x2B, 0x37, 0x48));
+                let old_pen = SelectObject(hdc, pen);
+                let old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_br);
+                DeleteObject(pen);
+                let top_br = CreateSolidBrush(accent);
+                FillRect(hdc, &RECT { left: 0, top: 0, right: rc.right, bottom: 3 }, top_br);
+                DeleteObject(top_br);
+
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SelectObject(hdc, s.font_small);
+                SetTextColor(hdc, accent);
+                let badge = if s.state.unread_chat > 0 {
+                    format!("{}  •  {} NEW MSG", s.state.session.display_user, s.state.unread_chat)
+                } else {
+                    format!("{}  •  DESKTOP WIDGET", s.state.session.display_user)
+                };
+                let mut br = RECT { left: 12, top: 10, right: rc.right - 12, bottom: 28 };
+                DrawTextW(hdc, wide(&badge).as_ptr(), -1, &mut br, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                let timer_txt = if s.state.session.mode == "open_time" {
+                    format_duration_hms(s.state.session.elapsed_seconds)
+                } else {
+                    format_duration_hms(s.state.session.remaining_seconds())
+                };
+                SelectObject(hdc, s.font_desk_timer);
+                SetTextColor(hdc, rgb(0xEE, 0xF2, 0xF7));
+                let mut tr = RECT { left: 12, top: 28, right: rc.right - 12, bottom: 66 };
+                DrawTextW(hdc, wide(&timer_txt).as_ptr(), -1, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                SelectObject(hdc, s.font_small);
+                SetTextColor(hdc, rgb(0x94, 0xA3, 0xB8));
+                let sub = if s.state.session.mode == "open_time" {
+                    let due = open_time_billable_pesos(
+                        s.state.session.elapsed_seconds,
+                        s.state.session.rate_seconds_per_peso.max(10),
+                        s.state.session.min_open_pesos,
+                    );
+                    format!("Current Bill: ₱{due}")
+                } else if let Some(bal) = s.state.member_balance_centavos {
+                    format!("Wallet Balance: {}", format_pesos_exact(bal))
+                } else {
+                    "Prepaid Time Remaining".into()
+                };
+                let mut sr = RECT { left: 12, top: 66, right: rc.right - 12, bottom: 86 };
+                DrawTextW(hdc, wide(&sub).as_ptr(), -1, &mut sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn apps_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -759,7 +976,7 @@ unsafe extern "system" fn apps_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     ShowWindow(hwnd, SW_HIDE);
                 } else if id >= IDC_APPS_BASE {
                     if let Some(app) = s.state.catalog.get(id - IDC_APPS_BASE) {
-                        let _ = std::process::Command::new(&app.exe_path).spawn();
+                        let _ = spawn_as_interactive_user(Path::new(&app.exe_path), &app.args, None);
                         ShowWindow(hwnd, SW_HIDE);
                     }
                 }

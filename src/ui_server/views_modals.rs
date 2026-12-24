@@ -132,82 +132,340 @@ pub fn render_members_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
 pub fn render_vouchers_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
-    let db = app.server.state.lock().db.clone();
-    ui.heading("Prepaid Time Vouchers");
+    let (db, exports_dir, cashier_id) = {
+        let st = app.server.state.lock();
+        (st.db.clone(), st.paths.exports_dir.clone(), st.active_cashier_id)
+    };
+    ui.heading("Vouchers & Event Promo Codes");
     ui.add_space(6.0);
 
-    tab_card(p).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-            ui.label("Count:");
-            ui.add_sized([74.0, CTRL_H], egui::DragValue::new(&mut app.voucher_batch_count).range(1..=100))
-                .on_hover_text("How many unique 6-character codes to generate");
-            ui.label("Minutes:");
-            ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_minutes).range(1..=1440))
-                .on_hover_text("Play time unlocked when redeemed");
-            ui.label("Price ₱:");
-            ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_price_pesos).range(0..=5000))
-                .on_hover_text("Sale price recorded in the cashier ledger");
-            if ui
-                .add(egui::Button::new(RichText::new("Generate Voucher Batch").strong()).min_size(egui::vec2(0.0, CTRL_H)))
-                .on_hover_text("Create single-use voucher codes customers can enter on any idle Lock Screen")
-                .clicked()
-            {
-                match db.generate_voucher_batch(
-                    app.voucher_batch_count as usize,
-                    app.voucher_price_pesos * 100,
-                    app.voucher_minutes * 60,
-                    app.server.state.lock().active_cashier_id,
-                    true,
-                ) {
-                    Ok(created) => {
-                        app.toast_info = Some(format!("Generated {} voucher(s).", created.len()));
-                    }
-                    Err(e) => app.toast_error = Some(e.to_string()),
-                }
+    // Sub-tab switcher
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        for (idx, label, tip) in [
+            (0u8, "Custom Event Promo Codes", "Reusable codes like CHRISTMAS2026 with Members-Only, caps, and expiration"),
+            (1u8, "Single-Use Vouchers", "Generate batches of unique 6-character prepaid ticket codes"),
+            (2u8, "Redemption History", "Audit trail and CSV export of all redeemed event promo codes"),
+        ] {
+            let active = app.vouchers_subtab == idx;
+            let btn = egui::Button::new(
+                RichText::new(label)
+                    .strong()
+                    .color(if active { Color32::WHITE } else { p.text_primary }),
+            )
+            .fill(if active { p.accent } else { p.bg_panel })
+            .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border }))
+            .min_size(egui::vec2(0.0, CTRL_H));
+            if ui.add(btn).on_hover_text(tip).clicked() {
+                app.vouchers_subtab = idx;
             }
-        });
+        }
     });
     ui.add_space(10.0);
 
-    let list = db.list_vouchers(None).unwrap_or_default();
-    tab_card(p).show(ui, |ui| {
-        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("vouchers_tbl")
-                .striped(true)
-                .min_col_width(96.0)
-                .spacing([24.0, 10.0])
-                .show(ui, |ui| {
-                    for h in ["Code", "Duration", "Price", "Status", "Action"] {
-                        ui.label(RichText::new(h).strong().color(p.text_muted));
+    match app.vouchers_subtab {
+        0 => {
+            tab_card(p).show(ui, |ui| {
+                ui.label(RichText::new("Create Custom Promo / Event Code").strong().size(14.5));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label("Code:");
+                    ui.add_sized(
+                        [168.0, CTRL_H],
+                        egui::TextEdit::singleline(&mut app.promo_code_input)
+                            .hint_text("e.g. CHRISTMAS2026")
+                            .vertical_align(egui::Align::Center),
+                    )
+                    .on_hover_text("Case-insensitive custom code (3–32 letters, numbers, '-' or '_')");
+
+                    ui.label("Reward:");
+                    let min_btn = egui::Button::new(RichText::new("Minutes").color(if !app.promo_reward_is_pesos { Color32::WHITE } else { p.text_primary }))
+                        .fill(if !app.promo_reward_is_pesos { p.accent } else { p.bg_panel })
+                        .min_size(egui::vec2(72.0, CTRL_H));
+                    if ui.add(min_btn).on_hover_text("Grant bonus minutes directly").clicked() {
+                        app.promo_reward_is_pesos = false;
                     }
-                    ui.end_row();
-                    for v in list {
-                        ui.label(RichText::new(&v.code).monospace().strong().size(15.0));
-                        ui.label(format!("{} min", v.allocated_seconds / 60));
-                        ui.label(format_pesos(v.price_centavos));
-                        let col = match v.status.as_str() {
-                            "unused" => p.prepaid,
-                            "redeemed" => p.member,
-                            _ => p.offline,
-                        };
-                        ui.colored_label(col, &v.status);
-                        if v.status == "unused" {
-                            if ui
-                                .add(egui::Button::new("Void").min_size(egui::vec2(68.0, 28.0)))
-                                .on_hover_text("Invalidate this unused voucher code")
-                                .clicked()
-                            {
-                                let _ = db.void_voucher(&v.code);
-                            }
+                    let peso_btn = egui::Button::new(RichText::new("Pesos ₱").color(if app.promo_reward_is_pesos { Color32::WHITE } else { p.text_primary }))
+                        .fill(if app.promo_reward_is_pesos { p.accent } else { p.bg_panel })
+                        .min_size(egui::vec2(72.0, CTRL_H));
+                    if ui.add(peso_btn).on_hover_text("Grant peso wallet credit").clicked() {
+                        app.promo_reward_is_pesos = true;
+                    }
+                    ui.add_sized(
+                        [82.0, CTRL_H],
+                        egui::DragValue::new(&mut app.promo_reward_amount)
+                            .range(1..=1440)
+                            .suffix(if app.promo_reward_is_pesos { " ₱" } else { " m" }),
+                    )
+                    .on_hover_text("Bonus minutes or peso credit amount granted per redemption");
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                    ui.checkbox(&mut app.promo_members_only, "Members Only")
+                        .on_hover_text("ON (default): Guests must register/log in as a Member to redeem. OFF: Guests can redeem (1 per session + 24h PC cooldown).");
+                    ui.label("Max Total (0=∞):");
+                    ui.add_sized([74.0, CTRL_H], egui::DragValue::new(&mut app.promo_max_total).range(0..=100_000))
+                        .on_hover_text("Total redemptions allowed cafe-wide (0 = unlimited)");
+                    ui.label("Max / Member:");
+                    ui.add_sized([62.0, CTRL_H], egui::DragValue::new(&mut app.promo_max_per_member).range(1..=100))
+                        .on_hover_text("Maximum times each Member account may redeem this code");
+                    ui.label("Expires (days, 0=Never):");
+                    ui.add_sized([66.0, CTRL_H], egui::DragValue::new(&mut app.promo_expiry_days).range(0..=3650))
+                        .on_hover_text("Optional expiration offset from now in days (0 = never expires)");
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+ Create Promo Code").strong().color(Color32::WHITE))
+                                .fill(p.prepaid)
+                                .min_size(egui::vec2(0.0, CTRL_H)),
+                        )
+                        .on_hover_text("Save this event promo code immediately (recorded as ₱0 non-cash promo credit in Z-Reading)")
+                        .clicked()
+                    {
+                        let kind = if app.promo_reward_is_pesos { "pesos" } else { "minutes" };
+                        let val = if app.promo_reward_is_pesos {
+                            app.promo_reward_amount * 100
                         } else {
-                            ui.label("-");
+                            app.promo_reward_amount
+                        };
+                        let exp = if app.promo_expiry_days > 0 {
+                            Some(crate::config::now_utc_ms() + app.promo_expiry_days * 86_400_000)
+                        } else {
+                            None
+                        };
+                        match db.create_promo_code(
+                            &app.promo_code_input,
+                            "",
+                            kind,
+                            val,
+                            app.promo_members_only,
+                            app.promo_max_total,
+                            app.promo_max_per_member,
+                            exp,
+                            cashier_id,
+                        ) {
+                            Ok(rec) => {
+                                app.toast_info = Some(format!("Created promo code '{}'.", rec.code));
+                                app.promo_code_input.clear();
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
                         }
-                        ui.end_row();
                     }
                 });
-        });
-    });
+            });
+            ui.add_space(10.0);
+
+            let promos = db.list_promo_codes().unwrap_or_default();
+            let now_ms = crate::config::now_utc_ms();
+            tab_card(p).show(ui, |ui| {
+                if promos.is_empty() {
+                    ui.label(RichText::new("No custom promo codes yet. Try creating CHRISTMAS2026 above!").color(p.text_muted));
+                } else {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("promo_codes_tbl")
+                            .striped(true)
+                            .min_col_width(88.0)
+                            .spacing([18.0, 10.0])
+                            .show(ui, |ui| {
+                                for h in ["Code", "Reward", "Audience", "Used", "Expires", "Status", "Actions"] {
+                                    ui.label(RichText::new(h).strong().color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for pc in promos {
+                                    ui.label(RichText::new(&pc.code).monospace().strong().size(14.5));
+                                    let reward_txt = if pc.reward_kind == "minutes" {
+                                        format!("+{} min", pc.reward_value)
+                                    } else {
+                                        format!("+{}", format_pesos(pc.reward_value))
+                                    };
+                                    ui.colored_label(p.prepaid, reward_txt);
+                                    ui.label(if pc.members_only { "Members Only" } else { "All (Guest 24h)" });
+                                    let max_lbl = if pc.max_total_uses == 0 {
+                                        format!("{} / ∞", pc.total_uses)
+                                    } else {
+                                        format!("{} / {}", pc.total_uses, pc.max_total_uses)
+                                    };
+                                    ui.label(max_lbl);
+                                    let exp_lbl = match pc.expires_utc_ms {
+                                        None => "Never".to_string(),
+                                        Some(ms) => chrono::DateTime::from_timestamp_millis(ms)
+                                            .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                                            .unwrap_or_else(|| "-".into()),
+                                    };
+                                    ui.label(exp_lbl);
+                                    let expired = pc.expires_utc_ms.map(|e| now_ms > e).unwrap_or(false);
+                                    let (st_lbl, st_col) = if expired {
+                                        ("Expired", p.offline)
+                                    } else if pc.is_active {
+                                        ("Active", p.prepaid)
+                                    } else {
+                                        ("Paused", p.open_time)
+                                    };
+                                    ui.colored_label(st_col, st_lbl);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                        if ui
+                                            .add(egui::Button::new("Copy").min_size(egui::vec2(52.0, 26.0)))
+                                            .on_hover_text("Copy promo code to clipboard")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(pc.code.clone());
+                                            app.toast_info = Some(format!("Copied '{}' to clipboard.", pc.code));
+                                        }
+                                        if ui
+                                            .add(egui::Button::new(if pc.is_active { "Pause" } else { "Resume" }).min_size(egui::vec2(62.0, 26.0)))
+                                            .on_hover_text("Pause or resume redemptions without deleting history")
+                                            .clicked()
+                                        {
+                                            let _ = db.set_promo_code_active(pc.id, !pc.is_active);
+                                        }
+                                        if ui
+                                            .add(egui::Button::new("Delete").min_size(egui::vec2(58.0, 26.0)))
+                                            .on_hover_text("Delete this promo code and its redemption log")
+                                            .clicked()
+                                        {
+                                            let _ = db.delete_promo_code(pc.id);
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+        1 => {
+            tab_card(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label("Count:");
+                    ui.add_sized([74.0, CTRL_H], egui::DragValue::new(&mut app.voucher_batch_count).range(1..=100))
+                        .on_hover_text("How many unique 6-character codes to generate");
+                    ui.label("Minutes:");
+                    ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_minutes).range(1..=1440))
+                        .on_hover_text("Play time unlocked when redeemed");
+                    ui.label("Price ₱:");
+                    ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_price_pesos).range(0..=5000))
+                        .on_hover_text("Sale price recorded in the cashier ledger");
+                    if ui
+                        .add(egui::Button::new(RichText::new("Generate Voucher Batch").strong()).min_size(egui::vec2(0.0, CTRL_H)))
+                        .on_hover_text("Create single-use voucher codes customers can enter on any Lock Screen or Client Hub")
+                        .clicked()
+                    {
+                        match db.generate_voucher_batch(
+                            app.voucher_batch_count as usize,
+                            app.voucher_price_pesos * 100,
+                            app.voucher_minutes * 60,
+                            cashier_id,
+                            true,
+                        ) {
+                            Ok(created) => {
+                                app.toast_info = Some(format!("Generated {} voucher(s).", created.len()));
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            let list = db.list_vouchers(None).unwrap_or_default();
+            tab_card(p).show(ui, |ui| {
+                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("vouchers_tbl")
+                        .striped(true)
+                        .min_col_width(96.0)
+                        .spacing([22.0, 10.0])
+                        .show(ui, |ui| {
+                            for h in ["Code", "Duration", "Price", "Status", "Actions"] {
+                                ui.label(RichText::new(h).strong().color(p.text_muted));
+                            }
+                            ui.end_row();
+                            for v in list {
+                                ui.label(RichText::new(&v.code).monospace().strong().size(15.0));
+                                ui.label(format!("{} min", v.allocated_seconds / 60));
+                                ui.label(format_pesos(v.price_centavos));
+                                let col = match v.status.as_str() {
+                                    "unused" => p.prepaid,
+                                    "redeemed" => p.member,
+                                    _ => p.offline,
+                                };
+                                ui.colored_label(col, &v.status);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(egui::Button::new("Copy").min_size(egui::vec2(52.0, 26.0)))
+                                        .on_hover_text("Copy voucher code")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(v.code.clone());
+                                    }
+                                    if v.status == "unused"
+                                        && ui
+                                            .add(egui::Button::new("Void").min_size(egui::vec2(56.0, 26.0)))
+                                            .on_hover_text("Invalidate this unused voucher code")
+                                            .clicked()
+                                    {
+                                        let _ = db.void_voucher(&v.code);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
+        }
+        _ => {
+            tab_card(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let rows = db.list_promo_redemptions(300).unwrap_or_default();
+                    ui.label(RichText::new(format!("{} recorded redemption(s)", rows.len())).strong());
+                    ui.separator();
+                    if ui
+                        .add(egui::Button::new("Export Promo Redemptions CSV").min_size(egui::vec2(0.0, CTRL_H)))
+                        .on_hover_text("Save promo redemption log as CSV inside the Server exports folder")
+                        .clicked()
+                    {
+                        match db.export_promo_redemptions_csv(&exports_dir) {
+                            Ok(path) => app.toast_info = Some(format!("Exported CSV: {}", path.display())),
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let rows = db.list_promo_redemptions(300).unwrap_or_default();
+            tab_card(p).show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(RichText::new("No promo code redemptions recorded yet.").color(p.text_muted));
+                } else {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("promo_redemptions_tbl")
+                            .striped(true)
+                            .min_col_width(96.0)
+                            .spacing([20.0, 8.0])
+                            .show(ui, |ui| {
+                                for h in ["Code", "User", "Station", "Credit", "Time"] {
+                                    ui.label(RichText::new(h).strong().color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for r in rows {
+                                    ui.label(RichText::new(&r.code).monospace().strong());
+                                    ui.label(&r.username);
+                                    ui.label(&r.terminal_name);
+                                    ui.label(format!("+{}m ({})", r.credited_seconds / 60, format_pesos(r.credited_centavos)));
+                                    let ts = chrono::DateTime::from_timestamp_millis(r.redeemed_utc_ms)
+                                        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                                        .unwrap_or_default();
+                                    ui.label(ts);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+    }
 }
 
 pub fn render_rates_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
@@ -447,6 +705,7 @@ pub fn render_shift_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
             ("Open Time", format_pesos(z.open_time_centavos), p.open_time),
             ("Member Top-Ups", format_pesos(z.member_topup_centavos), p.member),
             ("Vouchers Issued", format_pesos(z.voucher_issue_centavos), p.paused),
+            ("Promo Redemptions", format!("{} (₱0 cash)", z.promo_redemptions_count), p.accent),
             ("Expected Drawer", format_pesos(z.expected_drawer_centavos), p.prepaid),
         ];
 
@@ -507,6 +766,16 @@ pub fn render_reports_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 {
                     match db.export_ledger_csv(&exports_dir) {
                         Ok(path) => app.toast_info = Some(format!("Exported CSV: {}", path.display())),
+                        Err(e) => app.toast_error = Some(e.to_string()),
+                    }
+                }
+                if ui
+                    .button("Export Promo CSV")
+                    .on_hover_text("Save event promo code redemption audit log as CSV")
+                    .clicked()
+                {
+                    match db.export_promo_redemptions_csv(&exports_dir) {
+                        Ok(path) => app.toast_info = Some(format!("Exported Promo CSV: {}", path.display())),
                         Err(e) => app.toast_error = Some(e.to_string()),
                     }
                 }
@@ -718,8 +987,18 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(field_w));
                     ui.end_row();
 
+                    ui.label("Auto-Open Client Hub:")
+                        .on_hover_text("ON (default): opens the LanCafe Games Client Hub automatically whenever a session starts");
+                    ui.checkbox(&mut pol.client_auto_open_hub, "Open Client Hub on session start");
+                    ui.end_row();
+
+                    ui.label("Timer Display Mode:")
+                        .on_hover_text("OFF (default): compact bottom-right topmost pill. ON: Desktop-Only non-topmost session widget (HWND_BOTTOM, behind games). Customers can also toggle inside the Client Hub.");
+                    ui.checkbox(&mut pol.client_desktop_widget_mode, "Desktop-Only Session Widget (Behind Games)");
+                    ui.end_row();
+
                     ui.label("Minimal Timer Pill (Bottom-Right):")
-                        .on_hover_text("ON (default): shows ONLY remaining time above taskbar (right-click pill or tray icon for Apps & Chat). OFF: shows menu & hide buttons.");
+                        .on_hover_text("ON (default): shows ONLY remaining time above taskbar (right-click pill or tray icon for Hub & Chat). OFF: shows menu & hide buttons.");
                     ui.checkbox(&mut pol.timer_time_only_mode, "Time-Only Minimal Mode");
                     ui.end_row();
 
@@ -728,9 +1007,9 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     ui.checkbox(&mut pol.low_time_audio_chime, "Play soft chime on 5m / 1m warning");
                     ui.end_row();
 
-                    ui.label("Guest Self-End Option:")
-                        .on_hover_text("Allow Walk-in Guest sessions to end their session from the Client timer pill menu");
-                    ui.checkbox(&mut pol.allow_guest_self_end, "Enable Guest Self-End");
+                    ui.label("Guest / Prepaid End Session:")
+                        .on_hover_text("ON (default): allows customers to end Prepaid/Open Time sessions from Client Hub/widget/tray after a 2-step confirmation dialog");
+                    ui.checkbox(&mut pol.allow_guest_self_end, "Enable End Session (2-Step Confirm)");
                     ui.end_row();
 
                     ui.label("Close Launchers on Session End:")
@@ -764,6 +1043,9 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
             || pol.hidden_drives_mask != prev_pol.hidden_drives_mask
             || pol.block_alt_tab_when_active != prev_pol.block_alt_tab_when_active
             || pol.timer_time_only_mode != prev_pol.timer_time_only_mode
+            || pol.client_auto_open_hub != prev_pol.client_auto_open_hub
+            || pol.client_desktop_widget_mode != prev_pol.client_desktop_widget_mode
+            || pol.allow_guest_self_end != prev_pol.allow_guest_self_end
             || pol.low_time_audio_chime != prev_pol.low_time_audio_chime
             || pol.idle_shutdown_enabled != prev_pol.idle_shutdown_enabled
             || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes;

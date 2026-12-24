@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.3
+status: phase-2-v1.4
 updated: 2026-12-24
 ---
 
@@ -52,6 +52,22 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
    - **Polished Popups:** Dark-styled Allowed Apps launcher card (lists apps from Server `app_catalog` with category badges & 1-click launch) and compact Quick Chat card.
 2. **Polished Dark Lock Screen:**
    - Dark-themed Win32 `EDIT` inputs (`WM_CTLCOLOREDIT` `#1C2532` fill / `#EEF2F7` text), `EM_SETCUEBANNER` placeholders, **`Enter`-key submit**, Server-synced clock in top-right corner, `[Member Login]` / `[Redeem Voucher]` tabs, offline status indicator (never locks active users out when Server disconnects), `Ctrl+Shift+Alt+U` Admin Maintenance toggle, and native Win32 hover tooltips on every control.
+
+## v1.4 Client Hub, Desktop Session Widget & Promo Codes UI
+
+1. **LanCafe Client Hub Window (`0.00% GPU` Dark Win32 GDI):**
+   - Styled to match the Server Console `Slate Dark` palette (`#0F141B` background, `#161D27` cards, `#2B3748` hairline borders, `#3B82F6` accent, `Segoe UI` typography).
+   - **Header & Session Bar:** Station label, connection pill, user/mode badge, live monospace remaining/elapsed timer, Member balance readout, and **`Log Out & Save Balance`** (Members) or **`End Session`** (Prepaid/Guest with confirmation prompt).
+   - **Browse & Launch Games Grid:** Category filter pills (`All`, `Game`, `Browser`, `Tool`) + search box + scrollable card grid displaying native `.exe` icons (`SHGetFileInfoW` with category fallback) and 1-click launch using the interactive user token.
+   - **Redeem Promo / Voucher Code Card:** Single inline input + **`Redeem`** button handling both single-use vouchers and custom event promo codes (`CHRISTMAS2026`) with clear instant success/error feedback.
+   - **Message Cashier Panel:** Compact live chat history + input box with unread Cashier reply badge and optional soft ping.
+   - **Close-to-Tray:** Clicking `×` or minimizing hides the Client Hub cleanly to the System Tray without ending the active session.
+2. **Safe `LanCafe Games.lnk` Desktop Shortcut:**
+   - Single clean Client Desktop shortcut targeting `"<InstallDir>\lancafe.exe" --open-hub` so customers can reopen/focus the running Client Hub without exposing setup, settings, or uninstall controls.
+3. **Desktop-Level Session Widget (`Desktop-Only Mode`):**
+   - Toggleable in **Server Settings** and the **Client Hub**. Places a compact session card at **desktop level (`HWND_BOTTOM`, non-topmost)** behind active fullscreen games/apps and visible when minimized to the desktop — displaying remaining time/balance, **`[Open Hub]`**, and **`[Log Out]`** / **`[End Session]`**.
+4. **Server `Vouchers & Promos` Tab Upgrade:**
+   - Keeps single-use generated Voucher batch creation alongside a new **Custom Promo / Event Codes** creator & live table (`Code`, `Reward`, `Audience`, `Usage X / Max`, `Expires`, `Status`, `Pause/Resume`, `Copy Code`, and CSV redemption export).
 
 ## Related Notes
 

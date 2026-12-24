@@ -236,12 +236,14 @@ pub fn refresh_explorer_shell(
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     unsafe {
-        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        use windows_sys::Win32::UI::Shell::{
+            SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_DRIVEADD, SHCNF_IDLIST, SHCNF_PATHW,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
         };
 
-        for topic in ["Policy", "ShellState"] {
+        for topic in ["Policy", "Environment", "ShellState"] {
             let w: Vec<u16> = OsStr::new(topic).encode_wide().chain(std::iter::once(0)).collect();
             let mut result: usize = 0;
             let _ = SendMessageTimeoutW(
@@ -255,6 +257,17 @@ pub fn refresh_explorer_shell(
             );
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        for drv in ["C:\\", "D:\\", "E:\\", "F:\\", "G:\\"] {
+            if Path::new(drv).exists() {
+                let w: Vec<u16> = OsStr::new(drv).encode_wide().chain(std::iter::once(0)).collect();
+                SHChangeNotify(
+                    SHCNE_DRIVEADD as i32,
+                    SHCNF_PATHW,
+                    w.as_ptr() as *const core::ffi::c_void,
+                    std::ptr::null(),
+                );
+            }
+        }
 
         if restart_explorer_for_drives {
             // Close open File Explorer windows first
@@ -333,38 +346,48 @@ unsafe fn restart_current_session_explorer() {
     }
 
     if killed_any {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        // Ensure explorer.exe is back up if Winlogon did not auto-respawn it
+        // Wait up to 1.5s for Winlogon to respawn Explorer as the logged-in user
         let mut alive = false;
-        let snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap2 != INVALID_HANDLE_VALUE {
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap2, &mut pe) != 0 {
-                loop {
-                    let mut sid = u32::MAX;
-                    if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
-                        pe.th32ProcessID,
-                        &mut sid,
-                    ) != 0
-                        && sid == self_session
-                    {
-                        let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                        let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                        if name.eq_ignore_ascii_case("explorer.exe") {
-                            alive = true;
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap2 != INVALID_HANDLE_VALUE {
+                let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap2, &mut pe) != 0 {
+                    loop {
+                        let mut sid = u32::MAX;
+                        if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                            pe.th32ProcessID,
+                            &mut sid,
+                        ) != 0
+                            && sid == self_session
+                        {
+                            let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                            let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                            if name.eq_ignore_ascii_case("explorer.exe") {
+                                alive = true;
+                                break;
+                            }
+                        }
+                        if Process32NextW(snap2, &mut pe) == 0 {
                             break;
                         }
                     }
-                    if Process32NextW(snap2, &mut pe) == 0 {
-                        break;
-                    }
                 }
+                let _ = CloseHandle(snap2);
             }
-            let _ = CloseHandle(snap2);
+            if alive {
+                break;
+            }
         }
         if !alive {
-            let _ = std::process::Command::new("explorer.exe").spawn();
+            // Always spawn Explorer under the interactive logged-in user token (never SYSTEM!)
+            let _ = crate::service::launcher::spawn_as_interactive_user(
+                Path::new(r"C:\Windows\explorer.exe"),
+                "",
+                None,
+            );
         }
     }
 }
@@ -466,5 +489,51 @@ mod tests {
             assert_eq!(reg.get_value(root, POL_EXPLORER, "NoViewOnDrive"), None);
             assert_eq!(reg.get_value(root, POL_EXPLORER, "DisallowRun"), None);
         }
+    }
+
+    #[test]
+    fn multi_hive_system_and_interactive_user_sids_unlocked_in_maintenance() {
+        let user1 = "S-1-5-21-399001-1001";
+        let user2 = "S-1-5-21-399001-1002";
+        // Simulate running as NT AUTHORITY\SYSTEM (.DEFAULT) while two interactive users have hives loaded
+        let reg = InMemoryRegBackend::with_user_sids(&[user1, user2], ".DEFAULT");
+        let journal = SecurityJournal::new();
+
+        // Seed stale locked policies in BOTH real user hives + .DEFAULT + HKLM
+        for sid in [user1, user2, ".DEFAULT"] {
+            reg.set_user_hive_value(sid, POL_SYSTEM, "DisableTaskMgr", &RegValue::Dword(1));
+            reg.set_user_hive_value(sid, POL_SYSTEM, "DisableRegistryTools", &RegValue::Dword(1));
+            reg.set_user_hive_value(sid, POL_EXPLORER, "NoControlPanel", &RegValue::Dword(1));
+            reg.set_user_hive_value(sid, POL_EXPLORER, "NoDrives", &RegValue::Dword(24));
+            reg.set_user_hive_value(sid, POL_EXPLORER, "NoViewOnDrive", &RegValue::Dword(24));
+        }
+        reg.set_value(RegRoot::Hklm, POL_SYSTEM, "DisableTaskMgr", &RegValue::Dword(1)).unwrap();
+        reg.set_value(RegRoot::Hklm, POL_EXPLORER, "NoDrives", &RegValue::Dword(24)).unwrap();
+
+        // Entering Maintenance Mode as SYSTEM MUST clear BOTH interactive user SIDs AND HKLM!
+        lift_all_lockdown_policies(&reg, &journal).unwrap();
+        for sid in [user1, user2, ".DEFAULT"] {
+            assert_eq!(reg.get_user_hive_value(sid, POL_SYSTEM, "DisableTaskMgr"), None);
+            assert_eq!(reg.get_user_hive_value(sid, POL_SYSTEM, "DisableRegistryTools"), None);
+            assert_eq!(reg.get_user_hive_value(sid, POL_EXPLORER, "NoControlPanel"), None);
+            assert_eq!(reg.get_user_hive_value(sid, POL_EXPLORER, "NoDrives"), None);
+            assert_eq!(reg.get_user_hive_value(sid, POL_EXPLORER, "NoViewOnDrive"), None);
+        }
+        assert_eq!(reg.get_value(RegRoot::Hklm, POL_SYSTEM, "DisableTaskMgr"), None);
+        assert_eq!(reg.get_value(RegRoot::Hklm, POL_EXPLORER, "NoDrives"), None);
+
+        // Exiting Maintenance Mode re-applies restrictions cleanly to all interactive user SIDs + HKLM
+        let _ = apply_lockdown_policies(&reg, None, RestrictionConfig::default(), WindowsTier::Windows11, &journal).unwrap();
+        for sid in [user1, user2] {
+            assert_eq!(reg.get_user_hive_value(sid, POL_SYSTEM, "DisableTaskMgr"), Some(RegValue::Dword(1)));
+            assert_eq!(reg.get_user_hive_value(sid, POL_EXPLORER, "NoDrives"), Some(RegValue::Dword(24)));
+        }
+        assert_eq!(reg.get_value(RegRoot::Hklm, POL_EXPLORER, "NoViewOnDrive"), Some(RegValue::Dword(24)));
+
+        // Switching HKCU back to user1 also sees clean values after lift
+        reg.set_active_hkcu_sid(user1);
+        lift_all_lockdown_policies(&reg, &journal).unwrap();
+        assert_eq!(reg.get_user_hive_value(user1, POL_SYSTEM, "DisableTaskMgr"), None);
+        assert_eq!(reg.get_user_hive_value(user2, POL_EXPLORER, "NoViewOnDrive"), None);
     }
 }

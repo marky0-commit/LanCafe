@@ -33,10 +33,13 @@ use std::time::Duration;
 pub enum ClientUiEvent {
     ConnectionChanged { connected: bool, server_label: String },
     PolicyUpdated(ClientPolicyPayload),
+    PolicyExtUpdated { desktop_widget_mode: bool, auto_open_hub: bool },
     SessionChanged(ClientSessionSnapshot),
     LowTimeToast { remaining_seconds: i64 },
     ChatReceived { sender: String, body: String },
     AuthFeedback { ok: bool, message: String },
+    MemberBalanceUpdated(i64),
+    CodeRedeemFeedback { ok: bool, message: String, new_balance_centavos: Option<i64> },
     MaintenanceChanged(bool),
     StationRenamed(String),
 }
@@ -135,6 +138,7 @@ pub struct LanClient {
     pub journal: SecurityJournal,
     pub stop: Arc<AtomicBool>,
     pub connected: Arc<AtomicBool>,
+    pub in_maint: Arc<AtomicBool>,
     pub hardware_id: String,
 }
 
@@ -224,6 +228,7 @@ impl LanClient {
         let pending_update_exe: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
+        let in_maint = Arc::new(AtomicBool::new(false));
 
         // Dedicated 1 Hz Monotonic Session Ticker (runs independently of Server TCP connection!)
         {
@@ -233,6 +238,7 @@ impl LanClient {
             let clk_t = clock_sync.clone();
             let tx_t = tx_ui.clone();
             let stop_t = stop.clone();
+            let maint_t = in_maint.clone();
             let j_t = journal.clone();
             let sess_file = paths.active_session_file.clone();
             let hw_t = hardware_id.clone();
@@ -262,6 +268,8 @@ impl LanClient {
 
                             {
                                 let mut s = st_t.lock();
+                                // Keep snapshot synced to the single authoritative Maintenance atomic flag
+                                s.in_maintenance = maint_t.load(Ordering::Relaxed);
                                 if s.active && !s.paused && !s.in_maintenance && !s.completed_offline {
                                     s.elapsed_seconds += 1;
                                     if s.mode == "prepaid" || s.mode == "member" {
@@ -368,6 +376,7 @@ impl LanClient {
         let clk_c = clock_sync.clone();
         let stop_c = stop.clone();
         let conn_c = connected.clone();
+        let maint_c = in_maint.clone();
         let j_c = journal.clone();
         let hw_c = hardware_id.clone();
 
@@ -392,6 +401,7 @@ impl LanClient {
                     j_c,
                     stop_c,
                     conn_c,
+                    maint_c,
                 );
             })
             .map_err(|e| AppError::Net(format!("Spawn client thread: {e}")))?;
@@ -405,6 +415,7 @@ impl LanClient {
             journal,
             stop,
             connected,
+            in_maint,
             hardware_id,
         })
     }
@@ -437,6 +448,7 @@ fn client_loop(
     journal: SecurityJournal,
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    in_maint: Arc<AtomicBool>,
 ) {
     let mut backoff_ms: u64 = 250;
     let os_build = detect_windows_version().build;
@@ -488,6 +500,7 @@ fn client_loop(
             &journal,
             &stop,
             &connected,
+            &in_maint,
         ) {
             Ok(()) => {
                 backoff_ms = 250;
@@ -528,6 +541,7 @@ fn connect_and_run(
     journal: &SecurityJournal,
     stop: &Arc<AtomicBool>,
     connected: &Arc<AtomicBool>,
+    in_maint: &Arc<AtomicBool>,
 ) -> AppResult<()> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
     let _ = stream.set_nodelay(true);
@@ -606,6 +620,13 @@ fn connect_and_run(
         server_label: format!("{} ({})", welcome.cafe_name, addr.ip()),
     });
 
+    // Report active local Maintenance Mode BEFORE ClientReconcile so Server never re-locks on reconnect!
+    if in_maint.load(Ordering::Relaxed) {
+        cipher.send_msg(
+            &mut stream,
+            &WireMessage::ClientMaintenanceSync { in_maintenance: true },
+        )?;
+    }
     // Immediately reconcile live local monotonic session state with Server!
     let reconcile_report = state.lock().to_report();
     cipher.send_msg(&mut stream, &WireMessage::ClientReconcile(reconcile_report))?;
@@ -627,16 +648,16 @@ fn connect_and_run(
         let now_m = monotonic_ms();
         if now_m.saturating_sub(last_hb) >= 3000 {
             last_hb = now_m;
-            let (is_locked, in_maint) = {
+            let (is_locked, maint_now) = {
                 let s = state.lock();
-                (!s.active || s.paused, s.in_maintenance)
+                (!s.active || s.paused, in_maint.load(Ordering::Relaxed))
             };
             cipher.send_msg(
                 &mut stream,
                 &WireMessage::Heartbeat {
                     ram_mb: current_process_ram_mb(),
                     is_locked,
-                    in_maintenance: in_maint,
+                    in_maintenance: maint_now,
                 },
             )?;
         }
@@ -673,7 +694,8 @@ fn connect_and_run(
                             s.rate_seconds_per_peso = rate_seconds_per_peso;
                             s.min_open_pesos = min_open_pesos;
                             s.paused = paused;
-                            s.in_maintenance = in_maintenance;
+                            // Preserve active local Maintenance Mode across Server reconnects!
+                            s.in_maintenance = in_maint.load(Ordering::Relaxed) || in_maintenance;
                             s.completed_offline = false;
                             persist_opt = s.to_persisted(hardware_id, server_utc_ms);
                         } else {
@@ -683,7 +705,7 @@ fn connect_and_run(
                             s.elapsed_seconds = 0;
                             s.allocated_seconds = 0;
                             s.completed_offline = false;
-                            s.in_maintenance = in_maintenance;
+                            s.in_maintenance = in_maint.load(Ordering::Relaxed) || in_maintenance;
                         }
                         s.clone()
                     };
@@ -716,6 +738,7 @@ fn connect_and_run(
                         s.min_open_pesos = min_open_pesos;
                         s.paused = false;
                         s.in_maintenance = false;
+                        in_maint.store(false, Ordering::Relaxed);
                         s.completed_offline = false;
                         s.warned_5m = false;
                         s.warned_1m = false;
@@ -941,20 +964,50 @@ fn connect_and_run(
                 WireMessage::LowTimeWarning { remaining_seconds } => {
                     let _ = tx_ui.send(ClientUiEvent::LowTimeToast { remaining_seconds });
                 }
-                WireMessage::MemberLoginResponse { ok, message, .. } => {
+                WireMessage::MemberLoginResponse { ok, message, balance_centavos } => {
+                    if ok {
+                        let _ = tx_ui.send(ClientUiEvent::MemberBalanceUpdated(balance_centavos));
+                    }
                     let _ = tx_ui.send(ClientUiEvent::AuthFeedback { ok, message });
                 }
                 WireMessage::RedeemVoucherResponse { ok, message, .. } => {
+                    let _ = tx_ui.send(ClientUiEvent::CodeRedeemFeedback {
+                        ok,
+                        message: message.clone(),
+                        new_balance_centavos: None,
+                    });
                     let _ = tx_ui.send(ClientUiEvent::AuthFeedback { ok, message });
+                }
+                WireMessage::RedeemCodeResponse { ok, message, new_balance_centavos, .. } => {
+                    if let Some(bal) = new_balance_centavos {
+                        let _ = tx_ui.send(ClientUiEvent::MemberBalanceUpdated(bal));
+                    }
+                    let _ = tx_ui.send(ClientUiEvent::CodeRedeemFeedback {
+                        ok,
+                        message: message.clone(),
+                        new_balance_centavos,
+                    });
+                    let _ = tx_ui.send(ClientUiEvent::AuthFeedback { ok, message });
+                }
+                WireMessage::PolicyExtV14 {
+                    client_desktop_widget_mode,
+                    client_auto_open_hub,
+                } => {
+                    let _ = tx_ui.send(ClientUiEvent::PolicyExtUpdated {
+                        desktop_widget_mode: client_desktop_widget_mode,
+                        auto_open_hub: client_auto_open_hub,
+                    });
                 }
                 WireMessage::AdminUnlockResponse { ok, message } => {
                     if ok {
+                        in_maint.store(true, Ordering::Relaxed);
                         state.lock().in_maintenance = true;
                         let _ = tx_ui.send(ClientUiEvent::MaintenanceChanged(true));
                     }
                     let _ = tx_ui.send(ClientUiEvent::AuthFeedback { ok, message });
                 }
                 WireMessage::MaintenanceSet { enabled } => {
+                    in_maint.store(enabled, Ordering::Relaxed);
                     state.lock().in_maintenance = enabled;
                     let _ = tx_ui.send(ClientUiEvent::MaintenanceChanged(enabled));
                 }

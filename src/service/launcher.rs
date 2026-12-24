@@ -150,3 +150,95 @@ fn spawn_in_active_console_session(
         }
     }
 }
+
+/// Spawns an application or shell (games, browsers, Explorer) inside the **active logged-in interactive
+/// user's desktop token**, never as `NT AUTHORITY\SYSTEM`.
+/// When the Client agent itself already runs under the user's token (`WTSQueryUserToken` fails),
+/// falls back cleanly to `std::process::Command`.
+pub fn spawn_as_interactive_user(exe_path: &Path, args: &str, work_dir: Option<&Path>) -> bool {
+    let wd = work_dir
+        .or_else(|| exe_path.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let trimmed_args = args.trim();
+    let cmd_line = if trimmed_args.is_empty() {
+        format!("\"{}\"", exe_path.display())
+    } else {
+        format!("\"{}\" {}", exe_path.display(), trimmed_args)
+    };
+
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            DuplicateTokenEx, SecurityImpersonation, TokenPrimary,
+        };
+        use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id != u32::MAX {
+            let mut user_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            if WTSQueryUserToken(session_id, &mut user_token) != 0 {
+                let mut primary_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+                let dup_ok = DuplicateTokenEx(
+                    user_token,
+                    MAXIMUM_ALLOWED,
+                    std::ptr::null(),
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut primary_token,
+                );
+                let _ = CloseHandle(user_token);
+                if dup_ok != 0 {
+                    let mut env_block: *mut core::ffi::c_void = std::ptr::null_mut();
+                    let _ = CreateEnvironmentBlock(&mut env_block, primary_token, 0);
+                    let mut cmd_w = to_wide_null(&cmd_line);
+                    let work_w = to_wide_null(&wd.to_string_lossy());
+                    let mut desktop_w = to_wide_null("winsta0\\default");
+                    let mut si: STARTUPINFOW = std::mem::zeroed();
+                    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                    si.lpDesktop = desktop_w.as_mut_ptr();
+                    let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+                    let created = CreateProcessAsUserW(
+                        primary_token,
+                        std::ptr::null(),
+                        cmd_w.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        CREATE_UNICODE_ENVIRONMENT,
+                        env_block,
+                        work_w.as_ptr(),
+                        &si,
+                        &mut pi,
+                    );
+                    if !env_block.is_null() {
+                        let _ = DestroyEnvironmentBlock(env_block);
+                    }
+                    let _ = CloseHandle(primary_token);
+                    if created != 0 {
+                        let _ = CloseHandle(pi.hThread);
+                        let _ = CloseHandle(pi.hProcess);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cmd = std::process::Command::new(exe_path);
+    cmd.current_dir(wd);
+    if !trimmed_args.is_empty() {
+        for part in trimmed_args.split_whitespace() {
+            cmd.arg(part);
+        }
+    }
+    cmd.spawn().is_ok()
+}

@@ -1,3 +1,4 @@
+pub mod client_hub;
 pub mod lock_overlay;
 pub mod session_hud;
 
@@ -14,7 +15,6 @@ use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::UI::Controls::{
@@ -94,7 +94,7 @@ pub fn run_client_ui(cfg: AppConfig, paths: DataPaths, exec_mode: LockExecutionM
     let hook_state = Arc::new(SharedHookState::default());
     let _ = install_keyboard_hook(exec_mode, hook_state.clone(), &journal);
 
-    let in_maint = Arc::new(AtomicBool::new(false));
+    let in_maint = client.in_maint.clone();
     let restrictions = Arc::new(parking_lot::Mutex::new(init_restrictions));
     let allowlist = Arc::new(parking_lot::Mutex::new(crate::config::DEFAULT_ALLOWLIST_CSV.to_string()));
     spawn_process_watchdog(

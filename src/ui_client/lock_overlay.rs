@@ -1,5 +1,8 @@
 use crate::billing::format_rate_summary;
-use crate::config::{monotonic_ms, AppConfig, APP_VERSION};
+use crate::config::{
+    close_open_hub_event, create_open_hub_listener_event, monotonic_ms, poll_open_hub_event,
+    AppConfig, APP_VERSION,
+};
 use crate::net::client::{ClientSessionSnapshot, ClientUiEvent, LanClient};
 use crate::net::protocol::{ClientPolicyPayload, PowerAction, WireMessage};
 use crate::security::backup::PolicyBackupSnapshot;
@@ -9,6 +12,7 @@ use crate::security::policies::{
     apply_lockdown_policies, lift_all_lockdown_policies, refresh_explorer_shell, RestrictionConfig,
 };
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
+use crate::ui_client::client_hub::{ClientHubSnapshot, ClientHubWindow};
 use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
 use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};
 use parking_lot::Mutex;
@@ -77,6 +81,12 @@ struct OverlayShared {
     shutdown_countdown_rem: Option<u64>,
     journal: SecurityJournal,
     hud: SessionHudWindow,
+    hub: ClientHubWindow,
+    open_hub_event: Option<isize>,
+    auto_open_hub: bool,
+    desktop_widget_mode: bool,
+    member_balance_centavos: Option<i64>,
+    was_session_active: bool,
     font_title: HFONT,
     font_station: HFONT,
     font_body: HFONT,
@@ -185,7 +195,7 @@ pub fn run_win32_client_loop(
         let btn_cls = wide("BUTTON");
 
         let btn_tab_member = CreateWindowExW(0, btn_cls.as_ptr(), wide("Member Login").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, cx - 170, cy - 12, 164, 34, primary_hwnd, IDC_TAB_MEMBER as _, hinst, std::ptr::null());
-        let btn_tab_voucher = CreateWindowExW(0, btn_cls.as_ptr(), wide("Redeem Voucher").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, cx + 6, cy - 12, 164, 34, primary_hwnd, IDC_TAB_VOUCHER as _, hinst, std::ptr::null());
+        let btn_tab_voucher = CreateWindowExW(0, btn_cls.as_ptr(), wide("Voucher / Promo").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, cx + 6, cy - 12, 164, 34, primary_hwnd, IDC_TAB_VOUCHER as _, hinst, std::ptr::null());
         let edit_user = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, cx - 170, cy + 40, 340, 34, primary_hwnd, IDC_EDIT_USER as _, hinst, std::ptr::null());
         let edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | WS_VISIBLE | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32, cx - 170, cy + 84, 340, 34, primary_hwnd, IDC_EDIT_PASS as _, hinst, std::ptr::null());
         let edit_voucher = CreateWindowExW(WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(), WS_CHILD | ES_UPPERCASE as u32 | ES_AUTOHSCROLL as u32, cx - 170, cy + 56, 340, 38, primary_hwnd, IDC_EDIT_VOUCHER as _, hinst, std::ptr::null());
@@ -199,7 +209,7 @@ pub fn run_win32_client_loop(
         // Cue-banner placeholders for clean dark inputs
         SendMessageW(edit_user, EM_SETCUEBANNER, 1, wide("Username").as_ptr() as isize);
         SendMessageW(edit_pass, EM_SETCUEBANNER, 1, wide("Password").as_ptr() as isize);
-        SendMessageW(edit_voucher, EM_SETCUEBANNER, 1, wide("6-Character Voucher Code").as_ptr() as isize);
+        SendMessageW(edit_voucher, EM_SETCUEBANNER, 1, wide("Voucher or Promo (e.g. CHRISTMAS2026)").as_ptr() as isize);
         SendMessageW(edit_admin_pass, EM_SETCUEBANNER, 1, wide("Admin Password").as_ptr() as isize);
 
         for h in [btn_tab_member, btn_tab_voucher, edit_user, edit_pass, edit_voucher, btn_submit, edit_admin_pass, btn_admin_ok, btn_admin_cancel, btn_cancel_shutdown] {
@@ -208,15 +218,17 @@ pub fn run_win32_client_loop(
 
         let tip = create_tooltip_host(hinst, primary_hwnd);
         attach_win32_tooltip(tip, primary_hwnd, btn_tab_member, "Log in with a registered Member account and stored balance");
-        attach_win32_tooltip(tip, primary_hwnd, btn_tab_voucher, "Redeem a 6-character prepaid voucher code");
+        attach_win32_tooltip(tip, primary_hwnd, btn_tab_voucher, "Redeem a prepaid voucher or public event promo code");
         attach_win32_tooltip(tip, primary_hwnd, edit_user, "Enter your Member username");
         attach_win32_tooltip(tip, primary_hwnd, edit_pass, "Enter your Member password and press Enter");
-        attach_win32_tooltip(tip, primary_hwnd, edit_voucher, "Enter your 6-character prepaid ticket code and press Enter");
+        attach_win32_tooltip(tip, primary_hwnd, edit_voucher, "Enter your voucher or event promo code (e.g. CHRISTMAS2026)");
         attach_win32_tooltip(tip, primary_hwnd, btn_submit, "Submit credentials or voucher to unlock this PC (shortcut: Enter)");
         attach_win32_tooltip(tip, primary_hwnd, btn_admin_ok, "Unlock PC into Admin Maintenance Mode (works online or offline)");
         attach_win32_tooltip(tip, primary_hwnd, btn_admin_cancel, "Return to the locked screen");
 
         let hud = SessionHudWindow::create(hinst, client.clone());
+        let hub = ClientHubWindow::create(hinst, client.clone());
+        let open_hub_event = create_open_hub_listener_event(LockExecutionMode::Live);
 
         let shared = Box::new(OverlayShared {
             cafe_name: cfg.cafe_name,
@@ -255,6 +267,12 @@ pub fn run_win32_client_loop(
             shutdown_countdown_rem: None,
             journal,
             hud,
+            hub,
+            open_hub_event,
+            auto_open_hub: true,
+            desktop_widget_mode: false,
+            member_balance_centavos: None,
+            was_session_active: false,
             font_title,
             font_station,
             font_body,
@@ -270,9 +288,12 @@ pub fn run_win32_client_loop(
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            // Support Enter-key submission directly inside Lock Screen inputs
+            // Support Enter-key submission directly inside Lock Screen & Client Hub inputs
             if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize && !OVERLAY_PTR.is_null() {
                 let s = &mut *OVERLAY_PTR;
+                if s.hub.handle_enter_key(msg.hwnd) {
+                    continue;
+                }
                 if s.admin_modal_open {
                     submit_admin_unlock(s);
                     continue;
@@ -288,6 +309,7 @@ pub fn run_win32_client_loop(
         if !OVERLAY_PTR.is_null() {
             let b = Box::from_raw(OVERLAY_PTR);
             OVERLAY_PTR = null_mut();
+            close_open_hub_event(b.open_hub_event);
             let _ = DeleteObject(b.font_title);
             let _ = DeleteObject(b.font_station);
             let _ = DeleteObject(b.font_body);
@@ -301,7 +323,7 @@ pub fn run_win32_client_loop(
 unsafe fn submit_lock_form(s: &mut OverlayShared) {
     if s.voucher_mode {
         let code = get_control_text(s.edit_voucher);
-        s.client.send(WireMessage::RedeemVoucherRequest { code });
+        s.client.send(WireMessage::RedeemCodeRequest { code, session_id: None });
     } else {
         let username = get_control_text(s.edit_user);
         let password = get_control_text(s.edit_pass);
@@ -405,16 +427,19 @@ unsafe fn set_overlay_visible(s: &mut OverlayShared, visible: bool) {
 unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
     s.in_maint.store(enabled, Ordering::Relaxed);
     s.hook_state.in_maintenance.store(enabled, Ordering::Relaxed);
+    s.client.state.lock().in_maintenance = enabled;
+    s.session.in_maintenance = enabled;
     s.idle_since_mono_ms = monotonic_ms();
     s.shutdown_countdown_rem = None;
     let backend = WinRegBackend;
     if enabled {
         let _ = std::fs::write(&s.maint_flag_path, b"1");
-        // Unconditionally clear EVERY HKLM + HKCU restriction (immune to poisoned backups!)
+        // Unconditionally clear EVERY HKLM + HKCU + HKEY_USERS\S-1-5-21-* restriction!
         let _ = lift_all_lockdown_policies(&backend, &s.journal);
         refresh_explorer_shell(LockExecutionMode::Live, true, &s.journal);
         set_overlay_visible(s, false);
         s.hud.hide();
+        s.hub.hide();
         s.hud.set_maintenance_banner(true);
     } else {
         let _ = std::fs::remove_file(&s.maint_flag_path);
@@ -427,8 +452,39 @@ unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
         }
         if !s.session.active || s.session.paused {
             set_overlay_visible(s, true);
+        } else {
+            refresh_active_hud_and_hub(s);
         }
     }
+    if s.connected {
+        s.client.send(WireMessage::ClientMaintenanceSync { in_maintenance: enabled });
+    }
+}
+
+unsafe fn refresh_active_hud_and_hub(s: &OverlayShared) {
+    let allow_guest_end = s.policy.as_ref().map(|p| p.allow_guest_self_end).unwrap_or(true);
+    let time_only_mode = s.policy.as_ref().map(|p| p.timer_time_only_mode).unwrap_or(true);
+    let catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
+    let unread = s.hub.unread_chat_count();
+    s.hud.update(SessionHudState {
+        session: s.session.clone(),
+        allow_guest_end,
+        time_only_mode,
+        desktop_widget_mode: s.desktop_widget_mode,
+        member_balance_centavos: s.member_balance_centavos,
+        unread_chat: unread,
+        catalog: catalog.clone(),
+    });
+    s.hub.update_snapshot(ClientHubSnapshot {
+        cafe_name: s.cafe_name.clone(),
+        station_name: s.station_name.clone(),
+        connected: s.connected,
+        session: s.session.clone(),
+        member_balance_centavos: s.member_balance_centavos,
+        allow_guest_end,
+        desktop_widget_mode: s.desktop_widget_mode,
+        catalog,
+    });
 }
 
 unsafe fn poll_events(s: &mut OverlayShared) {
@@ -444,6 +500,23 @@ unsafe fn poll_events(s: &mut OverlayShared) {
 
     if s.hook_state.hud_toggle_requested.swap(false, Ordering::Relaxed) {
         s.hud.toggle_user_hidden();
+    }
+
+    // Handle safe `LanCafe Games.lnk --open-hub` IPC signal, tray click, or widget mode toggle
+    if poll_open_hub_event(s.open_hub_event) || s.hud.take_open_hub_request() {
+        if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+            refresh_active_hud_and_hub(s);
+            s.hub.show_and_focus();
+        }
+    }
+    if s.hud.take_toggle_widget_mode_request() || s.hub.take_toggle_widget_request() {
+        s.desktop_widget_mode = !s.desktop_widget_mode;
+        if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+            refresh_active_hud_and_hub(s);
+        }
+    }
+    if s.hub.take_hide_hint_request() {
+        s.hud.show_toast("Client Hub minimized to tray — click tray icon or LanCafe Games shortcut to reopen");
     }
 
     // Idle Auto-Shutdown check (smart 20s cancelable Lock Screen countdown; skipped in Maintenance Mode)
@@ -526,33 +599,63 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                     refresh_explorer_shell(LockExecutionMode::Live, mask_changed, &s.journal);
                 }
                 s.policy = Some(p);
+                if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+                    refresh_active_hud_and_hub(s);
+                }
                 InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
+            }
+            ClientUiEvent::PolicyExtUpdated {
+                desktop_widget_mode,
+                auto_open_hub,
+            } => {
+                s.desktop_widget_mode = desktop_widget_mode;
+                s.auto_open_hub = auto_open_hub;
+                if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+                    refresh_active_hud_and_hub(s);
+                }
+            }
+            ClientUiEvent::MemberBalanceUpdated(bal) => {
+                s.member_balance_centavos = Some(bal);
+                if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+                    refresh_active_hud_and_hub(s);
+                }
+            }
+            ClientUiEvent::CodeRedeemFeedback {
+                ok,
+                message,
+                new_balance_centavos,
+            } => {
+                if let Some(bal) = new_balance_centavos {
+                    s.member_balance_centavos = Some(bal);
+                }
+                s.hub.set_promo_feedback(ok, &message);
+                if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+                    refresh_active_hud_and_hub(s);
+                }
             }
             ClientUiEvent::SessionChanged(snap) => {
                 let locked = !snap.active || snap.paused;
+                let became_active = !s.was_session_active && !locked;
+                s.was_session_active = !locked;
                 s.hook_state.is_locked.store(locked, Ordering::Relaxed);
-                if snap.in_maintenance != s.in_maint.load(Ordering::Relaxed) {
-                    apply_maintenance_toggle(s, snap.in_maintenance);
+                if snap.mode != "member" {
+                    s.member_balance_centavos = None;
                 }
-                let allow_guest_end = s.policy.as_ref().map(|p| p.allow_guest_self_end).unwrap_or(false);
-                let time_only_mode = s.policy.as_ref().map(|p| p.timer_time_only_mode).unwrap_or(true);
-                let catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
-                s.session = snap.clone();
+                s.session = snap;
                 if !s.in_maint.load(Ordering::Relaxed) {
                     if locked {
                         s.idle_since_mono_ms = monotonic_ms();
                         s.shutdown_countdown_rem = None;
                         set_overlay_visible(s, true);
                         s.hud.hide();
+                        s.hub.hide();
                     } else {
                         s.shutdown_countdown_rem = None;
                         set_overlay_visible(s, false);
-                        s.hud.update(SessionHudState {
-                            session: snap,
-                            allow_guest_end,
-                            time_only_mode,
-                            catalog,
-                        });
+                        refresh_active_hud_and_hub(s);
+                        if became_active && s.auto_open_hub {
+                            s.hub.show_and_focus();
+                        }
                     }
                 }
                 InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
@@ -566,6 +669,11 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                 InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
             }
             ClientUiEvent::ChatReceived { sender, body } => {
+                let play_ping = !s.hub.is_visible();
+                let _ = s.hub.push_cashier_message(&sender, &body, play_ping);
+                if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+                    refresh_active_hud_and_hub(s);
+                }
                 s.hud.show_toast(&format!("{sender}: {body}"));
             }
             ClientUiEvent::AuthFeedback { ok, message } => {

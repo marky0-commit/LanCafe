@@ -10,7 +10,10 @@ mod service;
 mod ui_client;
 mod ui_server;
 
-use config::{acquire_client_single_instance, cleanup_old_update_binary, AppConfig, AppRole, DataPaths, APP_VERSION};
+use config::{
+    acquire_client_single_instance, cleanup_old_update_binary, signal_open_client_hub, AppConfig,
+    AppRole, DataPaths, APP_VERSION,
+};
 use db::Database;
 use net::client::{current_process_ram_mb, LanClient};
 use net::protocol::StopReason;
@@ -95,7 +98,7 @@ fn main() {
                 uninstall_choice = Some(service::installer::UninstallDataChoice::DeleteEverything);
             }
             "--setup" | "--server" | "--client" | "--client-agent" | "--client-service"
-            | "--self-test" | "--uninstall" | "--help" | "--version" => {
+            | "--open-hub" | "--self-test" | "--uninstall" | "--help" | "--version" => {
                 mode_flag = Some(args[i].as_str());
             }
             _ => {}
@@ -137,6 +140,7 @@ fn main() {
         println!("  --client                Launch Customer Client (Win32 GDI)");
         println!("  --client-service        Run Session 0 Windows Service host");
         println!("  --client-agent          Run interactive desktop Client agent");
+        println!("  --open-hub              Focus the running LanCafe Client Hub (used by LanCafe Games.lnk)");
         println!("  --self-test             Run headless SimulatedHeadless verification & RAM check");
         println!("  --uninstall             Protected uninstall dialog (Maintenance Mode / Admin password)");
         println!("  --uninstall-keep-data   Non-interactive uninstall keeping data\\");
@@ -204,6 +208,27 @@ fn main() {
 
     if mode_flag == Some("--client-service") {
         let _ = service::run_windows_service();
+        return;
+    }
+
+    if mode_flag == Some("--open-hub") {
+        if !exec_mode.is_live() {
+            let _ = signal_open_client_hub(exec_mode);
+            return;
+        }
+        if signal_open_client_hub(exec_mode) {
+            return;
+        }
+        // If no Client instance is running yet, fall through to launch Client agent cleanly
+        let _guard = match acquire_client_single_instance(exec_mode) {
+            Some(g) => g,
+            None => return,
+        };
+        let mut c = paths.load_config();
+        if c.role == AppRole::Unconfigured {
+            c.role = AppRole::Client;
+        }
+        let _ = ui_client::run_client_ui(c, paths, exec_mode);
         return;
     }
 
@@ -853,6 +878,195 @@ mod integration_tests {
         server.stop();
         drop(client);
         drop(server);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn promo_codes_christmas2026_rules_early_logout_zreading_and_maint_reconnect() {
+        let scratch = test_scratch_dir("promo_v14");
+        let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+        let cli_paths = DataPaths::from_root(scratch.join("cli").join("data"));
+        srv_paths.ensure_dirs().unwrap();
+        cli_paths.ensure_dirs().unwrap();
+
+        let db = Database::open(&srv_paths.db_file).unwrap();
+        // v1.4 default: allow_guest_self_end MUST be ON
+        assert!(db.load_global_policies().allow_guest_self_end);
+        assert!(db.load_global_policies().client_auto_open_hub);
+
+        // Seed Member & Shift
+        let alice = db.create_user("alice", "pass1234", "member", "Alice", 1000).unwrap(); // PHP 10
+        let shift_id = db.open_shift(None, "admin", 50_000).unwrap(); // PHP 500 float
+
+        // 1. Create Members-Only CHRISTMAS2026 (+60 min, max total 2, max per member 1)
+        let christmas = db
+            .create_promo_code("christmas2026", "Holiday event", "minutes", 60, true, 2, 1, None, None)
+            .unwrap();
+        assert_eq!(christmas.code, "CHRISTMAS2026");
+
+        // 2. Create public Guest event code OPENEVENT (+30 min, members_only = false)
+        db.create_promo_code("OPENEVENT", "Public demo", "minutes", 30, false, 10, 1, None, None)
+            .unwrap();
+
+        // 3. Create paused code & expired code
+        let paused_p = db
+            .create_promo_code("PAUSED99", "", "minutes", 15, false, 10, 1, None, None)
+            .unwrap();
+        db.set_promo_code_active(paused_p.id, false).unwrap();
+        let past_ms = config::now_utc_ms() - 10_000;
+        db.create_promo_code("EXPIRED1", "", "minutes", 15, false, 10, 1, Some(past_ms), None)
+            .unwrap();
+
+        let server = LanServer::start(db.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "PromoCafe".into()).unwrap();
+        let fixed_tcp = server.tcp_port;
+        let cli_cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: "PROMO-PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+            ..AppConfig::default()
+        };
+        let client = LanClient::start_with_hw_salt(
+            cli_cfg.clone(),
+            cli_paths.clone(),
+            LockExecutionMode::SimulatedHeadless,
+            None,
+            SecurityJournal::new(),
+            Some("promo-hw-01".into()),
+        )
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..80 {
+            if client.connected.load(std::sync::atomic::Ordering::Relaxed)
+                && !server.list_stations_snapshot().is_empty()
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected);
+        let tid = server.list_stations_snapshot()[0].id.clone();
+
+        // Guest on Lock Screen MUST be rejected for Members-Only CHRISTMAS2026
+        client.send(net::protocol::WireMessage::RedeemCodeRequest {
+            code: "christmas2026".into(),
+            session_id: None,
+        });
+        let mut saw_members_only = false;
+        for _ in 0..60 {
+            while let Ok(ev) = client.rx_ui.try_recv() {
+                if let net::client::ClientUiEvent::CodeRedeemFeedback { ok, message, .. } = ev {
+                    if !ok && message.to_ascii_lowercase().contains("members only") {
+                        saw_members_only = true;
+                    }
+                }
+            }
+            if saw_members_only {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_members_only, "Members-Only promo must reject Guests cleanly");
+
+        // Paused & expired codes rejected
+        assert!(db.redeem_promo_code("PAUSED99", None, &tid, None, 360).is_err());
+        assert!(db.redeem_promo_code("EXPIRED1", None, &tid, None, 360).is_err());
+
+        // Member Alice logs in -> redeems christmas2026 live mid-session -> gets +60 min & +PHP 10 wallet
+        client.send(net::protocol::WireMessage::MemberLoginRequest {
+            username: "alice".into(),
+            password: "pass1234".into(),
+        });
+        let mut alice_sid = None;
+        for _ in 0..80 {
+            alice_sid = server.stations_has_member(&tid);
+            if alice_sid.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let alice_sid = alice_sid.expect("Alice must log in");
+        let alloc_before = server.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds;
+
+        client.send(net::protocol::WireMessage::RedeemCodeRequest {
+            code: "christmas2026".into(),
+            session_id: Some(alice_sid.clone()),
+        });
+        let mut added_ok = false;
+        for _ in 0..60 {
+            if let Some(s) = server.list_stations_snapshot()[0].session.as_ref() {
+                if s.allocated_seconds == alloc_before + 3600 {
+                    added_ok = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(added_ok, "Mid-session CHRISTMAS2026 redemption must add +3600s live");
+
+        // Second redemption by same Member MUST fail (max_uses_per_member = 1)
+        assert!(db.redeem_promo_code("CHRISTMAS2026", Some(alice), &tid, Some(&alice_sid), 360).is_err());
+
+        // Early logout preserves unused promo value in Alice's wallet (PHP 10 + PHP 10 promo = PHP 20)
+        let _ = server.stop_session(&tid, StopReason::MemberLogout).unwrap();
+        let alice_after = db.list_users(Some("member")).unwrap().into_iter().find(|u| u.id == alice).unwrap();
+        assert_eq!(alice_after.balance_centavos, 2000, "Unused promo minutes must be saved in Member wallet");
+
+        // Guest public code OPENEVENT unlocks idle PC, then enforces 24h per-PC cooldown
+        client.send(net::protocol::WireMessage::RedeemCodeRequest {
+            code: "OPENEVENT".into(),
+            session_id: None,
+        });
+        let mut guest_unlocked = false;
+        for _ in 0..60 {
+            if server.list_stations_snapshot()[0].session.is_some() {
+                guest_unlocked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(guest_unlocked, "Public Guest promo code should unlock idle PC");
+        assert!(db.redeem_promo_code("OPENEVENT", None, &tid, None, 360).is_err(), "Guest 24h cooldown must block repeat on same PC");
+        let _ = server.stop_session(&tid, StopReason::GuestEnd).unwrap();
+
+        // Z-Reading physical cash MUST stay exact (PHP 0 promo cash, 2 promo redemptions counted!)
+        let z = db.compute_z_reading(Some(shift_id)).unwrap();
+        assert_eq!(z.promo_redemptions_count, 2);
+        assert_eq!(z.net_sales_centavos, 0);
+        assert_eq!(z.expected_drawer_centavos, 50_000);
+
+        // Export Promo Redemptions CSV works cleanly
+        let promo_csv = db.export_promo_redemptions_csv(&srv_paths.exports_dir).unwrap();
+        assert!(promo_csv.exists());
+
+        // Maintenance Mode persistence across Server restart + ClientReconcile!
+        client.in_maint.store(true, std::sync::atomic::Ordering::Relaxed);
+        client.state.lock().in_maintenance = true;
+        client.send(net::protocol::WireMessage::ClientMaintenanceSync { in_maintenance: true });
+        std::thread::sleep(Duration::from_millis(200));
+        server.stop();
+        drop(server);
+        drop(db);
+
+        let db2 = Database::open(&srv_paths.db_file).unwrap();
+        let server2 = LanServer::start(db2, srv_paths, "127.0.0.1", 0, fixed_tcp, "PromoCafe".into()).unwrap();
+        let mut maint_preserved = false;
+        for _ in 0..80 {
+            let snaps = server2.list_stations_snapshot();
+            if !snaps.is_empty() && snaps[0].connected && snaps[0].in_maintenance {
+                maint_preserved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(maint_preserved, "Active local Maintenance Mode must survive Server reconnect");
+        assert!(client.in_maint.load(std::sync::atomic::Ordering::Relaxed));
+
+        client.stop();
+        server2.stop();
+        drop(client);
+        drop(server2);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
