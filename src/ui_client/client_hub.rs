@@ -54,8 +54,10 @@ const GRID_TOP: i32 = 122;
 const IDC_HUB_SEARCH: usize = 401;
 const IDC_HUB_CAT_ALL: usize = 402;
 const IDC_HUB_CAT_GAME: usize = 403;
+const IDC_HUB_CAT_OFFICE: usize = 415;
 const IDC_HUB_CAT_BROWSER: usize = 404;
 const IDC_HUB_CAT_TOOL: usize = 405;
+const IDC_HUB_SCAN_APPS: usize = 416;
 const IDC_HUB_PREV_PAGE: usize = 406;
 const IDC_HUB_NEXT_PAGE: usize = 407;
 const IDC_HUB_WIDGET_TOGGLE: usize = 408;
@@ -187,6 +189,7 @@ struct HubShared {
     // Callback flag read by lock_overlay to flip Desktop-Only Mode immediately
     toggle_widget_requested: bool,
     hide_hint_requested: bool,
+    rescan_apps_requested: bool,
     // GDI resources
     font_brand: HFONT,
     font_h2: HFONT,
@@ -282,17 +285,23 @@ impl ClientHubWindow {
             HUB_W - 120, 14, 104, 30, hwnd, IDC_HUB_HIDE as _, hinst, std::ptr::null(),
         );
 
-        // Category pills + Search bar
-        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT, 76, 62, 30, hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
-        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 68, 76, 76, 30, hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
-        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 150, 76, 84, 30, hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
-        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 240, 76, 70, 30, hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
+        // Category pills (All | Games | Office | Browsers | Tools) + Search + Scan button
+        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT, 76, 48, 30, hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
+        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 54, 76, 66, 30, hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
+        let btn_office = CreateWindowExW(0, btn_cls.as_ptr(), wide("Office").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 126, 76, 62, 30, hwnd, IDC_HUB_CAT_OFFICE as _, hinst, std::ptr::null());
+        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 194, 76, 76, 30, hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
+        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 276, 76, 56, 30, hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
         let edit_search = CreateWindowExW(
             WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-            GRID_LEFT + 324, 76, GRID_W - 324, 30, hwnd, IDC_HUB_SEARCH as _, hinst, std::ptr::null(),
+            GRID_LEFT + 340, 76, GRID_W - 410, 30, hwnd, IDC_HUB_SEARCH as _, hinst, std::ptr::null(),
         );
-        SendMessageW(edit_search, EM_SETCUEBANNER, 1, wide("Search games & apps...").as_ptr() as isize);
+        SendMessageW(edit_search, EM_SETCUEBANNER, 1, wide("Search games & Office...").as_ptr() as isize);
+        let btn_scan = CreateWindowExW(
+            0, btn_cls.as_ptr(), wide("Scan").as_ptr(),
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            GRID_LEFT + GRID_W - 64, 76, 64, 30, hwnd, IDC_HUB_SCAN_APPS as _, hinst, std::ptr::null(),
+        );
 
         // Pagination footer below game grid
         let page_y = GRID_TOP + (ROWS as i32) * (CARD_H + CARD_GAP) + 8;
@@ -333,8 +342,8 @@ impl ClientHubWindow {
         );
 
         for h in [
-            btn_widget_toggle, btn_hide, btn_all, btn_game, btn_browser, btn_tool,
-            edit_search, btn_prev_page, btn_next_page, btn_end_session, edit_promo,
+            btn_widget_toggle, btn_hide, btn_all, btn_game, btn_office, btn_browser, btn_tool,
+            edit_search, btn_scan, btn_prev_page, btn_next_page, btn_end_session, edit_promo,
             btn_redeem, edit_chat, btn_chat_send,
         ] {
             SendMessageW(h, WM_SETFONT, font_body as usize, 1);
@@ -346,6 +355,7 @@ impl ClientHubWindow {
         let tip = create_tooltip_host(hinst, hwnd);
         attach_win32_tooltip(tip, hwnd, btn_widget_toggle, "Switch between Compact Topmost Pill and Desktop-Only non-topmost widget (behind games)");
         attach_win32_tooltip(tip, hwnd, btn_hide, "Hide Client Hub to the System Tray without ending your session");
+        attach_win32_tooltip(tip, hwnd, btn_scan, "Re-scan this PC for newly installed games (Roblox, Steam, Riot, Epic) and Office apps");
         attach_win32_tooltip(tip, hwnd, btn_end_session, "Log out (Members save balance) or End Session (asks for confirmation first)");
         attach_win32_tooltip(tip, hwnd, edit_promo, "Enter a custom promo code (e.g. CHRISTMAS2026) or single-use voucher");
         attach_win32_tooltip(tip, hwnd, btn_redeem, "Redeem code immediately onto your active session or Member wallet");
@@ -381,6 +391,7 @@ impl ClientHubWindow {
             edit_chat,
             toggle_widget_requested: false,
             hide_hint_requested: false,
+            rescan_apps_requested: false,
             font_brand,
             font_h2,
             font_timer,
@@ -456,6 +467,16 @@ impl ClientHubWindow {
 
     pub unsafe fn is_visible(&self) -> bool {
         IsWindowVisible(self.hwnd) != 0
+    }
+
+    pub unsafe fn take_rescan_request(&self) -> bool {
+        if HUB_PTR.is_null() {
+            return false;
+        }
+        let s = &mut *HUB_PTR;
+        let v = s.rescan_apps_requested;
+        s.rescan_apps_requested = false;
+        v
     }
 
     pub unsafe fn set_promo_feedback(&self, ok: bool, msg: &str) {
@@ -803,6 +824,11 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         s.page = 0;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
+                    IDC_HUB_CAT_OFFICE => {
+                        s.category_filter = "Office".into();
+                        s.page = 0;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                     IDC_HUB_CAT_BROWSER => {
                         s.category_filter = "Browser".into();
                         s.page = 0;
@@ -812,6 +838,9 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         s.category_filter = "Tool".into();
                         s.page = 0;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    IDC_HUB_SCAN_APPS => {
+                        s.rescan_apps_requested = true;
                     }
                     IDC_HUB_PREV_PAGE => {
                         if s.page > 0 {

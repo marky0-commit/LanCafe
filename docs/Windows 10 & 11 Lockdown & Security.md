@@ -10,7 +10,7 @@ aliases:
   - Security & Lockdown
   - Lockdown
   - NoDrives
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 

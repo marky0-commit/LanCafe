@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientNetworkConfig {
+    pub adapter_name: String,
+    pub dhcp_ip: bool,
+    pub ip_address: String,
+    pub subnet_mask: String,
+    pub gateway: String,
+    pub dhcp_dns: bool,
+    pub dns_primary: String,
+    pub dns_secondary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCatalogEntry {
     pub id: i64,
@@ -270,5 +282,18 @@ pub enum WireMessage {
         build_id: String,
         update_state: String, // "idle" | "succeeded" | "failed"
         error_code: Option<String>,
+    },
+    // --- v1.6.0 extensions (appended strictly at end for v1.4/v1.5 wire compatibility) ---
+    NetworkConfigGet,
+    NetworkConfigReport(ClientNetworkConfig),
+    NetworkConfigApply {
+        config: ClientNetworkConfig,
+        dns_only: bool,
+        rollback_timeout_secs: u16,
+    },
+    NetworkConfigResult {
+        ok: bool,
+        message: String,
+        active_config: ClientNetworkConfig,
     },
 }

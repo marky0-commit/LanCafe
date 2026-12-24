@@ -528,7 +528,11 @@ fn promo_codes_christmas2026_rules_early_logout_zreading_and_maint_reconnect() {
 
     let _ = server.stop_session(&tid, StopReason::MemberLogout).unwrap();
     let alice_after = db.list_users(Some("member")).unwrap().into_iter().find(|u| u.id == alice).unwrap();
-    assert_eq!(alice_after.balance_centavos, 2000);
+    assert!(
+        alice_after.balance_centavos >= 1900 && alice_after.balance_centavos <= 2000,
+        "Expected Alice's wallet to retain ~PHP 20 (allowing 0-1s elapsed tick), got {} centavos",
+        alice_after.balance_centavos
+    );
 
     client.send(net::protocol::WireMessage::RedeemCodeRequest {
         code: "OPENEVENT".into(),
@@ -759,5 +763,149 @@ fn sqlite_opens_cleanly_after_two_step_icacls_heal_from_empty_dacl() {
         drop(db2);
     }
 
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn rate_synced_prepaid_time_share_and_remote_network_config_loopback() {
+    let scratch = test_scratch_dir("v160_share_net");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli1_paths = DataPaths::from_root(scratch.join("cli1").join("data"));
+    let cli2_paths = DataPaths::from_root(scratch.join("cli2").join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli1_paths.ensure_dirs().unwrap();
+    cli2_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let shift_id = db.open_shift(None, "admin", 50_000).unwrap();
+    let server = LanServer::start(db.clone(), srv_paths, "127.0.0.1", 0, 0, "CafeV160".into()).unwrap();
+
+    let c1 = LanClient::start_with_hw_salt(
+        AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        },
+        cli1_paths,
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("v160-pc01".into()),
+    )
+    .unwrap();
+    let c2 = LanClient::start_with_hw_salt(
+        AppConfig {
+            role: AppRole::Client,
+            station_name: "PC-02".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        },
+        cli2_paths,
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("v160-pc02".into()),
+    )
+    .unwrap();
+
+    let mut both_up = false;
+    for _ in 0..80 {
+        let snaps = server.list_stations_snapshot();
+        if snaps.len() == 2 && snaps.iter().all(|s| s.connected) {
+            both_up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(both_up, "Both clients must connect");
+
+    let snaps = server.list_stations_snapshot();
+    let pc1 = snaps.iter().find(|s| s.display_name == "PC-01").unwrap().id.clone();
+    let pc2 = snaps.iter().find(|s| s.display_name == "PC-02").unwrap().id.clone();
+
+    // 1. Rate-synced Prepaid Give Time: PC-01 has 17 min (1020s) left at PHP 1 = 6m (360s)
+    //    -> Max whole-peso share is PHP 2 (12m = 720s); PHP 3 MUST be rejected!
+    server.start_prepaid(&pc1, 300, 1020, Some(1), None, 360, "Guest").unwrap();
+    assert!(
+        server.share_prepaid_time(&pc1, &pc2, 3, false).is_err(),
+        "Sharing PHP 3 (18m) out of 17m remaining MUST fail"
+    );
+
+    // Give PHP 2 (12m = 720s) from PC-01 -> Idle PC-02 (keep leftover 5m = 300s on PC-01)
+    let (shared_s, left_s) = server.share_prepaid_time(&pc1, &pc2, 2, false).unwrap();
+    assert_eq!(shared_s, 720);
+    assert_eq!(left_s, 300);
+
+    let after = server.list_stations_snapshot();
+    let s1 = after.iter().find(|s| s.id == pc1).unwrap().session.as_ref().unwrap();
+    let s2 = after.iter().find(|s| s.id == pc2).unwrap().session.as_ref().unwrap();
+    assert_eq!(s1.remaining_seconds(), 300); // PC-01 kept leftover 5 min
+    assert_eq!(s2.remaining_seconds(), 720); // PC-02 received exact 12 min
+
+    // Give PHP 1 (6m = 360s) back from PC-02 -> Active Prepaid PC-01 with lock_source_after = true
+    let (shared_back, left_back) = server.share_prepaid_time(&pc2, &pc1, 1, true).unwrap();
+    assert_eq!(shared_back, 360);
+    assert_eq!(left_back, 0);
+    let after2 = server.list_stations_snapshot();
+    assert!(after2.iter().find(|s| s.id == pc2).unwrap().session.is_none());
+    assert_eq!(
+        after2.iter().find(|s| s.id == pc1).unwrap().session.as_ref().unwrap().remaining_seconds(),
+        660
+    );
+
+    // Shift Z-Reading MUST show ONLY the original PHP 3 (300 centavos) — zero phantom cash created!
+    let z = db.compute_z_reading(Some(shift_id)).unwrap();
+    assert_eq!(z.net_sales_centavos, 300);
+
+    // Open Time MUST be rejected for Give Time
+    server.start_open_time(&pc2, Some(1), 360, 1, "Guest").unwrap();
+    assert!(server.share_prepaid_time(&pc2, &pc1, 1, false).is_err());
+
+    // 2. Remote Client Network IP/DNS Request + Apply + Bulk DNS over encrypted TCP
+    server.request_network_config(&pc1);
+    let mut got_net = false;
+    for _ in 0..60 {
+        if server
+            .list_stations_snapshot()
+            .iter()
+            .find(|s| s.id == pc1)
+            .and_then(|s| s.net_config.as_ref())
+            .is_some()
+        {
+            got_net = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(got_net, "Client must report its active LAN network config");
+
+    let sent_dns = server
+        .bulk_apply_client_dns(&[pc1.clone(), pc2.clone()], false, "1.1.1.1", "8.8.8.8")
+        .unwrap();
+    assert_eq!(sent_dns, 2);
+    let mut dns_updated = false;
+    for _ in 0..60 {
+        if let Some(nc) = server
+            .list_stations_snapshot()
+            .iter()
+            .find(|s| s.id == pc1)
+            .and_then(|s| s.net_config.as_ref())
+        {
+            if !nc.dhcp_dns && nc.dns_primary == "1.1.1.1" && nc.dns_secondary == "8.8.8.8" {
+                dns_updated = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(dns_updated, "Client must acknowledge and update DNS config cleanly");
+
+    c1.stop();
+    c2.stop();
+    server.stop();
+    drop(c1);
+    drop(c2);
+    drop(server);
     let _ = std::fs::remove_dir_all(&scratch);
 }

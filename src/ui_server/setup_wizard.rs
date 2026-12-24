@@ -20,6 +20,7 @@ pub enum WizardOutcome {
     Running,
     LaunchServer(PathBuf),
     LaunchClient(PathBuf),
+    Rebooting,
     OpenUninstall(PathBuf),
 }
 
@@ -251,16 +252,29 @@ impl SetupWizardApp {
             return;
         }
 
-        // If Client install renamed the Windows Device Name in Live mode, show reboot notice step
+        // v1.6.0: Fresh Client setup / role switch to Client automatically restarts Windows
+        // instead of showing a "Launch Client Now" choice (so the kiosk lock screen doesn't take over mid-setup).
         if self.exec_mode.is_live() && self.selected_role == AppRole::Client {
             let current_host = detect_hostname();
             if let Some(sanitized) = sanitize_windows_hostname(&cfg.station_name) {
                 if !current_host.eq_ignore_ascii_case(&sanitized) {
                     self.rename_summary = Some((current_host, sanitized));
-                    self.step = 3;
-                    return;
                 }
             }
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("shutdown")
+                .args([
+                    "/r",
+                    "/t",
+                    "4",
+                    "/c",
+                    "LanCafe Client setup complete. Restarting Windows...",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            self.step = 3;
+            return;
         }
 
         let install_pb = PathBuf::from(&target_dir);
@@ -323,13 +337,23 @@ impl eframe::App for SetupWizardApp {
                                 self.status_msg = None;
                             }
                         } else if self.step == 2 {
+                            let finish_lbl = if self.selected_role == AppRole::Client {
+                                "Install & Restart PC"
+                            } else {
+                                "Install & Launch"
+                            };
+                            let finish_tip = if self.selected_role == AppRole::Client {
+                                "Extract LanCafeClient.exe, configure Firewall & LanCafeClientSvc, and restart Windows cleanly"
+                            } else {
+                                "Extract LanCafeServer.exe, configure Firewall & auto-start, and launch Server Console immediately"
+                            };
                             if ui
                                 .add_sized(
-                                    Vec2::new(172.0, 36.0),
-                                    egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
+                                    Vec2::new(184.0, 36.0),
+                                    egui::Button::new(RichText::new(finish_lbl).strong().color(egui::Color32::WHITE))
                                         .fill(p.accent),
                                 )
-                                .on_hover_text("Extract the dedicated LanCafe app binary, configure Firewall rules, auto-start/service, and launch immediately")
+                                .on_hover_text(finish_tip)
                                 .clicked()
                             {
                                 self.run_install();
@@ -337,27 +361,20 @@ impl eframe::App for SetupWizardApp {
                         } else {
                             if ui
                                 .add_sized(
-                                    Vec2::new(176.0, 36.0),
-                                    egui::Button::new(RichText::new("Reboot Windows Now").strong().color(egui::Color32::BLACK))
+                                    Vec2::new(192.0, 36.0),
+                                    egui::Button::new(RichText::new("Restart Windows Now").strong().color(egui::Color32::BLACK))
                                         .fill(p.open_time),
                                 )
-                                .on_hover_text("Restart this PC in 3 seconds so Windows displays the new Device Name")
+                                .on_hover_text("Restart Windows immediately to activate LanCafe Client cleanly")
                                 .clicked()
                             {
+                                use std::os::windows::process::CommandExt;
+                                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                                 let _ = std::process::Command::new("shutdown")
-                                    .args(["/r", "/t", "3"])
+                                    .args(["/r", "/t", "0"])
+                                    .creation_flags(CREATE_NO_WINDOW)
                                     .spawn();
-                                self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
-                            }
-                            if ui
-                                .add_sized(
-                                    Vec2::new(210.0, 36.0),
-                                    egui::Button::new("Launch Client Now (Reboot Later)"),
-                                )
-                                .on_hover_text("Start LanCafe Client immediately and reboot later")
-                                .clicked()
-                            {
-                                self.outcome = WizardOutcome::LaunchClient(PathBuf::from(self.install_dir.trim()));
+                                self.outcome = WizardOutcome::Rebooting;
                             }
                         }
                     });
@@ -730,7 +747,7 @@ impl eframe::App for SetupWizardApp {
                             });
                     }
                     _ => {
-                        ui.label(RichText::new("Installation Complete").size(18.0).strong().color(p.prepaid));
+                        ui.label(RichText::new("Client Installation Complete — Restarting Windows...").size(18.0).strong().color(p.prepaid));
                         ui.add_space(10.0);
                         egui::Frame::none()
                             .fill(p.bg_card)
@@ -740,6 +757,11 @@ impl eframe::App for SetupWizardApp {
                             .show(ui, |ui| {
                                 ui.label("LanCafe Client has been installed into:");
                                 ui.label(RichText::new(&self.install_dir).strong());
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Windows is restarting automatically in a few seconds so LanCafeClientSvc, firewall rules, and kiosk protection activate cleanly on boot.")
+                                        .color(p.text_muted),
+                                );
                                 if let Some((old_h, new_h)) = &self.rename_summary {
                                     ui.add_space(10.0);
                                     ui.label(
@@ -747,7 +769,6 @@ impl eframe::App for SetupWizardApp {
                                             .strong()
                                             .color(p.open_time),
                                     );
-                                    ui.label("Please reboot Windows so Settings -> About and LAN NetBIOS display the new computer name.");
                                 }
                             });
                     }

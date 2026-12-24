@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 
@@ -85,6 +85,14 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
    - Re-launching `LanCafe Server` while already running restores and focuses the existing `LanCafe Server Console` window; any fatal startup error displays a native Windows `MessageBoxW` error dialog and writes to `<InstallDir>\data\startup_error.log` (never exits silently).
 3. **Bundled `LanCafeClient.exe` Push Controls:**
    - Server **Settings → LAN Auto-Updater** displays **`Push LanCafeClient.exe (v1.5.1) to All Clients`** (pushing `<InstallDir>\updates\LanCafeClient.exe`, `0.97 MB`) alongside **`Select Custom LanCafeClient.exe...`**, plus per-station `[Push]` and `[Retry]` controls in the Table & Station Inspector.
+
+## v1.6.0 UI & UX Features
+
+- **Automatic Client Game & Office App Discovery (`src/service/app_discovery.rs`):** Client automatically scans Roblox, Steam (`libraryfolders.vdf` + `appmanifest_*.acf`), Riot Games (VALORANT / League of Legends), Epic Games manifests, Battle.net, Minecraft, Uninstall Registry games, Microsoft Office (Word, Excel, PowerPoint, Publisher, Access), LibreOffice, browsers, and tools asynchronously on boot + via a **`[Scan]`** button in the Client Hub (with a dedicated **`Office`** category tab alongside `All`, `Games`, `Browsers`, `Tools`). Server-managed apps override/pin first, and disabled Server entries hide matching auto-detected items.
+- **Double-Click Idle PC → Instant Open Time:** Double-clicking an `Idle` station card or table row immediately starts an **Open Time** session using the active tariff (ignored on active, paused, offline, or maintenance PCs).
+- **Multi-Select Bulk Time & Bulk DNS:** Toggle **`Multi`** (or `Ctrl+Click` cards/rows, or click **`Sel Idle`**) to select multiple PCs simultaneously and apply Quick Time (`+ Add` / `− Subtract`), custom duration, Open Time, or **`Bulk DNS`** in one click.
+- **Rate-Synced Partial Prepaid Time Share (`Give Time`):** Prepaid Guest modal allowing a PC (e.g., `17 min` left at `₱1 = 6 min`) to share whole-peso increments (`₱1 = 6m` or `₱2 = 12m`) to any connected Idle or Active Prepaid PC, keeping leftover minutes on the source PC by default (with optional `"Lock source PC after sharing"` checkbox).
+- **Remote Client Network Modal (`IP / DNS`):** Per-PC IPv4 & DNS editor (with Cloudflare/Google presets & 30s rollback warning) plus **`Bulk DNS`** modal for multi-selected PCs.
 
 ## Related Notes
 

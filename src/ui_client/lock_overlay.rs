@@ -4,11 +4,12 @@ use crate::config::{
     AppConfig, APP_VERSION,
 };
 use crate::net::client::{ClientSessionSnapshot, ClientUiEvent, LanClient};
-use crate::net::protocol::{ClientPolicyPayload, PowerAction, WireMessage};
+use crate::net::protocol::{AppCatalogEntry, ClientPolicyPayload, PowerAction, WireMessage};
 use crate::security::kbd_hook::{install_keyboard_hook, SharedHookState};
 use crate::security::os_detect::detect_windows_version;
 use crate::security::policies::{PolicyWorkItem, RestrictionConfig};
 use crate::security::{LockExecutionMode, SecurityJournal};
+use crate::service::app_discovery::{merge_server_and_detected_apps, scan_local_installed_apps};
 use crossbeam_channel::Sender;
 use crate::ui_client::client_hub::{ClientHubSnapshot, ClientHubWindow};
 use crate::ui_client::session_hud::{SessionHudState, SessionHudWindow};
@@ -81,6 +82,8 @@ struct OverlayShared {
     journal: SecurityJournal,
     hud: SessionHudWindow,
     hub: ClientHubWindow,
+    detected_apps: Arc<Mutex<Vec<AppCatalogEntry>>>,
+    detected_apps_dirty: Arc<AtomicBool>,
     open_hub_event: Option<isize>,
     auto_open_hub: bool,
     desktop_widget_mode: bool,
@@ -268,6 +271,18 @@ pub fn run_win32_client_loop(
             journal,
             hud,
             hub,
+            detected_apps: {
+                let list = Arc::new(Mutex::new(Vec::new()));
+                let list_bg = list.clone();
+                let _ = std::thread::Builder::new()
+                    .name("lancafe-app-scan".into())
+                    .spawn(move || {
+                        let found = scan_local_installed_apps(LockExecutionMode::Live);
+                        *list_bg.lock() = found;
+                    });
+                list
+            },
+            detected_apps_dirty: Arc::new(AtomicBool::new(false)),
             open_hub_event,
             auto_open_hub: true,
             desktop_widget_mode: false,
@@ -477,7 +492,9 @@ unsafe fn apply_maintenance_toggle(s: &mut OverlayShared, enabled: bool) {
 unsafe fn refresh_active_hud_and_hub(s: &OverlayShared) {
     let allow_guest_end = s.policy.as_ref().map(|p| p.allow_guest_self_end).unwrap_or(true);
     let time_only_mode = s.policy.as_ref().map(|p| p.timer_time_only_mode).unwrap_or(true);
-    let catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
+    let server_catalog = s.policy.as_ref().map(|p| p.app_catalog.clone()).unwrap_or_default();
+    let detected = s.detected_apps.lock().clone();
+    let catalog = merge_server_and_detected_apps(&server_catalog, &detected);
     let unread = s.hub.unread_chat_count();
     s.hud.update(SessionHudState {
         session: s.session.clone(),
@@ -513,6 +530,24 @@ unsafe fn poll_events(s: &mut OverlayShared) {
 
     if s.hook_state.hud_toggle_requested.swap(false, Ordering::Relaxed) {
         s.hud.toggle_user_hidden();
+    }
+
+    if s.detected_apps_dirty.swap(false, Ordering::Relaxed) {
+        if s.session.active && !s.session.paused && !s.in_maint.load(Ordering::Relaxed) {
+            refresh_active_hud_and_hub(s);
+        }
+    }
+
+    if s.hub.take_rescan_request() {
+        let list_bg = s.detected_apps.clone();
+        let dirty_bg = s.detected_apps_dirty.clone();
+        let _ = std::thread::Builder::new()
+            .name("lancafe-app-rescan".into())
+            .spawn(move || {
+                let found = scan_local_installed_apps(LockExecutionMode::Live);
+                *list_bg.lock() = found;
+                dirty_bg.store(true, Ordering::Relaxed);
+            });
     }
 
     // Handle safe `LanCafe Games.lnk --open-hub` IPC signal, tray click, or widget mode toggle

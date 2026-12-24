@@ -240,6 +240,7 @@ fn main() {
         Ok(WizardOutcome::LaunchClient(install_dir)) => {
             launch_installed_app(&install_dir, CLIENT_EXE_NAME, Some("--client-agent"), exec_mode);
         }
+        Ok(WizardOutcome::Rebooting) => {}
         Ok(WizardOutcome::OpenUninstall(install_dir)) => {
             let target_paths = DataPaths::from_root(install_dir.join("data"));
             let c = target_paths.load_config();

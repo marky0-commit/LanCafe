@@ -13,10 +13,11 @@ use crate::net::crypto::{
 };
 use crate::net::discovery::spawn_discovery_responder;
 use crate::net::protocol::{
-    ClientAuthProof, ClientHello, ClientPolicyPayload, ClientSessionReport, PowerAction,
-    ServerWelcome, StopReason, WireMessage,
+    ClientAuthProof, ClientHello, ClientNetworkConfig, ClientPolicyPayload, ClientSessionReport,
+    PowerAction, ServerWelcome, StopReason, WireMessage,
 };
 use crate::net::PROTO_VERSION;
+use crate::service::network_cfg::validate_network_config;
 use crate::service::power::send_wol_magic_packet;
 use crate::service::updater::{
     build_update_signing_transcript, sha256_hex, validate_pe_x64_binary, UPDATE_CHUNK_SIZE,
@@ -239,6 +240,7 @@ impl LanServer {
                     update_failed: false,
                     session: None,
                     idle_shutdown_sent: false,
+                    net_config: None,
                 },
             );
         }
@@ -783,6 +785,325 @@ impl LanServer {
         }
         st.log(format!("Transferred session from {from_name} → {to_name}"), false);
         Ok(())
+    }
+
+    /// Rate-Synced Partial Prepaid Time Share (Guest Prepaid only, v1.6.0):
+    /// Moves `share_pesos * rate_seconds_per_peso` seconds from `from_terminal_id` (Prepaid only)
+    /// to `to_terminal_id` (Idle OR active Prepaid).
+    /// Returns `(shared_seconds, source_remaining_seconds)`.
+    pub fn share_prepaid_time(
+        &self,
+        from_terminal_id: &str,
+        to_terminal_id: &str,
+        share_pesos: i64,
+        lock_source_after: bool,
+    ) -> AppResult<(i64, i64)> {
+        if from_terminal_id == to_terminal_id {
+            return Err(AppError::Billing("Source and target PC must be different".into()));
+        }
+        if share_pesos <= 0 {
+            return Err(AppError::Billing("Share amount must be at least ₱1".into()));
+        }
+
+        let (db, from_name, to_name, src_sess, dst_sess_opt) = {
+            let st = self.state.lock();
+            let src = st
+                .stations
+                .get(from_terminal_id)
+                .ok_or_else(|| AppError::Billing("Source station not found".into()))?;
+            let dst = st
+                .stations
+                .get(to_terminal_id)
+                .ok_or_else(|| AppError::Billing("Target station not found".into()))?;
+            let src_sess = src
+                .session
+                .clone()
+                .ok_or_else(|| AppError::Billing("Source station has no active session".into()))?;
+            if src_sess.mode != "prepaid" {
+                return Err(AppError::Billing(
+                    "Give Time is only available for Guest Prepaid sessions (not Open Time or Members)".into(),
+                ));
+            }
+            if let Some(ref ds) = dst.session {
+                if ds.mode != "prepaid" {
+                    return Err(AppError::Billing(
+                        "Target PC must be Idle or running a Guest Prepaid session".into(),
+                    ));
+                }
+            }
+            (
+                st.db.clone(),
+                src.display_name.clone(),
+                dst.display_name.clone(),
+                src_sess,
+                dst.session.clone(),
+            )
+        };
+
+        let rate_s = src_sess.rate_seconds_per_peso.max(1);
+        let src_rem = src_sess.remaining_seconds();
+        let max_pesos = src_rem / rate_s;
+        if max_pesos < 1 {
+            return Err(AppError::Billing(format!(
+                "{from_name} has less than 1 peso of time remaining ({}s < {rate_s}s)",
+                src_rem
+            )));
+        }
+        if share_pesos > max_pesos {
+            return Err(AppError::Billing(format!(
+                "Maximum rate-synced share from {from_name} is ₱{max_pesos} ({} min)",
+                (max_pesos * rate_s) / 60
+            )));
+        }
+
+        let share_secs = share_pesos * rate_s;
+        let new_src_alloc = (src_sess.allocated_seconds - share_secs).max(src_sess.elapsed_seconds);
+        let src_left_after = (new_src_alloc - src_sess.elapsed_seconds).max(0);
+        let should_lock_src = lock_source_after || src_left_after == 0;
+
+        // 1. Update Source PC DB & runtime (₱0 cash adjustment; cash already recorded on original purchase)
+        if should_lock_src {
+            db.set_session_state(
+                &src_sess.id,
+                "completed",
+                src_sess.elapsed_seconds,
+                src_sess.billed_centavos,
+            )?;
+        } else {
+            db.topup_session_prepaid(
+                &src_sess.id,
+                -share_secs,
+                0,
+                None,
+                &format!("Shared {}m (₱{share_pesos}) → {to_name}", share_secs / 60),
+            )?;
+        }
+
+        // 2. Credit Target PC (either extend existing Prepaid or start new ₱0 Prepaid session)
+        let new_dst_rec = if let Some(ref ds) = dst_sess_opt {
+            db.topup_session_prepaid(
+                &ds.id,
+                share_secs,
+                0,
+                None,
+                &format!("Received {}m (₱{share_pesos}) ← {from_name}", share_secs / 60),
+            )?;
+            None
+        } else {
+            let rec = db.create_session_with_ledger(
+                to_terminal_id,
+                None,
+                src_sess.tariff_id,
+                None,
+                "prepaid",
+                rate_s,
+                share_secs,
+                0,
+                &format!("Guest (from {from_name})"),
+                None,
+                None,
+                &format!("Shared {}m (₱{share_pesos}) from {from_name}", share_secs / 60),
+            )?;
+            Some(rec)
+        };
+
+        let _ = db.log_audit(
+            None,
+            Some(from_terminal_id),
+            "TIME_SHARED",
+            &serde_json::json!({
+                "from": from_name,
+                "to": to_name,
+                "share_pesos": share_pesos,
+                "share_seconds": share_secs,
+                "lock_source_after": should_lock_src,
+                "source_remaining_seconds": if should_lock_src { 0 } else { src_left_after },
+            })
+            .to_string(),
+        );
+
+        // 3. Apply live state & push wire updates to both Clients
+        let now_ms = now_utc_ms();
+        let mut st = self.state.lock();
+        if should_lock_src {
+            if let Some(src) = st.stations.get_mut(from_terminal_id) {
+                src.mark_idle_now();
+            }
+            st.send_to(
+                from_terminal_id,
+                WireMessage::SessionStop {
+                    session_id: src_sess.id.clone(),
+                    reason: StopReason::Transferred,
+                },
+            );
+        } else {
+            if let Some(src) = st.stations.get_mut(from_terminal_id) {
+                if let Some(s) = src.session.as_mut() {
+                    s.allocated_seconds = new_src_alloc;
+                }
+            }
+            st.send_to(
+                from_terminal_id,
+                WireMessage::SessionTimeAdjust {
+                    session_id: src_sess.id.clone(),
+                    new_allocated_seconds: new_src_alloc,
+                    new_elapsed_seconds: src_sess.elapsed_seconds,
+                    server_utc_ms: now_ms,
+                },
+            );
+        }
+
+        if let Some(rec) = new_dst_rec {
+            if let Some(dst) = st.stations.get_mut(to_terminal_id) {
+                dst.in_maintenance = false;
+                dst.idle_shutdown_sent = false;
+                dst.session = Some(ActiveSessionView {
+                    id: rec.id.clone(),
+                    mode: "prepaid".into(),
+                    user_id: None,
+                    tariff_id: src_sess.tariff_id,
+                    rate_seconds_per_peso: rate_s,
+                    min_open_pesos: src_sess.min_open_pesos,
+                    allocated_seconds: share_secs,
+                    elapsed_seconds: 0,
+                    billed_centavos: 0,
+                    display_label: rec.display_label.clone(),
+                    started_utc_ms: rec.started_utc_ms,
+                    paused: false,
+                    warned_5m: false,
+                    warned_1m: false,
+                    recovered_from_crash: false,
+                });
+            }
+            st.send_to(
+                to_terminal_id,
+                WireMessage::SessionStart {
+                    session_id: rec.id,
+                    mode: "prepaid".into(),
+                    display_user: rec.display_label,
+                    allocated_seconds: share_secs,
+                    rate_seconds_per_peso: rate_s,
+                    min_open_pesos: src_sess.min_open_pesos,
+                    server_utc_ms: now_ms,
+                },
+            );
+        } else if let Some(ds) = dst_sess_opt {
+            let new_dst_alloc = ds.allocated_seconds + share_secs;
+            let dst_elapsed = if let Some(dst) = st.stations.get_mut(to_terminal_id) {
+                if let Some(s) = dst.session.as_mut() {
+                    s.allocated_seconds = new_dst_alloc;
+                    s.elapsed_seconds
+                } else {
+                    ds.elapsed_seconds
+                }
+            } else {
+                ds.elapsed_seconds
+            };
+            st.send_to(
+                to_terminal_id,
+                WireMessage::SessionTimeAdjust {
+                    session_id: ds.id,
+                    new_allocated_seconds: new_dst_alloc,
+                    new_elapsed_seconds: dst_elapsed,
+                    server_utc_ms: now_ms,
+                },
+            );
+        }
+
+        let final_src_rem = if should_lock_src { 0 } else { src_left_after };
+        st.log(
+            format!(
+                "Shared ₱{share_pesos} ({}m): {from_name} → {to_name} ({from_name} left: {}m)",
+                share_secs / 60,
+                final_src_rem / 60
+            ),
+            false,
+        );
+        Ok((share_secs, final_src_rem))
+    }
+
+    pub fn request_network_config(&self, terminal_id: &str) {
+        let st = self.state.lock();
+        st.send_to(terminal_id, WireMessage::NetworkConfigGet);
+    }
+
+    pub fn apply_client_network_config(
+        &self,
+        terminal_id: &str,
+        config: ClientNetworkConfig,
+        dns_only: bool,
+        rollback_timeout_secs: u16,
+    ) -> AppResult<()> {
+        validate_network_config(&config)?;
+        let mut st = self.state.lock();
+        let name = st
+            .stations
+            .get(terminal_id)
+            .map(|r| r.display_name.clone())
+            .ok_or_else(|| AppError::Net("Station not found".into()))?;
+        st.send_to(
+            terminal_id,
+            WireMessage::NetworkConfigApply {
+                config,
+                dns_only,
+                rollback_timeout_secs,
+            },
+        );
+        st.log(
+            format!(
+                "{name}: Sent remote {} configuration (30s rollback safety)",
+                if dns_only { "DNS" } else { "IPv4/DNS" }
+            ),
+            false,
+        );
+        Ok(())
+    }
+
+    pub fn bulk_apply_client_dns(
+        &self,
+        terminal_ids: &[String],
+        dhcp_dns: bool,
+        dns_primary: &str,
+        dns_secondary: &str,
+    ) -> AppResult<usize> {
+        let cfg = ClientNetworkConfig {
+            adapter_name: String::new(),
+            dhcp_ip: true,
+            ip_address: String::new(),
+            subnet_mask: String::new(),
+            gateway: String::new(),
+            dhcp_dns,
+            dns_primary: dns_primary.trim().to_string(),
+            dns_secondary: dns_secondary.trim().to_string(),
+        };
+        validate_network_config(&cfg)?;
+        let mut st = self.state.lock();
+        let mut sent = 0usize;
+        for tid in terminal_ids {
+            if st.stations.get(tid).map(|r| r.connected).unwrap_or(false) {
+                st.send_to(
+                    tid,
+                    WireMessage::NetworkConfigApply {
+                        config: cfg.clone(),
+                        dns_only: true,
+                        rollback_timeout_secs: 0,
+                    },
+                );
+                sent += 1;
+            }
+        }
+        st.log(
+            format!(
+                "Bulk DNS pushed to {sent} connected station(s) ({})",
+                if dhcp_dns {
+                    "DHCP".to_string()
+                } else {
+                    format!("{} / {}", cfg.dns_primary, cfg.dns_secondary)
+                }
+            ),
+            false,
+        );
+        Ok(sent)
     }
 
     pub fn stop_session(&self, terminal_id: &str, reason: StopReason) -> AppResult<Option<PendingCheckout>> {
@@ -1370,6 +1691,7 @@ fn handle_client_connection(
                 update_failed: false,
                 session: None,
                 idle_shutdown_sent: false,
+                net_config: None,
             });
             entry.display_name = term_rec.display_name.clone();
             entry.mac_address = term_rec.mac_address.clone();
@@ -1787,6 +2109,24 @@ fn process_client_message(
                         }
                     }
                 }
+            }
+        }
+        WireMessage::NetworkConfigReport(net_cfg) => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                rt.net_config = Some(net_cfg);
+            }
+        }
+        WireMessage::NetworkConfigResult {
+            ok,
+            message,
+            active_config,
+        } => {
+            let mut st = state.lock();
+            if let Some(rt) = st.stations.get_mut(tid) {
+                let name = rt.display_name.clone();
+                rt.net_config = Some(active_config);
+                st.log(format!("{name}: Network config — {message}"), !ok);
             }
         }
         WireMessage::ScreenFrame {

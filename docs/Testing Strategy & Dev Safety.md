@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 
@@ -76,6 +76,10 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
 - **Zero-GUI Client Binary Build Gate:** Verifies `cargo build --release --offline --no-default-features --bin LanCafeClient` succeeds with zero `eframe`/`egui`/`wgpu`/SQLite crates, plus `--version` & `--self-test` on `LanCafeClient.exe`, `LanCafeServer.exe`, and `LanCafe-Setup.exe` under `LANCAFE_DEV_SAFE=1` + `RunAsInvoker`.
 - **Server Single-Instance & Startup Error Log:** Verifies `Global\LanCafeServerInstance` dedup and `startup_error.log` writer safely inside `.build_tmp`.
 - **v1.5.1 Empty-DACL SQLite Heal Regression Test (`sqlite_opens_cleanly_after_two_step_icacls_heal_from_empty_dacl`):** Reproduces the exact `icacls /inheritance:r ...:(OI)(CI)F /T` empty-DACL corruption on a real SQLite DB in `.build_tmp`, confirms `Database::open` fails, runs the 2-step folder-only + `/reset /T` heal, and proves `Database::open` recovers 100% of existing rows cleanly.
+- **v1.6.0 Unit & Loopback Tests:**
+  - `steam_vdf_and_manifest_parsing_and_catalog_merge`: verifies Steam VDF/ACF parsing, redistributable filtering, and Server-override / hide-on-disabled merge rules.
+  - `netsh_parser_and_ipv4_dns_validation_work_safely`: verifies `netsh` IPv4/DNS parser, shell-metacharacter rejection, IPv4 validation, and `SimulatedHeadless` no-op safety.
+  - `rate_synced_prepaid_time_share_and_remote_network_config_loopback`: verifies `17m → max ₱2 (12m)` whole-peso floor enforcement, Idle & Active Prepaid targets, `lock_source_after`, exact Z-Reading cash preservation, Open Time rejection, and encrypted loopback `NetworkConfigGet` + `bulk_apply_client_dns`.
 
 ## Related Notes
 

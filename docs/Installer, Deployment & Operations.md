@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 
@@ -125,6 +125,11 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
   - Fixed a Windows `icacls` quirk where passing `/inheritance:r` + directory-only `(OI)(CI)` + `/T` left existing files (`lancafe.db`, `config.json`) with an empty DACL (`unable to open database file`).
   - Replaced with a proper 3-step hidden sequence: `takeown /F <data> /A /R /D Y` → `icacls <data> /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /Q` (folder only, no `/T`) → `icacls <data>\* /reset /T /C /Q` (cleanly propagates `(I)(F)` to every child file).
   - Runs automatically in `detect_existing_installation`, before/after `perform_windows_install`, and as a retry fallback in `LanCafeServer.exe` startup so any VM previously hit by `v1.4.1`/`v1.5.0` self-heals on first launch or upgrade.
+
+## v1.6.0 Operations Upgrades
+
+- **Client Install Auto-Restart (Removed `"Launch Client Now"`):** Completing a fresh Client install or role-switch to Client in `LanCafe-Setup.exe` schedules an automatic Windows restart (`shutdown /r /t 4`, hidden `CREATE_NO_WINDOW`) with an immediate `[Restart Windows Now]` button instead of launching the lock overlay over Setup. Update/Repair restarts `LanCafeClientSvc` without forcing a reboot.
+- **Remote Client IPv4 & DNS Configuration (`src/service/network_cfg.rs`):** Server can remotely view and edit a Client PC's LAN IPv4 (DHCP or Static IP / Subnet Mask / Gateway) and DNS servers (DHCP or Primary/Secondary DNS, plus Bulk DNS for multi-selected PCs) via hidden `netsh interface ipv4`, with an automatic **30-second safety rollback** if a bad static IP breaks Server connectivity.
 
 ## Related Notes
 

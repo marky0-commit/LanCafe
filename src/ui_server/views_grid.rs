@@ -201,7 +201,79 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
                 draw_toolbar_divider(ui, p.border);
 
-                // Group 2: Bulk Idle Power Action
+                // Group 2: Multi-Select & Bulk Power Actions
+                let ms_active = app.multi_select_mode;
+                let ms_btn = egui::Button::new(
+                    RichText::new(if app.selected_terminal_ids.len() > 1 {
+                        format!("Multi ({})", app.selected_terminal_ids.len())
+                    } else {
+                        "Multi".into()
+                    })
+                    .strong()
+                    .color(if ms_active || app.selected_terminal_ids.len() > 1 {
+                        Color32::WHITE
+                    } else {
+                        p.text_primary
+                    }),
+                )
+                .fill(if ms_active || app.selected_terminal_ids.len() > 1 {
+                    p.accent
+                } else {
+                    p.bg_card
+                })
+                .min_size(Vec2::new(0.0, TOOLBAR_H));
+                if ui
+                    .add(ms_btn)
+                    .on_hover_text("Toggle Multi-Select mode (or hold Ctrl+Click on PC cards/rows) to add time or set DNS on multiple PCs at once")
+                    .clicked()
+                {
+                    app.multi_select_mode = !app.multi_select_mode;
+                    if !app.multi_select_mode && app.selected_terminal_ids.len() > 1 {
+                        let keep = app.selected_terminal_id.clone();
+                        app.selected_terminal_ids.clear();
+                        if let Some(k) = keep {
+                            app.selected_terminal_ids.insert(k);
+                        }
+                    }
+                }
+                if ui
+                    .add(egui::Button::new("Sel Idle").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                    .on_hover_text("Select all connected Idle PCs for bulk time add or bulk Open Time")
+                    .clicked()
+                {
+                    app.selected_terminal_ids.clear();
+                    for s in app.server.list_stations_snapshot() {
+                        if s.state() == StationState::Idle {
+                            app.selected_terminal_ids.insert(s.id.clone());
+                            if app.selected_terminal_id.is_none() {
+                                app.selected_terminal_id = Some(s.id);
+                            }
+                        }
+                    }
+                    if app.selected_terminal_ids.len() > 1 {
+                        app.multi_select_mode = true;
+                    }
+                }
+                if app.selected_terminal_ids.len() > 1 {
+                    if ui
+                        .add(egui::Button::new("Clear").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Clear multi-PC selection")
+                        .clicked()
+                    {
+                        app.selected_terminal_ids.clear();
+                        app.multi_select_mode = false;
+                        if let Some(sel) = app.selected_terminal_id.clone() {
+                            app.selected_terminal_ids.insert(sel);
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Bulk DNS").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Apply DNS servers (DHCP or Custom) to all selected connected PCs")
+                        .clicked()
+                    {
+                        app.show_bulk_dns_modal = true;
+                    }
+                }
                 if ui
                     .add(egui::Button::new("Shutdown All Idle").min_size(Vec2::new(0.0, TOOLBAR_H)))
                     .on_hover_text("Shut down every currently idle PC (active customers are never interrupted)")
@@ -346,13 +418,27 @@ fn render_table_view(
                         for st in stations {
                             let sstate = st.state();
                             let sc = p.status_color(sstate);
-                            let sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
-                            if ui
-                                .selectable_label(sel, &st.display_name)
-                                .on_hover_text("Click to select station in the left control panel")
-                                .clicked()
+                            let sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str())
+                                || app.selected_terminal_ids.contains(&st.id);
+                            let lbl = if app.selected_terminal_ids.contains(&st.id)
+                                && app.selected_terminal_ids.len() > 1
                             {
-                                app.selected_terminal_id = Some(st.id.clone());
+                                format!("✓ {}", st.display_name)
+                            } else {
+                                st.display_name.clone()
+                            };
+                            let row_resp = ui
+                                .selectable_label(sel, lbl)
+                                .on_hover_text(if sstate == StationState::Idle {
+                                    "Click to select • Ctrl+Click to multi-select • Double-click Idle PC to start Open Time immediately"
+                                } else {
+                                    "Click to select • Ctrl+Click to multi-select"
+                                });
+                            if row_resp.double_clicked() && sstate == StationState::Idle {
+                                quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+                            } else if row_resp.clicked() {
+                                let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                handle_station_select_click(app, &st.id, ctrl);
                             }
                             ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
                             if let Some(ref upd) = st.update_status {
@@ -458,7 +544,8 @@ fn render_cards_view(
             for (idx, st) in stations.iter().enumerate() {
                 let sstate = st.state();
                 let sc = p.status_color(sstate);
-                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+                let is_multi_sel = app.selected_terminal_ids.contains(&st.id);
+                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str()) || is_multi_sel;
 
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
                 let live_rect = egui::Rect::from_min_size(
@@ -555,12 +642,21 @@ fn render_cards_view(
                 }
 
                 let name_max_chars = ((name_right - (rect.min.x + 12.0)) / 8.0).floor().max(6.0) as usize;
+                let title_disp = if is_multi_sel && app.selected_terminal_ids.len() > 1 {
+                    format!("✓ {}", st.display_name)
+                } else {
+                    st.display_name.clone()
+                };
                 painter.text(
                     egui::pos2(rect.min.x + 12.0, rect.min.y + 14.0),
                     egui::Align2::LEFT_TOP,
-                    truncate_chars(&st.display_name, name_max_chars),
+                    truncate_chars(&title_disp, name_max_chars),
                     egui::FontId::proportional(14.5),
-                    p.text_primary,
+                    if is_multi_sel && app.selected_terminal_ids.len() > 1 {
+                        p.accent
+                    } else {
+                        p.text_primary
+                    },
                 );
 
                 // Prominent centered timer / status readout
@@ -675,8 +771,13 @@ fn render_cards_view(
                     app.selected_terminal_id = Some(st.id.clone());
                     app.focus_live_station_id = Some(st.id.clone());
                 } else {
+                    let hint = if sstate == StationState::Idle {
+                        "Click to select • Ctrl+Click multi-select • Double-click to start Open Time • Right-click menu"
+                    } else {
+                        "Click to select • Ctrl+Click multi-select • Right-click for quick actions"
+                    };
                     let tip = format!(
-                        "{} ({}) — {} | IP: {} | RAM: {} MB\nClick to select • Right-click for quick actions",
+                        "{} ({}) — {} | IP: {} | RAM: {} MB\n{hint}",
                         st.display_name,
                         os_tier_label(st.os_build),
                         sstate.label(),
@@ -684,12 +785,19 @@ fn render_cards_view(
                         st.ram_mb
                     );
                     let resp = resp.on_hover_text(tip);
-                    if resp.clicked() {
-                        app.selected_terminal_id = Some(st.id.clone());
+                    if resp.double_clicked() && sstate == StationState::Idle {
+                        quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+                    } else if resp.clicked() {
+                        let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                        handle_station_select_click(app, &st.id, ctrl);
                     }
                     resp.context_menu(|ui| {
                         if ui.button("Select Station").clicked() {
-                            app.selected_terminal_id = Some(st.id.clone());
+                            handle_station_select_click(app, &st.id, false);
+                            ui.close_menu();
+                        }
+                        if sstate == StationState::Idle && ui.button("Start Open Time Now").clicked() {
+                            quick_start_open_time_for_idle(app, &st.id, &st.display_name);
                             ui.close_menu();
                         }
                         if st.connected && ui.button("Live Screen View").clicked() {
@@ -697,9 +805,17 @@ fn render_cards_view(
                             app.focus_live_station_id = Some(st.id.clone());
                             ui.close_menu();
                         }
-                        if st.session.is_some() {
+                        if let Some(ref sess) = st.session {
                             if ui.button("Pause / Resume").clicked() {
                                 let _ = app.server.toggle_pause(&st.id);
+                                ui.close_menu();
+                            }
+                            if sess.mode == "prepaid" && ui.button("Give Time (Rate-Synced)...").clicked() {
+                                app.share_source_id = Some(st.id.clone());
+                                app.share_target_id = None;
+                                app.share_pesos = 1;
+                                app.share_lock_source = false;
+                                app.show_share_time_modal = true;
                                 ui.close_menu();
                             }
                             if ui.button("Transfer PC...").clicked() {
@@ -707,6 +823,13 @@ fn render_cards_view(
                                 app.show_transfer_modal = true;
                                 ui.close_menu();
                             }
+                        }
+                        if st.connected && ui.button("Network IP / DNS Settings...").clicked() {
+                            app.net_cfg_terminal_id = Some(st.id.clone());
+                            app.net_cfg_loaded_from_client = false;
+                            app.server.request_network_config(&st.id);
+                            app.show_net_cfg_modal = true;
+                            ui.close_menu();
                         }
                         if ui.button(if st.in_maintenance { "Re-Lock PC" } else { "Maintenance Unlock" }).clicked() {
                             app.server.set_maintenance(&st.id, !st.in_maintenance);
@@ -746,6 +869,52 @@ fn render_cards_view(
     });
 }
 
+fn handle_station_select_click(app: &mut ServerConsoleApp, tid: &str, ctrl_held: bool) {
+    if ctrl_held || app.multi_select_mode {
+        if app.selected_terminal_ids.contains(tid) {
+            app.selected_terminal_ids.remove(tid);
+            if app.selected_terminal_id.as_deref() == Some(tid) {
+                app.selected_terminal_id = app.selected_terminal_ids.iter().next().cloned();
+            }
+        } else {
+            // Preserve previously focused single station when starting Ctrl+Click multi-select
+            if let Some(prev) = app.selected_terminal_id.clone() {
+                app.selected_terminal_ids.insert(prev);
+            }
+            app.selected_terminal_ids.insert(tid.to_string());
+            app.selected_terminal_id = Some(tid.to_string());
+        }
+    } else {
+        app.selected_terminal_ids.clear();
+        app.selected_terminal_ids.insert(tid.to_string());
+        app.selected_terminal_id = Some(tid.to_string());
+    }
+}
+
+fn quick_start_open_time_for_idle(app: &mut ServerConsoleApp, tid: &str, name: &str) {
+    let tariffs = app.server.state.lock().db.list_tariffs().unwrap_or_default();
+    let active_tariff = tariffs
+        .iter()
+        .find(|t| Some(t.id) == app.selected_tariff_id)
+        .or_else(|| tariffs.first())
+        .cloned();
+    let rate_s = active_tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+    let min_open = active_tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
+    match app.server.start_open_time(
+        tid,
+        active_tariff.as_ref().map(|t| t.id),
+        rate_s,
+        min_open,
+        "Guest",
+    ) {
+        Ok(_) => {
+            app.selected_terminal_id = Some(tid.to_string());
+            app.toast_info = Some(format!("{name}: Open Time started (double-click)."));
+        }
+        Err(e) => app.toast_error = Some(e.to_string()),
+    }
+}
+
 fn render_live_screens_view(
     app: &mut ServerConsoleApp,
     ui: &mut Ui,
@@ -766,7 +935,8 @@ fn render_live_screens_view(
             for (idx, st) in stations.iter().enumerate() {
                 let sstate = st.state();
                 let sc = p.status_color(sstate);
-                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+                let is_multi_sel = app.selected_terminal_ids.contains(&st.id);
+                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str()) || is_multi_sel;
 
                 let frame_resp = egui::Frame::none()
                     .fill(p.bg_card)

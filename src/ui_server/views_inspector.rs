@@ -33,6 +33,30 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let min_open = active_tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(1);
 
     let stations = app.server.list_stations_snapshot();
+
+    // Multi-Select Bulk Control Mode (when 2+ PCs are selected!)
+    if app.selected_terminal_ids.len() > 1 {
+        let multi_stations: Vec<_> = stations
+            .iter()
+            .filter(|s| app.selected_terminal_ids.contains(&s.id))
+            .cloned()
+            .collect();
+        if multi_stations.len() > 1 {
+            render_multi_select_inspector(
+                app,
+                ui,
+                inner_w,
+                col_w,
+                &multi_stations,
+                &tariffs,
+                active_tariff.as_ref(),
+                rate_s,
+                min_open,
+            );
+            return;
+        }
+    }
+
     let selected = app
         .selected_terminal_id
         .as_ref()
@@ -204,19 +228,35 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
         ui.add_space(10.0);
         ui.add_enabled_ui(st.connected, |ui| {
-            let live_btn = egui::Button::new(RichText::new("Live Screen View").strong().size(12.5))
-                .stroke(Stroke::new(1.0_f32, if st.connected { p.accent } else { p.border }));
-            if ui
-                .add_sized(Vec2::new(inner_w, BTN_H), live_btn)
-                .on_hover_text(if st.connected {
-                    "Open sharp 1280×720 live view (4–5 FPS) for this Client PC"
-                } else {
-                    "Station must be connected to stream its screen"
-                })
-                .clicked()
-            {
-                app.focus_live_station_id = Some(st.id.clone());
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                let live_btn = egui::Button::new(RichText::new("Live Screen").strong().size(12.0))
+                    .stroke(Stroke::new(1.0_f32, if st.connected { p.accent } else { p.border }));
+                if ui
+                    .add_sized(Vec2::new(col_w, BTN_H), live_btn)
+                    .on_hover_text(if st.connected {
+                        "Open sharp 1280×720 live view (4–5 FPS) for this Client PC"
+                    } else {
+                        "Station must be connected to stream its screen"
+                    })
+                    .clicked()
+                {
+                    app.focus_live_station_id = Some(st.id.clone());
+                }
+
+                let net_btn = egui::Button::new(RichText::new("IP / DNS").strong().size(12.0))
+                    .stroke(Stroke::new(1.0_f32, p.border));
+                if ui
+                    .add_sized(Vec2::new(col_w, BTN_H), net_btn)
+                    .on_hover_text("Remotely view or change this Client PC's IPv4 (DHCP/Static) and DNS servers (with 30s safety rollback)")
+                    .clicked()
+                {
+                    app.net_cfg_terminal_id = Some(st.id.clone());
+                    app.net_cfg_loaded_from_client = false;
+                    app.server.request_network_config(&st.id);
+                    app.show_net_cfg_modal = true;
+                }
+            });
         });
     });
 
@@ -508,13 +548,42 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                     if ui
                         .add_sized(Vec2::new(col_w, BTN_H), egui::Button::new("⇄ Transfer").fill(p.bg_panel))
-                        .on_hover_text("Move this active session to another idle PC")
+                        .on_hover_text("Move this entire active session to another idle PC")
                         .clicked()
                     {
                         app.transfer_source_id = Some(st.id.clone());
                         app.show_transfer_modal = true;
                     }
                 });
+                if sess.mode == "prepaid" {
+                    ui.add_space(6.0);
+                    let max_p = sess.remaining_seconds() / sess.rate_seconds_per_peso.max(1);
+                    ui.add_enabled_ui(max_p >= 1, |ui| {
+                        if ui
+                            .add_sized(
+                                Vec2::new(inner_w, BTN_H),
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "⇄ Give Time (Rate-Synced • max ₱{max_p} / {}m)",
+                                        (max_p * sess.rate_seconds_per_peso) / 60
+                                    ))
+                                    .strong()
+                                    .size(12.0),
+                                )
+                                .fill(p.bg_panel)
+                                .stroke(Stroke::new(1.0_f32, p.accent.linear_multiply(0.75))),
+                            )
+                            .on_hover_text("Share whole-peso increments of this Prepaid Guest's remaining time to another Idle or Prepaid PC")
+                            .clicked()
+                        {
+                            app.share_source_id = Some(st.id.clone());
+                            app.share_target_id = None;
+                            app.share_pesos = 1;
+                            app.share_lock_source = false;
+                            app.show_share_time_modal = true;
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 let stop_lbl = if sess.mode == "open_time" { "Stop & Checkout" } else { "End Session" };
                 if ui
@@ -574,4 +643,300 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
             }
         });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_multi_select_inspector(
+    app: &mut ServerConsoleApp,
+    ui: &mut Ui,
+    inner_w: f32,
+    col_w: f32,
+    selected: &[crate::billing::session_sm::StationRuntime],
+    tariffs: &[crate::db::repo::TariffRecord],
+    active_tariff: Option<&crate::db::repo::TariffRecord>,
+    rate_s: i64,
+    min_open: i64,
+) {
+    let p = app.theme.palette();
+    let idle_count = selected.iter().filter(|s| s.state() == StationState::Idle).count();
+    let active_prepaid_count = selected
+        .iter()
+        .filter(|s| {
+            s.session
+                .as_ref()
+                .map(|x| x.mode == "prepaid" || x.mode == "member")
+                .unwrap_or(false)
+        })
+        .count();
+
+    section_card(p).show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.label(
+            RichText::new(format!("{} Stations Selected", selected.len()))
+                .size(16.0)
+                .strong()
+                .color(p.accent),
+        );
+        ui.add_space(4.0);
+        let names: String = selected
+            .iter()
+            .take(6)
+            .map(|s| s.display_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if selected.len() > 6 {
+            format!(" +{} more", selected.len() - 6)
+        } else {
+            String::new()
+        };
+        ui.label(RichText::new(format!("{names}{suffix}")).size(11.5).color(p.text_muted));
+        ui.label(
+            RichText::new(format!("{idle_count} Idle  •  {active_prepaid_count} Active Prepaid/Member"))
+                .size(11.5)
+                .color(p.prepaid),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            if ui
+                .add_sized(Vec2::new(col_w, BTN_H), egui::Button::new("Bulk DNS"))
+                .on_hover_text("Push DNS servers (DHCP or Primary/Secondary) to all selected connected PCs")
+                .clicked()
+            {
+                app.show_bulk_dns_modal = true;
+            }
+            if ui
+                .add_sized(Vec2::new(col_w, BTN_H), egui::Button::new("Clear Sel"))
+                .on_hover_text("Return to single-station selection")
+                .clicked()
+            {
+                app.selected_terminal_ids.clear();
+                app.multi_select_mode = false;
+                if let Some(first) = selected.first() {
+                    app.selected_terminal_id = Some(first.id.clone());
+                    app.selected_terminal_ids.insert(first.id.clone());
+                }
+            }
+        });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    // Tariff selector
+    section_card(p).show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.label(RichText::new("Tariff for Bulk Start").size(12.0).strong().color(p.text_muted));
+        ui.add_space(4.0);
+        let current_label = active_tariff
+            .map(|t| format!("{} ({})", t.name, format_rate_summary(t.seconds_per_peso)))
+            .unwrap_or_else(|| "Standard Rate".into());
+        egui::ComboBox::from_id_salt("multi_inspector_tariff")
+            .selected_text(current_label)
+            .width(inner_w)
+            .show_ui(ui, |ui| {
+                for t in tariffs {
+                    if ui
+                        .selectable_label(
+                            Some(t.id) == app.selected_tariff_id,
+                            format!("{} ({})", t.name, format_rate_summary(t.seconds_per_peso)),
+                        )
+                        .clicked()
+                    {
+                        app.selected_tariff_id = Some(t.id);
+                    }
+                }
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    // Bulk Quick Time (1-Click across ALL selected PCs!)
+    section_card(p).show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+
+        let add_color = p.prepaid;
+        let sub_color = p.offline;
+        ui.label(
+            RichText::new(format!("Bulk Quick Time ({} PCs)", selected.len()))
+                .size(12.0)
+                .strong()
+                .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            let add_btn = egui::Button::new(
+                RichText::new("+ Add")
+                    .strong()
+                    .color(if app.time_add_mode { Color32::BLACK } else { add_color }),
+            )
+            .fill(if app.time_add_mode { add_color } else { p.bg_panel })
+            .stroke(Stroke::new(1.0_f32, add_color));
+            if ui.add_sized(Vec2::new(col_w, BTN_H), add_btn).clicked() {
+                app.time_add_mode = true;
+            }
+            let sub_btn = egui::Button::new(
+                RichText::new("− Subtract")
+                    .strong()
+                    .color(if !app.time_add_mode { Color32::WHITE } else { sub_color }),
+            )
+            .fill(if !app.time_add_mode { sub_color } else { p.bg_panel })
+            .stroke(Stroke::new(1.0_f32, sub_color));
+            if ui.add_sized(Vec2::new(col_w, BTN_H), sub_btn).clicked() {
+                app.time_add_mode = false;
+            }
+        });
+
+        ui.add_space(8.0);
+        let accent = if app.time_add_mode { add_color } else { sub_color };
+        let sign = if app.time_add_mode { "+" } else { "−" };
+
+        let apply_bulk = |app: &mut ServerConsoleApp, secs: i64, centavos: i64| {
+            if secs <= 0 {
+                return;
+            }
+            let mut ok_count = 0usize;
+            let mut skipped = 0usize;
+            for st in selected {
+                if let Some(ref sess) = st.session {
+                    if sess.mode == "prepaid" || sess.mode == "member" {
+                        let signed_s = if app.time_add_mode { secs } else { -secs };
+                        let signed_c = if app.time_add_mode { centavos } else { -centavos };
+                        if app.server.adjust_session_time(&st.id, signed_s, signed_c).is_ok() {
+                            ok_count += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    } else {
+                        skipped += 1;
+                    }
+                } else if app.time_add_mode && st.state() == StationState::Idle {
+                    if app
+                        .server
+                        .start_prepaid(
+                            &st.id,
+                            centavos,
+                            secs,
+                            active_tariff.map(|t| t.id),
+                            None,
+                            rate_s,
+                            "Guest",
+                        )
+                        .is_ok()
+                    {
+                        ok_count += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                } else {
+                    skipped += 1;
+                }
+            }
+            app.toast_info = Some(if skipped > 0 {
+                format!("Bulk {sign}{}m applied to {ok_count} PC(s) ({skipped} skipped).", secs / 60)
+            } else {
+                format!("Bulk {sign}{}m applied to all {ok_count} PC(s).", secs / 60)
+            });
+        };
+
+        let presets: &[i64] = &[5, 10, 15, 20, 30, 50];
+        for row in presets.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                for pesos in row {
+                    let secs = prepaid_seconds_for_pesos(*pesos, rate_s);
+                    let mins = secs / 60;
+                    let text = format!("{sign}₱{pesos} / {mins}m");
+                    let btn = egui::Button::new(RichText::new(text).strong().size(12.0).color(p.text_primary))
+                        .fill(p.bg_panel)
+                        .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.8)));
+                    if ui
+                        .add_sized(Vec2::new(col_w, BTN_H), btn)
+                        .on_hover_text(format!("Apply {sign}{mins}m ({sign}₱{pesos}) to all selected Idle & Prepaid PCs"))
+                        .clicked()
+                    {
+                        apply_bulk(app, secs, pesos * 100);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            if ui
+                .add_sized(
+                    Vec2::new(col_w, BTN_H),
+                    egui::DragValue::new(&mut app.quick_minutes).range(1..=1440).suffix(" min"),
+                )
+                .changed()
+            {
+                app.quick_pesos = pesos_for_minutes(app.quick_minutes, rate_s);
+            }
+            if ui
+                .add_sized(
+                    Vec2::new(col_w, BTN_H),
+                    egui::DragValue::new(&mut app.quick_pesos).range(1..=5000).prefix("₱"),
+                )
+                .changed()
+            {
+                app.quick_minutes = (prepaid_seconds_for_pesos(app.quick_pesos, rate_s) / 60).max(1);
+            }
+        });
+        ui.add_space(6.0);
+        if ui
+            .add_sized(
+                Vec2::new(inner_w, BTN_H),
+                egui::Button::new(
+                    RichText::new(format!(
+                        "{sign} Apply {}m (₱{}) to {} PCs",
+                        app.quick_minutes,
+                        app.quick_pesos,
+                        selected.len()
+                    ))
+                    .strong()
+                    .color(if app.time_add_mode { Color32::BLACK } else { Color32::WHITE }),
+                )
+                .fill(accent),
+            )
+            .clicked()
+        {
+            apply_bulk(app, app.quick_minutes * 60, app.quick_pesos * 100);
+        }
+
+        if idle_count > 0 {
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    Vec2::new(inner_w, BTN_H),
+                    egui::Button::new(
+                        RichText::new(format!("Start Open Time on {idle_count} Idle PC(s)"))
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(p.open_time),
+                )
+                .on_hover_text("Start Open Time simultaneously on every selected Idle PC")
+                .clicked()
+            {
+                let mut started = 0usize;
+                for st in selected {
+                    if st.state() == StationState::Idle
+                        && app
+                            .server
+                            .start_open_time(&st.id, active_tariff.map(|t| t.id), rate_s, min_open, "Guest")
+                            .is_ok()
+                    {
+                        started += 1;
+                    }
+                }
+                app.toast_info = Some(format!("Started Open Time on {started} idle PC(s)."));
+            }
+        }
+    });
 }

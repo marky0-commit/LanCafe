@@ -1,6 +1,8 @@
+pub mod app_discovery;
 #[cfg(feature = "setup")]
 pub mod installer;
 pub mod launcher;
+pub mod network_cfg;
 #[cfg(feature = "setup")]
 pub mod payload;
 pub mod power;

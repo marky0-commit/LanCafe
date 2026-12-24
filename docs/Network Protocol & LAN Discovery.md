@@ -9,7 +9,7 @@ aliases:
   - Networking
   - LAN Discovery
   - Wire Protocol
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 
@@ -113,6 +113,10 @@ Planned `ClientPolicyPayload` additions:
 
 - Starting in `v1.5.0`, the Server pushes the dedicated sub-1 MB **`<InstallDir>\updates\LanCafeClient.exe`** (`0.97 MB`) instead of the monolithic `8 MB` binary — **~8× faster** over LAN.
 - `ClientUpdateReceiver` validates the canonical target filename (`LanCafeClient.exe` or legacy `lancafe.exe`, rejecting `..` traversal), PE `PE\0\0` + `x86_64` (`0x8664`) header, SHA-256 digest, and Server Ed25519 signature, staging `LanCafeClient.exe.new` and atomically rotating `LanCafeClient.exe.old*`.
+
+## v1.6.0 Protocol Additions (Remote Network Config)
+
+- **Remote Client Network Config (`NetworkConfigGet`, `NetworkConfigReport`, `NetworkConfigApply { config, dns_only, rollback_timeout_secs }`, `NetworkConfigResult`):** Appended at the end of `WireMessage` (`PROTO_VERSION = 2` preserved). Reports active LAN adapter name, IPv4 mode (DHCP/Static), IP, subnet mask, gateway, and DNS servers to Server, applies Server-requested IPv4/DNS changes via hidden `netsh interface ipv4`, and arms a 30-second automatic rollback timer in `lancafe-client-ticker` if a static IP change disconnects the Client from the Server.
 
 ## Related Notes
 

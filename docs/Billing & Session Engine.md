@@ -8,7 +8,7 @@ aliases:
   - Billing
   - Billing Engine
   - Tariffs
-status: phase-2-v1.5.1
+status: phase-2-v1.6.0
 updated: 2026-12-24
 ---
 
@@ -63,6 +63,14 @@ Extends single-use vouchers with reusable **Custom Promo / Event Codes** (e.g., 
   - When `members_only = 0` (public Guest event code), limit abuse by tracking `session_id` and `terminal_id` (`hardware_id`) within a 24-hour cooldown window.
 - **Z-Reading Cash Accounting:** Promotional giveaways record **`₱0` cash tendered** in Shift Z-Reading physical cash-in-drawer totals (tracked separately as promotional credits) so drawer counts stay exact.
 - **Atomic Redemption:** Validated and incremented inside a single SQLite transaction checking `is_active`, expiry, total cap, per-member cap, and Guest cooldown.
+
+## v1.6.0 Rate-Synced Partial Prepaid Time Share
+
+- **Prepaid Guest Only:** Strictly disabled for `open_time` and `member` sessions; targets any connected **Idle** or **Active Prepaid** PC.
+- **Whole-Peso Floor Formula:** Given remaining seconds $S_{\text{rem}}$ on the source PC and its active tariff rate $s_{\text{peso}}$ (e.g., `360s` = `6 min / ₱1`):
+  $$\text{MaxSharePesos} = \left\lfloor \frac{S_{\text{rem}}}{s_{\text{peso}}} \right\rfloor, \quad \text{ShareSeconds}(k) = k \times s_{\text{peso}} \quad (1 \le k \le \text{MaxSharePesos})$$
+  - Example: `PC-01` has **`17 min`** remaining at `₱1 = 6 min` → `MaxSharePesos = floor(17 / 6) = ₱2` → allowed share amounts are **`₱1 (6 min)`** or **`₱2 (12 min)`** (never odd fractional minutes).
+  - Source PC keeps its leftover minutes by default (or locks immediately if `"Lock source PC after sharing"` is checked). Zero new cash is created in `ledger_transactions` (preserving exact Shift Z-Reading totals) and `TIME_SHARED` is recorded in `audit_logs`.
 
 ## Related Notes
 

@@ -11,14 +11,15 @@ use crate::net::crypto::{
 };
 use crate::net::discovery::discover_server;
 use crate::net::protocol::{
-    ClientAuthProof, ClientHello, ClientPolicyPayload, ClientSessionReport, ServerWelcome,
-    StopReason, WireMessage,
+    ClientAuthProof, ClientHello, ClientNetworkConfig, ClientPolicyPayload, ClientSessionReport,
+    ServerWelcome, StopReason, WireMessage,
 };
 use crate::net::screen_capture::capture_screen_jpeg;
 use crate::net::PROTO_VERSION;
 use crate::security::cleanup::spawn_session_end_cleanup;
 use crate::security::os_detect::detect_windows_version;
 use crate::security::{LockExecutionMode, SecurityAction, SecurityJournal};
+use crate::service::network_cfg::{apply_lan_network_config, read_active_lan_network_config};
 use crate::service::updater::{
     consume_startup_update_result, save_pending_update_result, spawn_updated_client_and_exit,
     swap_staged_update_files, ClientUpdateReceiver,
@@ -231,6 +232,9 @@ impl LanClient {
         let stream_cfg = Arc::new(Mutex::new(ScreenStreamConfig::default()));
         // Pending queued update: (target_exe, expected_version, expected_build_id)
         let pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>> = Arc::new(Mutex::new(None));
+        // Pending 30s safety rollback for remote static IPv4 changes: (previous_config, armed_mono_ms, deadline_mono_ms)
+        let pending_net_rollback: Arc<Mutex<Option<(ClientNetworkConfig, u64, u64)>>> =
+            Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let in_maint = Arc::new(AtomicBool::new(false));
@@ -240,6 +244,8 @@ impl LanClient {
             let st_t = state.clone();
             let pol_t = policy.clone();
             let upd_t = pending_update_exe.clone();
+            let net_rb_t = pending_net_rollback.clone();
+            let conn_t = connected.clone();
             let clk_t = clock_sync.clone();
             let tx_t = tx_ui.clone();
             let stop_t = stop.clone();
@@ -268,6 +274,31 @@ impl LanClient {
                         while accum_ms >= 1000 {
                             accum_ms -= 1000;
                             save_counter += 1;
+
+                            // Check 30s remote IPv4 safety rollback (auto-reverts bad static IP if disconnected!)
+                            let rollback_to_apply = {
+                                let mut rb = net_rb_t.lock();
+                                if let Some((prev_cfg, armed_ms, deadline_ms)) = rb.as_ref() {
+                                    if conn_t.load(Ordering::Relaxed)
+                                        && now_mono.saturating_sub(*armed_ms) >= 3_000
+                                    {
+                                        // Connected stably after IP change -> commit new IP!
+                                        *rb = None;
+                                        None
+                                    } else if !conn_t.load(Ordering::Relaxed) && now_mono >= *deadline_ms {
+                                        let restore = prev_cfg.clone();
+                                        *rb = None;
+                                        Some(restore)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(prev_cfg) = rollback_to_apply {
+                                let _ = apply_lan_network_config(exec_mode, &prev_cfg, false);
+                            }
 
                             let mut expire_cleanup: Option<(bool, String)> = None;
                             let mut persist_snap: Option<PersistedClientSession> = None;
@@ -386,6 +417,7 @@ impl LanClient {
         let pol_c = policy.clone();
         let sc_c = stream_cfg.clone();
         let upd_c = pending_update_exe.clone();
+        let net_rb_c = pending_net_rollback.clone();
         let clk_c = clock_sync.clone();
         let stop_c = stop.clone();
         let conn_c = connected.clone();
@@ -410,6 +442,7 @@ impl LanClient {
                     pol_c,
                     sc_c,
                     upd_c,
+                    net_rb_c,
                     clk_c,
                     j_c,
                     stop_c,
@@ -457,6 +490,7 @@ fn client_loop(
     policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
     stream_cfg: Arc<Mutex<ScreenStreamConfig>>,
     pending_update_exe: Arc<Mutex<Option<(PathBuf, String, String)>>>,
+    pending_net_rollback: Arc<Mutex<Option<(ClientNetworkConfig, u64, u64)>>>,
     clock_sync: Arc<ServerClockSync>,
     journal: SecurityJournal,
     stop: Arc<AtomicBool>,
@@ -509,6 +543,7 @@ fn client_loop(
             &policy,
             &stream_cfg,
             &pending_update_exe,
+            &pending_net_rollback,
             &clock_sync,
             &journal,
             &stop,
@@ -550,6 +585,7 @@ fn connect_and_run(
     policy: &Arc<Mutex<Option<ClientPolicyPayload>>>,
     stream_cfg: &Arc<Mutex<ScreenStreamConfig>>,
     pending_update_exe: &Arc<Mutex<Option<(PathBuf, String, String)>>>,
+    pending_net_rollback: &Arc<Mutex<Option<(ClientNetworkConfig, u64, u64)>>>,
     clock_sync: &Arc<ServerClockSync>,
     journal: &SecurityJournal,
     stop: &Arc<AtomicBool>,
@@ -1078,6 +1114,51 @@ fn connect_and_run(
                         let _ = tx_ui.send(ClientUiEvent::MaintenanceChanged(true));
                     }
                     let _ = tx_ui.send(ClientUiEvent::AuthFeedback { ok, message });
+                }
+                WireMessage::NetworkConfigGet => {
+                    let net_cfg = read_active_lan_network_config(exec_mode);
+                    let _ = cipher.send_msg(&mut stream, &WireMessage::NetworkConfigReport(net_cfg));
+                }
+                WireMessage::NetworkConfigApply {
+                    config: req_cfg,
+                    dns_only,
+                    rollback_timeout_secs,
+                } => {
+                    let prev_cfg = read_active_lan_network_config(exec_mode);
+                    match apply_lan_network_config(exec_mode, &req_cfg, dns_only) {
+                        Ok(active_cfg) => {
+                            if !dns_only && rollback_timeout_secs > 0 && exec_mode.is_live() {
+                                let now_m = monotonic_ms();
+                                *pending_net_rollback.lock() = Some((
+                                    prev_cfg,
+                                    now_m,
+                                    now_m + (rollback_timeout_secs as u64) * 1000,
+                                ));
+                            }
+                            let _ = cipher.send_msg(
+                                &mut stream,
+                                &WireMessage::NetworkConfigResult {
+                                    ok: true,
+                                    message: if dns_only {
+                                        "DNS updated cleanly.".into()
+                                    } else {
+                                        "IPv4 & DNS updated cleanly.".into()
+                                    },
+                                    active_config: active_cfg,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let _ = cipher.send_msg(
+                                &mut stream,
+                                &WireMessage::NetworkConfigResult {
+                                    ok: false,
+                                    message: e.to_string(),
+                                    active_config: prev_cfg,
+                                },
+                            );
+                        }
+                    }
                 }
                 WireMessage::MaintenanceSet { enabled } => {
                     in_maint.store(enabled, Ordering::Relaxed);

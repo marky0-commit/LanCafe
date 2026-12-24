@@ -18,6 +18,8 @@ use crate::db::repo::GlobalPolicies;
 #[cfg(feature = "server")]
 use crate::db::Database;
 #[cfg(feature = "server")]
+use crate::net::protocol::ClientNetworkConfig;
+#[cfg(feature = "server")]
 use crate::net::server::{LanServer, PendingCheckout, StreamTargetSpec};
 #[cfg(feature = "setup")]
 use crate::security::LockExecutionMode;
@@ -30,7 +32,7 @@ use egui::Context;
 #[cfg(feature = "server")]
 use egui::{Align, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
 #[cfg(feature = "server")]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "server")]
 use std::time::Duration;
 
@@ -62,6 +64,8 @@ pub struct ServerConsoleApp {
     pub font_scale_pct: u32,
     pub active_tab: ServerTab,
     pub selected_terminal_id: Option<String>,
+    pub selected_terminal_ids: HashSet<String>,
+    pub multi_select_mode: bool,
     pub selected_tariff_id: Option<i64>,
     pub inspector_prepaid: bool,
     pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
@@ -79,6 +83,19 @@ pub struct ServerConsoleApp {
     pub tendered_pesos: i64,
     pub show_transfer_modal: bool,
     pub transfer_source_id: Option<String>,
+    pub show_share_time_modal: bool,
+    pub share_source_id: Option<String>,
+    pub share_target_id: Option<String>,
+    pub share_pesos: i64,
+    pub share_lock_source: bool,
+    pub show_net_cfg_modal: bool,
+    pub net_cfg_terminal_id: Option<String>,
+    pub net_cfg_draft: ClientNetworkConfig,
+    pub net_cfg_loaded_from_client: bool,
+    pub show_bulk_dns_modal: bool,
+    pub bulk_dns_dhcp: bool,
+    pub bulk_dns_primary: String,
+    pub bulk_dns_secondary: String,
     pub toast_info: Option<String>,
     pub toast_error: Option<String>,
     pub local_ip: String,
@@ -136,6 +153,8 @@ impl ServerConsoleApp {
             font_scale_pct: scale_pct,
             active_tab: ServerTab::Stations,
             selected_terminal_id: None,
+            selected_terminal_ids: HashSet::new(),
+            multi_select_mode: false,
             selected_tariff_id: def_tariff_id,
             inspector_prepaid: true,
             time_add_mode: true,
@@ -153,6 +172,19 @@ impl ServerConsoleApp {
             tendered_pesos: 0,
             show_transfer_modal: false,
             transfer_source_id: None,
+            show_share_time_modal: false,
+            share_source_id: None,
+            share_target_id: None,
+            share_pesos: 1,
+            share_lock_source: false,
+            show_net_cfg_modal: false,
+            net_cfg_terminal_id: None,
+            net_cfg_draft: ClientNetworkConfig::default(),
+            net_cfg_loaded_from_client: false,
+            show_bulk_dns_modal: false,
+            bulk_dns_dhcp: false,
+            bulk_dns_primary: "1.1.1.1".to_string(),
+            bulk_dns_secondary: "8.8.8.8".to_string(),
             toast_info: None,
             toast_error: None,
             local_ip: detect_local_ipv4(),
@@ -875,6 +907,7 @@ mod tests {
                     update_started_mono_ms: None,
                     update_failed: false,
                     idle_shutdown_sent: false,
+                    net_config: None,
                     session: Some(ActiveSessionView {
                         id: "sess-1".into(),
                         mode: "prepaid".into(),

@@ -2,6 +2,7 @@ use crate::billing::{
     member_accrued_deduction_centavos, open_time_billable_centavos,
 };
 use crate::config::now_utc_ms;
+use crate::net::protocol::ClientNetworkConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +129,7 @@ pub struct StationRuntime {
     pub update_failed: bool,
     pub session: Option<ActiveSessionView>,
     pub idle_shutdown_sent: bool,
+    pub net_config: Option<ClientNetworkConfig>,
 }
 
 impl StationRuntime {

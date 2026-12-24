@@ -569,7 +569,7 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let db = app.server.state.lock().db.clone();
     ui.heading("Client Allowed Apps & Game Launcher Catalog");
-    ui.label(RichText::new("Synced strictly inside the Client's [≡] Allowed Apps menu (zero Desktop shortcuts on Client PCs).").color(p.text_muted));
+    ui.label(RichText::new("Auto-detected games (Roblox, Steam, Riot, Epic) & Office apps appear in Client Hub automatically. Add custom apps or pin overrides below.").color(p.text_muted));
     ui.add_space(6.0);
 
     tab_card(p).show(ui, |ui| {
@@ -585,7 +585,7 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 .selected_text(&app.new_app_cat)
                 .width(96.0)
                 .show_ui(ui, |ui| {
-                    for c in ["Game", "Browser", "Tool"] {
+                    for c in ["Game", "Office", "Browser", "Tool"] {
                         ui.selectable_value(&mut app.new_app_cat, c.to_string(), c);
                     }
                 });
@@ -1232,6 +1232,391 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                 if ui.button("Close").on_hover_text("Cancel transfer").clicked() {
                     app.show_transfer_modal = false;
                 }
+            });
+    }
+
+    // Rate-Synced Partial Prepaid Time Share Modal (v1.6.0)
+    if app.show_share_time_modal {
+        let p = app.theme.palette();
+        let src_id = app.share_source_id.clone();
+        let all_stations = app.server.list_stations_snapshot();
+        let src_opt = src_id
+            .as_ref()
+            .and_then(|id| all_stations.iter().find(|s| &s.id == id))
+            .cloned();
+
+        egui::Window::new("Give Prepaid Time (Rate-Synced)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                let Some(src) = src_opt else {
+                    ui.label("Source station no longer found.");
+                    if ui.button("Close").clicked() {
+                        app.show_share_time_modal = false;
+                    }
+                    return;
+                };
+                let Some(sess) = src.session.as_ref().filter(|s| s.mode == "prepaid") else {
+                    ui.label("Give Time is only available for active Guest Prepaid sessions.");
+                    if ui.button("Close").clicked() {
+                        app.show_share_time_modal = false;
+                    }
+                    return;
+                };
+
+                let rate_s = sess.rate_seconds_per_peso.max(1);
+                let rem_s = sess.remaining_seconds();
+                let max_pesos = rem_s / rate_s;
+                let rate_mins = rate_s / 60;
+
+                ui.label(
+                    RichText::new(format!(
+                        "From: {}  •  Remaining: {}",
+                        src.display_name,
+                        format_duration_hms(rem_s)
+                    ))
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Rate: {}  •  Max whole-peso share: ₱{max_pesos} ({} min)",
+                        format_rate_summary(rate_s),
+                        (max_pesos * rate_s) / 60
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+
+                if max_pesos < 1 {
+                    ui.colored_label(
+                        p.offline,
+                        "Less than 1 whole peso of time remaining — cannot share fractional minutes.",
+                    );
+                } else {
+                    app.share_pesos = app.share_pesos.clamp(1, max_pesos);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Share Amount:");
+                        ui.add(
+                            egui::DragValue::new(&mut app.share_pesos)
+                                .range(1..=max_pesos)
+                                .prefix("₱"),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "= {} min  ({} left: {} min)",
+                                (app.share_pesos * rate_s) / 60,
+                                src.display_name,
+                                if app.share_lock_source {
+                                    0
+                                } else {
+                                    (rem_s - app.share_pesos * rate_s).max(0) / 60
+                                }
+                            ))
+                            .strong()
+                            .color(p.prepaid),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for k in [1i64, 2, 5, 10, max_pesos] {
+                            if k >= 1 && k <= max_pesos {
+                                let lbl = if k == max_pesos {
+                                    format!("Max ₱{k} ({}m)", k * rate_mins)
+                                } else {
+                                    format!("₱{k} ({}m)", k * rate_mins)
+                                };
+                                if ui.small_button(lbl).clicked() {
+                                    app.share_pesos = k;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut app.share_lock_source,
+                        format!("Lock {} after sharing (forfeit loose <₱1 minutes)", src.display_name),
+                    )
+                    .on_hover_text("Unchecked (default): source PC keeps any leftover loose minutes. Checked: source PC locks immediately.");
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Select Target PC (Idle or Active Prepaid):").strong());
+                    let targets: Vec<_> = all_stations
+                        .iter()
+                        .filter(|t| {
+                            t.id != src.id
+                                && t.connected
+                                && t.session
+                                    .as_ref()
+                                    .map(|x| x.mode == "prepaid")
+                                    .unwrap_or(true)
+                        })
+                        .collect();
+
+                    if targets.is_empty() {
+                        ui.colored_label(p.text_muted, "No connected Idle or Prepaid target PCs available.");
+                    } else {
+                        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for t in targets {
+                                let tag = if t.session.is_some() { "[Active Prepaid]" } else { "[Idle]" };
+                                let btn_lbl = format!(
+                                    "Give ₱{} ({}m) → {} {tag}",
+                                    app.share_pesos,
+                                    (app.share_pesos * rate_s) / 60,
+                                    t.display_name
+                                );
+                                if ui.button(btn_lbl).clicked() {
+                                    match app.server.share_prepaid_time(
+                                        &src.id,
+                                        &t.id,
+                                        app.share_pesos,
+                                        app.share_lock_source,
+                                    ) {
+                                        Ok((shared_s, left_s)) => {
+                                            app.toast_info = Some(format!(
+                                                "Gave {}m (₱{}) from {} → {} ({} left: {}m).",
+                                                shared_s / 60,
+                                                app.share_pesos,
+                                                src.display_name,
+                                                t.display_name,
+                                                src.display_name,
+                                                left_s / 60
+                                            ));
+                                            app.show_share_time_modal = false;
+                                        }
+                                        Err(e) => app.toast_error = Some(e.to_string()),
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    app.show_share_time_modal = false;
+                }
+            });
+    }
+
+    // Remote Client IPv4 & DNS Configuration Modal (v1.6.0)
+    if app.show_net_cfg_modal {
+        let p = app.theme.palette();
+        let tid_opt = app.net_cfg_terminal_id.clone();
+        let st_opt = tid_opt.as_ref().and_then(|id| {
+            app.server
+                .list_stations_snapshot()
+                .into_iter()
+                .find(|s| &s.id == id)
+        });
+        if let Some(ref st) = st_opt {
+            if !app.net_cfg_loaded_from_client {
+                if let Some(ref reported) = st.net_config {
+                    app.net_cfg_draft = reported.clone();
+                    app.net_cfg_loaded_from_client = true;
+                }
+            }
+        }
+
+        let title = st_opt
+            .as_ref()
+            .map(|s| format!("Network IP / DNS — {}", s.display_name))
+            .unwrap_or_else(|| "Network IP / DNS".into());
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                let Some(st) = st_opt else {
+                    ui.label("Station not found.");
+                    if ui.button("Close").clicked() {
+                        app.show_net_cfg_modal = false;
+                    }
+                    return;
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Adapter: {}  •  Current IP: {}",
+                            if app.net_cfg_draft.adapter_name.is_empty() {
+                                "Auto-detecting..."
+                            } else {
+                                &app.net_cfg_draft.adapter_name
+                            },
+                            st.last_ip
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    if ui.small_button("Refresh").clicked() {
+                        app.net_cfg_loaded_from_client = false;
+                        app.server.request_network_config(&st.id);
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.checkbox(&mut app.net_cfg_draft.dhcp_ip, "Obtain IPv4 address automatically (DHCP)");
+                ui.add_enabled_ui(!app.net_cfg_draft.dhcp_ip, |ui| {
+                    egui::Grid::new("net_ip_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Static IPv4:");
+                        ui.add(egui::TextEdit::singleline(&mut app.net_cfg_draft.ip_address).hint_text("192.168.1.21").desired_width(210.0));
+                        ui.end_row();
+                        ui.label("Subnet Mask:");
+                        ui.add(egui::TextEdit::singleline(&mut app.net_cfg_draft.subnet_mask).hint_text("255.255.255.0").desired_width(210.0));
+                        ui.end_row();
+                        ui.label("Default Gateway:");
+                        ui.add(egui::TextEdit::singleline(&mut app.net_cfg_draft.gateway).hint_text("192.168.1.1").desired_width(210.0));
+                        ui.end_row();
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.checkbox(&mut app.net_cfg_draft.dhcp_dns, "Obtain DNS servers automatically (DHCP)");
+                ui.add_enabled_ui(!app.net_cfg_draft.dhcp_dns, |ui| {
+                    egui::Grid::new("net_dns_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Primary DNS:");
+                        ui.add(egui::TextEdit::singleline(&mut app.net_cfg_draft.dns_primary).hint_text("1.1.1.1").desired_width(210.0));
+                        ui.end_row();
+                        ui.label("Secondary DNS:");
+                        ui.add(egui::TextEdit::singleline(&mut app.net_cfg_draft.dns_secondary).hint_text("8.8.8.8").desired_width(210.0));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Cloudflare (1.1.1.1 / 1.0.0.1)").clicked() {
+                            app.net_cfg_draft.dns_primary = "1.1.1.1".into();
+                            app.net_cfg_draft.dns_secondary = "1.0.0.1".into();
+                        }
+                        if ui.small_button("Google (8.8.8.8 / 8.8.4.4)").clicked() {
+                            app.net_cfg_draft.dns_primary = "8.8.8.8".into();
+                            app.net_cfg_draft.dns_secondary = "8.8.4.4".into();
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Safety Net: If a Static IP breaks Server connectivity, the Client automatically rolls back to its previous IP/DNS after 30 seconds.")
+                        .size(11.5)
+                        .color(p.open_time),
+                );
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Apply IP & DNS").strong().color(Color32::WHITE))
+                                .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        match app.server.apply_client_network_config(
+                            &st.id,
+                            app.net_cfg_draft.clone(),
+                            false,
+                            30,
+                        ) {
+                            Ok(_) => {
+                                app.toast_info = Some(format!(
+                                    "Sent IPv4/DNS update to {} (30s auto-rollback active).",
+                                    st.display_name
+                                ));
+                                app.show_net_cfg_modal = false;
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                    if ui.button("Apply DNS Only").clicked() {
+                        match app.server.apply_client_network_config(
+                            &st.id,
+                            app.net_cfg_draft.clone(),
+                            true,
+                            0,
+                        ) {
+                            Ok(_) => {
+                                app.toast_info = Some(format!("Sent DNS update to {}.", st.display_name));
+                                app.show_net_cfg_modal = false;
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.show_net_cfg_modal = false;
+                    }
+                });
+            });
+    }
+
+    // Bulk DNS Configuration Modal (Multi-Select, v1.6.0 — Static IP stays per-PC!)
+    if app.show_bulk_dns_modal {
+        let p = app.theme.palette();
+        let target_ids: Vec<String> = app.selected_terminal_ids.iter().cloned().collect();
+        egui::Window::new(format!("Bulk DNS Settings ({} PCs)", target_ids.len()))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(
+                    RichText::new("Updates DNS across all selected connected PCs without changing individual IPv4 addresses.")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(&mut app.bulk_dns_dhcp, "Use DHCP DNS (Automatic)");
+                ui.add_enabled_ui(!app.bulk_dns_dhcp, |ui| {
+                    egui::Grid::new("bulk_dns_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Primary DNS:");
+                        ui.add(egui::TextEdit::singleline(&mut app.bulk_dns_primary).desired_width(180.0));
+                        ui.end_row();
+                        ui.label("Secondary DNS:");
+                        ui.add(egui::TextEdit::singleline(&mut app.bulk_dns_secondary).desired_width(180.0));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Cloudflare (1.1.1.1 / 1.0.0.1)").clicked() {
+                            app.bulk_dns_primary = "1.1.1.1".into();
+                            app.bulk_dns_secondary = "1.0.0.1".into();
+                        }
+                        if ui.small_button("Google (8.8.8.8 / 8.8.4.4)").clicked() {
+                            app.bulk_dns_primary = "8.8.8.8".into();
+                            app.bulk_dns_secondary = "8.8.4.4".into();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Push DNS to Selected PCs").strong().color(Color32::WHITE))
+                                .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        match app.server.bulk_apply_client_dns(
+                            &target_ids,
+                            app.bulk_dns_dhcp,
+                            &app.bulk_dns_primary,
+                            &app.bulk_dns_secondary,
+                        ) {
+                            Ok(n) => {
+                                app.toast_info = Some(format!("Pushed DNS settings to {n} connected PC(s)."));
+                                app.show_bulk_dns_modal = false;
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        app.show_bulk_dns_modal = false;
+                    }
+                });
             });
     }
 }
