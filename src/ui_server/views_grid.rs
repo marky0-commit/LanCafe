@@ -371,12 +371,14 @@ fn render_table_view(
                                                 .lock()
                                                 .last_push_exe_path
                                                 .clone()
-                                                .or_else(|| std::env::current_exe().ok());
+                                                .or_else(crate::config::default_client_update_exe);
                                             if let Some(exe) = path_opt {
                                                 match app.server.push_update_binary(&exe, Some(st.id.clone())) {
                                                     Ok(_) => app.toast_info = Some(format!("Retrying update on {}...", st.display_name)),
                                                     Err(e) => app.toast_error = Some(e.to_string()),
                                                 }
+                                            } else {
+                                                app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
                                             }
                                         }
                                     });
@@ -388,9 +390,11 @@ fn render_table_view(
                                 if outdated {
                                     ui.horizontal(|ui| {
                                         ui.colored_label(p.open_time, format!("v{} • Update", st.client_version));
-                                        if ui.small_button("Push").on_hover_text("Push Server's binary to this Client").clicked() {
-                                            if let Ok(exe) = std::env::current_exe() {
+                                        if ui.small_button("Push").on_hover_text("Push bundled LanCafeClient.exe to this Client").clicked() {
+                                            if let Some(exe) = crate::config::default_client_update_exe() {
                                                 let _ = app.server.push_update_binary(&exe, Some(st.id.clone()));
+                                            } else {
+                                                app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
                                             }
                                         }
                                     });
@@ -709,11 +713,13 @@ fn render_cards_view(
                             ui.close_menu();
                         }
                         if st.connected && ui.button("Push Update to This PC").clicked() {
-                            if let Ok(exe) = std::env::current_exe() {
+                            if let Some(exe) = crate::config::default_client_update_exe() {
                                 match app.server.push_update_binary(&exe, Some(st.id.clone())) {
-                                    Ok(n) => app.toast_info = Some(format!("Sending update to {n} station(s).")),
+                                    Ok(n) => app.toast_info = Some(format!("Sending LanCafeClient.exe to {n} station(s).")),
                                     Err(e) => app.toast_error = Some(e.to_string()),
                                 }
+                            } else {
+                                app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
                             }
                             ui.close_menu();
                         }

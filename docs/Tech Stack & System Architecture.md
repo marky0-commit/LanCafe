@@ -8,7 +8,7 @@ tags:
 aliases:
   - Architecture
   - Tech Stack
-status: phase-2-v1.4.1
+status: phase-2-v1.5.0
 updated: 2026-12-24
 ---
 
@@ -16,7 +16,11 @@ updated: 2026-12-24
 
 Back to [[LanCafe Vault Home]].
 
-LanCafe uses a **Hybrid Native Rust** stack targeting `x86_64-pc-windows-msvc` with static CRT linking (`+crt-static`). Everything — UI, Windows Installer, COM `.lnk` shortcut creator, Windows Service host, Win32 lockdown engine, cryptography, LAN discovery, and SQLite — compiles into **one standalone `lancafe.exe`**.
+LanCafe uses a **Hybrid Native Rust** stack targeting `x86_64-pc-windows-msvc` with static CRT linking (`+crt-static`). Starting in **`v1.5.0`**, the single Cargo package compiles **three dedicated binaries** sharing one `lancafe` library, packaged into **one downloadable self-extracting installer (`LanCafe-Setup.exe`)**:
+
+- **`LanCafeClient.exe` (~1.5 MB):** Pure Win32 GDI Client kiosk, Client Hub, Session 0 `LanCafeClientSvc` service, security engine, and encrypted TCP client — compiled with `--no-default-features` (**zero `eframe`, zero `egui`, zero `wgpu`, zero `glow`, zero SQLite**).
+- **`LanCafeServer.exe` (~7.5 MB):** Pure Cashier Console (`eframe` Glow/Wgpu), bundled SQLite WAL database, UDP discovery responder, and encrypted LAN hub — **zero installer wizard or client kiosk code**. Includes single-instance window focus (`Global\LanCafeServerInstance`), native `MessageBoxW` + `startup_error.log` failure reporting, and active-station close confirmation guard.
+- **`LanCafe-Setup.exe` (Single Download):** Self-extracting Windows Installer / Updater / Repair / Uninstaller embedding GZIP-compressed `LanCafeServer.exe` and `LanCafeClient.exe` payloads via `build.rs` + `include_bytes!`, with automatic 1-click migration from legacy `v1.3.0`/`v1.4.x` (`lancafe.exe`) installs.
 
 ## Production Crate Selections
 
@@ -28,21 +32,37 @@ LanCafe uses a **Hybrid Native Rust** stack targeting `x86_64-pc-windows-msvc` w
 - **Database → `libsqlite3-sys 0.30.1` (`bundled`):** Wrapped inside safe typed `src/db/sqlite.rs` with WAL pragmas. See [[Database Schema]].
 - **Cryptography → `ring 0.17.14` + `argon2 0.5.3`:** `Ed25519`, `X25519`, `HKDF-SHA256`, `ChaCha20-Poly1305` AEAD (used for both TCP framing and offline `active_session.bin`), and `Argon2id`.
 
-## Installed Directory Layout
+## Installed Directory Layout (`v1.5.0`)
 
-On end-user machines, the Windows Installer places all runtime files under `C:\Program Files\LanCafe\` (or the custom path picked in the wizard):
+On **Server PCs**, `LanCafe-Setup.exe` extracts:
 
 ```text
 C:\Program Files\LanCafe\
-├── lancafe.exe
+├── LanCafeServer.exe         # Pure Cashier Console + SQLite + LAN hub
+├── LanCafe-Setup.exe         # Cached installer/uninstaller for Add/Remove Programs
+├── updates\
+│   └── LanCafeClient.exe     # Ultra-light Client binary ready for 1-click LAN push
 └── data\
-    ├── config.json           # Role, installed flag, install_dir, ports, drives mask, offline admin hash
-    ├── last_server.json      # Cached verified Server IP/port & pinned Ed25519 pubkey
-    ├── active_session.bin    # Client ChaCha20-Poly1305 encrypted offline session snapshot (saved every 3s)
-    ├── policy_backup.json    # Reversible HKLM + HKCU Windows registry policy snapshot
+    ├── config.json           # Role, installed flag, install_dir, ports, offline admin hash
     ├── lancafe.db            # Server SQLite WAL database (+ -wal / -shm sidecars)
+    ├── startup_error.log     # Timestamped startup error log (written on any launch failure)
     ├── keys\                 # Ed25519 identity keypair
-    └── exports\              # Cashier Z-Reading & Ledger CSV exports
+    └── exports\              # Cashier Z-Reading, Ledger & Promo CSV exports
+```
+
+On **Client PCs**, `LanCafe-Setup.exe` extracts:
+
+```text
+C:\Program Files\LanCafe\
+├── LanCafeClient.exe         # Ultra-light Win32 GDI Client + LanCafeClientSvc (~1.5 MB)
+├── LanCafe-Setup.exe         # Cached protected uninstaller for Add/Remove Programs
+└── data\
+    ├── config.json           # Client role, station_name, ports, drives mask, offline admin hash
+    ├── last_server.json      # Cached verified Server IP/port & pinned Ed25519 pubkey
+    ├── active_session.bin    # ChaCha20-Poly1305 encrypted offline session snapshot (saved every 3s)
+    ├── client.pid            # Single-instance stale-PID guard
+    ├── policy_backup.json    # Reversible HKLM + HKCU Windows registry policy snapshot
+    └── keys\                 # Ed25519 client identity keypair
 ```
 
 During development & automated tests (`--data-dir` / `LANCAFE_DEV_SAFE=1`), runtime files remain strictly inside the workspace folder with zero writes to `C:\Program Files`, `C:\ProgramData`, `%TEMP%`, or `%APPDATA%`. See [[Testing Strategy & Dev Safety]].

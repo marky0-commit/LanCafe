@@ -895,27 +895,27 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Push This Server's lancafe.exe to All Clients")
+                                RichText::new(format!("Push LanCafeClient.exe (v{}) to All Clients", crate::config::APP_VERSION))
                                     .strong()
                                     .color(Color32::WHITE),
                             )
                             .fill(p.accent)
                             .min_size(egui::vec2(0.0, CTRL_H)),
                         )
-                        .on_hover_text("Stream this Server's own signed lancafe.exe to every connected Client over encrypted LAN")
+                        .on_hover_text("Stream the Server's bundled signed LanCafeClient.exe (~1.5 MB) to every connected Client over encrypted LAN")
                         .clicked()
                     {
-                        match std::env::current_exe() {
-                            Ok(exe) => match app.server.push_update_binary(&exe, None) {
-                                Ok(n) => app.toast_info = Some(format!("Pushing v{} to {n} client(s)...", crate::config::APP_VERSION)),
+                        match crate::config::default_client_update_exe() {
+                            Some(exe) => match app.server.push_update_binary(&exe, None) {
+                                Ok(n) => app.toast_info = Some(format!("Pushing LanCafeClient.exe v{} to {n} client(s)...", crate::config::APP_VERSION)),
                                 Err(e) => app.toast_error = Some(e.to_string()),
                             },
-                            Err(e) => app.toast_error = Some(e.to_string()),
+                            None => app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found. Run LanCafe-Setup.exe Update or use Select Custom LanCafeClient.exe...".into()),
                         }
                     }
                     if ui
-                        .add(egui::Button::new("Select Custom lancafe.exe...").min_size(egui::vec2(0.0, CTRL_H)))
-                        .on_hover_text("Choose a newer lancafe.exe file to verify (SHA-256 + Ed25519) and push to all Clients")
+                        .add(egui::Button::new("Select Custom LanCafeClient.exe...").min_size(egui::vec2(0.0, CTRL_H)))
+                        .on_hover_text("Choose a newer LanCafeClient.exe file to verify (SHA-256 + Ed25519 + PE x64) and push to all Clients")
                         .clicked()
                     {
                         if let Some(custom_path) = crate::ui_server::pick_custom_exe_file() {
@@ -1077,6 +1077,58 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     render_live_focus_modal(app, ctx);
+
+    if app.show_close_confirm_modal {
+        let p = app.theme.palette();
+        let stations = app.server.list_stations_snapshot();
+        let active_n = stations.iter().filter(|s| s.session.is_some()).count();
+        let conn_n = stations.iter().filter(|s| s.connected).count();
+        egui::Window::new("Close LanCafe Server?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{conn_n} station(s) are connected ({active_n} active paid session(s))."
+                    ))
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Active Clients will continue running locally offline and reconcile when the Server starts again, but cashiers will not be able to manage PCs while the Server is closed.",
+                    )
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Keep Server Running").strong().color(Color32::WHITE))
+                                .fill(p.accent)
+                                .min_size(egui::vec2(164.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        app.show_close_confirm_modal = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Close Server").strong().color(p.offline))
+                                .min_size(egui::vec2(124.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        app.show_close_confirm_modal = false;
+                        app.allow_close_confirmed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+    }
 
     if let Some(pc) = app.active_checkout.clone() {
         egui::Window::new(format!("Checkout — {}", pc.terminal_name))

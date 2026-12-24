@@ -1,5 +1,15 @@
-use crate::db::repo::AppCatalogEntry;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppCatalogEntry {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub exe_path: String,
+    pub args: String,
+    pub sort_order: i64,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryPacket {

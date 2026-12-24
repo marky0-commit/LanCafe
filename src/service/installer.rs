@@ -1,8 +1,18 @@
-use crate::config::{verify_password, AppConfig, AppRole, DataPaths, APP_VERSION, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
+pub use crate::config::{
+    sanitize_windows_hostname, sync_windows_computer_name, HostnameSyncResult,
+};
+use crate::config::{
+    verify_password, AppConfig, AppRole, DataPaths, APP_VERSION, CLIENT_EXE_NAME,
+    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, LEGACY_EXE_NAME, SERVER_EXE_NAME, SETUP_EXE_NAME,
+};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::security::policies::{lift_all_lockdown_policies, refresh_explorer_shell};
 use crate::security::{LockExecutionMode, SecurityJournal, WinRegBackend};
+use crate::service::payload::{
+    extract_client_binary, extract_server_binary, has_embedded_payloads, write_pe_binary_safely,
+};
+use crate::service::updater::make_mock_pe_x64_bytes;
 use crate::service::SERVICE_NAME;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -57,116 +67,6 @@ pub fn validate_install_dir(raw: &str) -> AppResult<PathBuf> {
         ));
     }
     Ok(pb)
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct HostnameSyncResult {
-    pub previous_hostname: String,
-    pub sanitized_hostname: String,
-    pub changed: bool,
-    pub reboot_required: bool,
-}
-
-/// Sanitizes a station label for Windows NetBIOS/DNS Computer Name rules:
-/// ASCII alphanumeric and hyphens only, max 15 characters, no leading/trailing hyphen.
-/// Prefixes `"PC-"` if all remaining characters are numeric.
-pub fn sanitize_windows_hostname(raw: &str) -> Option<String> {
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut last_dash = false;
-    for ch in raw.trim().chars() {
-        let mapped = if ch == ' ' || ch == '_' || ch == '-' {
-            Some('-')
-        } else if ch.is_ascii_alphanumeric() {
-            Some(ch.to_ascii_uppercase())
-        } else {
-            None
-        };
-        if let Some(c) = mapped {
-            if c == '-' {
-                if !cleaned.is_empty() && !last_dash {
-                    cleaned.push('-');
-                    last_dash = true;
-                }
-            } else {
-                cleaned.push(c);
-                last_dash = false;
-            }
-        }
-    }
-    while cleaned.ends_with('-') {
-        cleaned.pop();
-    }
-    if cleaned.is_empty() {
-        return None;
-    }
-    if cleaned.chars().all(|c| c.is_ascii_digit()) {
-        cleaned = format!("PC-{cleaned}");
-    }
-    if cleaned.len() > 15 {
-        cleaned.truncate(15);
-        while cleaned.ends_with('-') {
-            cleaned.pop();
-        }
-    }
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
-
-/// Updates Windows Computer/Device Name (`ComputerNamePhysicalDnsHostname` + NetBIOS) strictly in `Live` mode.
-/// In `SimulatedHeadless`, computes the rename preview without modifying the host PC name.
-pub fn sync_windows_computer_name(
-    exec_mode: LockExecutionMode,
-    raw_station_label: &str,
-) -> AppResult<HostnameSyncResult> {
-    let previous = crate::config::detect_hostname();
-    let Some(sanitized) = sanitize_windows_hostname(raw_station_label) else {
-        return Ok(HostnameSyncResult {
-            previous_hostname: previous.clone(),
-            sanitized_hostname: previous,
-            changed: false,
-            reboot_required: false,
-        });
-    };
-    let would_change = !previous.eq_ignore_ascii_case(&sanitized);
-    if !exec_mode.is_live() || !would_change {
-        return Ok(HostnameSyncResult {
-            previous_hostname: previous,
-            sanitized_hostname: sanitized,
-            changed: would_change,
-            reboot_required: would_change,
-        });
-    }
-
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::SystemInformation::{
-        ComputerNamePhysicalDnsHostname, ComputerNamePhysicalNetBIOS, SetComputerNameExW,
-    };
-
-    let wide: Vec<u16> = OsStr::new(&sanitized)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let ok_dns = SetComputerNameExW(ComputerNamePhysicalDnsHostname, wide.as_ptr());
-        let ok_nb = SetComputerNameExW(ComputerNamePhysicalNetBIOS, wide.as_ptr());
-        if ok_dns == 0 && ok_nb == 0 {
-            return Err(AppError::Policy(format!(
-                "Failed to rename Windows PC to '{sanitized}' (Administrator required)"
-            )));
-        }
-    }
-
-    Ok(HostnameSyncResult {
-        previous_hostname: previous,
-        sanitized_hostname: sanitized,
-        changed: true,
-        reboot_required: true,
-    })
 }
 
 pub fn is_elevated() -> bool {
@@ -316,10 +216,10 @@ pub fn manage_role_shortcuts(
     let work_dir = installed_exe.parent().unwrap_or_else(|| Path::new("."));
     if is_server {
         if let Some(d) = desktop {
-            let _ = create_shortcut_lnk(installed_exe, "--server", work_dir, "LanCafe Server Console", &d);
+            let _ = create_shortcut_lnk(installed_exe, "", work_dir, "LanCafe Server Console", &d);
         }
         if let Some(sm) = start_menu {
-            let _ = create_shortcut_lnk(installed_exe, "--server", work_dir, "LanCafe Server Console", &sm);
+            let _ = create_shortcut_lnk(installed_exe, "", work_dir, "LanCafe Server Console", &sm);
         }
         if let Some(cg) = client_games {
             let _ = std::fs::remove_file(cg);
@@ -429,7 +329,11 @@ fn delete_scheduled_task(name: &str) {
 }
 
 fn create_high_privilege_logon_task(task_name: &str, exe_path: &Path, arg: &str) -> AppResult<()> {
-    let tr = format!("\"{}\" {arg}", exe_path.display());
+    let tr = if arg.trim().is_empty() {
+        format!("\"{}\"", exe_path.display())
+    } else {
+        format!("\"{}\" {arg}", exe_path.display())
+    };
     let status = Command::new("schtasks")
         .args(["/Create", "/TN", task_name, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])
         .status()?;
@@ -445,10 +349,12 @@ pub fn register_server_autostart(exec_mode: LockExecutionMode, exe_path: &Path) 
     if !exec_mode.is_live() {
         return Ok(());
     }
-    // Clear legacy HKLM\...\Run entries (Windows blocks requireAdministrator binaries in Run)
+    // Clear legacy HKLM\...\Run entries and any previous Client service/task if changing role
     clear_legacy_run_entries();
     delete_scheduled_task(TASK_NAME_CLIENT);
-    create_high_privilege_logon_task(TASK_NAME_SERVER, exe_path, "--server")
+    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
+    let _ = Command::new("sc").args(["delete", SERVICE_NAME]).output();
+    create_high_privilege_logon_task(TASK_NAME_SERVER, exe_path, "")
 }
 
 /// Stops any running `LanCafeClientSvc` service and other `lancafe.exe` instances cleanly
@@ -527,7 +433,7 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
     Ok(())
 }
 
-pub fn register_uninstall_entry(exec_mode: LockExecutionMode, install_dir: &Path, exe_path: &Path) {
+pub fn register_uninstall_entry(exec_mode: LockExecutionMode, install_dir: &Path, setup_exe_path: &Path) {
     if !exec_mode.is_live() {
         return;
     }
@@ -538,13 +444,14 @@ pub fn register_uninstall_entry(exec_mode: LockExecutionMode, install_dir: &Path
         let _ = key.set_value("DisplayVersion", &APP_VERSION);
         let _ = key.set_value("Publisher", &"Mark Harvey Dolera");
         let _ = key.set_value("InstallLocation", &install_dir.to_string_lossy().as_ref());
-        let _ = key.set_value("UninstallString", &format!("\"{}\" --uninstall", exe_path.display()));
+        let _ = key.set_value("UninstallString", &format!("\"{}\" --uninstall", setup_exe_path.display()));
     }
 }
 
-/// Real single-file Windows Installer execution (Fresh Install, Update, or Repair).
-/// In `SimulatedHeadless`, copies exe + writes `data/config.json` (+ Server DB) ONLY inside `spec.install_dir`
-/// without touching `C:\Program Files`, Registry, Firewall, Services, or Shortcuts.
+/// Real self-extracting Windows Installer execution (Fresh Install, Update, Repair, or Legacy v1.4 Migration).
+/// Extracts dedicated `LanCafeServer.exe` (+ `updates\LanCafeClient.exe`) for Server installs OR
+/// ultra-light `LanCafeClient.exe` for Client installs, cleans up obsolete legacy `lancafe.exe`,
+/// caches `LanCafe-Setup.exe` for Add/Remove Programs, and preserves `<InstallDir>\data\` on Update/Repair.
 pub fn perform_windows_install(
     exec_mode: LockExecutionMode,
     spec: &InstallSpec,
@@ -556,28 +463,10 @@ pub fn perform_windows_install(
         ));
     }
 
-    // Stop any running Client service / tray instances before replacing lancafe.exe
+    // Stop any running LanCafeClientSvc & app processes before extracting new binaries
     stop_existing_lancafe_processes_for_upgrade(exec_mode);
 
     std::fs::create_dir_all(&install_dir)?;
-    let target_exe = install_dir.join("lancafe.exe");
-
-    let cur_exe = std::env::current_exe()?;
-    if !cur_exe
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&target_exe.to_string_lossy())
-    {
-        if let Err(_copy_err) = std::fs::copy(&cur_exe, &target_exe) {
-            // If an existing executable is temporarily held open, rotate it aside and copy cleanly
-            let rotated = install_dir.join(format!(
-                "lancafe.exe.old.{}",
-                crate::config::now_utc_ms()
-            ));
-            let _ = std::fs::rename(&target_exe, &rotated);
-            std::fs::copy(&cur_exe, &target_exe)?;
-        }
-    }
-
     let target_paths = DataPaths::from_root(install_dir.join("data"));
     target_paths.ensure_dirs()?;
 
@@ -616,8 +505,62 @@ pub fn perform_windows_install(
         spec.is_server
     };
 
+    // Extract dedicated role-specific binary (or mock PE in SimulatedHeadless unit tests)
+    let target_exe = if final_is_server {
+        let srv_exe = install_dir.join(SERVER_EXE_NAME);
+        let bundled_cli = install_dir.join("updates").join(CLIENT_EXE_NAME);
+        if has_embedded_payloads() {
+            extract_server_binary(&srv_exe)?;
+            extract_client_binary(&bundled_cli)?;
+        } else if !exec_mode.is_live() {
+            write_pe_binary_safely(&make_mock_pe_x64_bytes(80_000), &srv_exe)?;
+            write_pe_binary_safely(&make_mock_pe_x64_bytes(48_000), &bundled_cli)?;
+        } else {
+            return Err(AppError::Policy(
+                "This installer binary was built without embedded app payloads".into(),
+            ));
+        }
+        // Remove obsolete Client exe if migrating from Client -> Server
+        let _ = std::fs::remove_file(install_dir.join(CLIENT_EXE_NAME));
+        srv_exe
+    } else {
+        let cli_exe = install_dir.join(CLIENT_EXE_NAME);
+        if has_embedded_payloads() {
+            extract_client_binary(&cli_exe)?;
+        } else if !exec_mode.is_live() {
+            write_pe_binary_safely(&make_mock_pe_x64_bytes(48_000), &cli_exe)?;
+        } else {
+            return Err(AppError::Policy(
+                "This installer binary was built without embedded app payloads".into(),
+            ));
+        }
+        // Remove obsolete Server exe + updates folder if migrating from Server -> Client
+        let _ = std::fs::remove_file(install_dir.join(SERVER_EXE_NAME));
+        let _ = std::fs::remove_dir_all(install_dir.join("updates"));
+        cli_exe
+    };
+
+    // Automatic Legacy v1.3 / v1.4 Migration Cleanup: remove old monolithic lancafe.exe while keeping data/ 100% intact
+    let legacy_exe = install_dir.join(LEGACY_EXE_NAME);
+    if legacy_exe.is_file() {
+        let _ = std::fs::remove_file(&legacy_exe);
+    }
+
+    // Cache LanCafe-Setup.exe inside install_dir so Add/Remove Programs --uninstall works cleanly
+    let cached_setup = install_dir.join(SETUP_EXE_NAME);
     if exec_mode.is_live() {
-        // v1.4.1 Security Hardening: lock <install_dir>\data strictly to SYSTEM + Administrators.
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if !cur_exe
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&cached_setup.to_string_lossy())
+            {
+                let _ = std::fs::copy(&cur_exe, &cached_setup);
+            }
+        }
+    }
+
+    if exec_mode.is_live() {
+        // v1.4.1+ Security Hardening: lock <install_dir>\data strictly to SYSTEM + Administrators.
         // Removes inherited BUILTIN\Users read/modify access so customers cannot tamper with DB/keys/session files.
         let _ = Command::new("icacls")
             .args([
@@ -640,7 +583,7 @@ pub fn perform_windows_install(
         } else {
             register_client_service(exec_mode, &target_exe)?;
         }
-        register_uninstall_entry(exec_mode, &install_dir, &target_exe);
+        register_uninstall_entry(exec_mode, &install_dir, &cached_setup);
         manage_role_shortcuts(exec_mode, final_is_server, &target_exe)?;
     }
 
@@ -752,24 +695,28 @@ pub fn run_uninstall(
         let _ = lift_all_lockdown_policies(&backend, &journal);
         refresh_explorer_shell(exec_mode, true, &journal);
 
-        // Kill any OTHER running lancafe.exe instances
+        // Kill any running LanCafe app processes (Server, Client, or legacy lancafe.exe)
         terminate_other_lancafe_processes();
 
         let _ = std::fs::remove_file(paths.maintenance_flag_file());
+        let _ = std::fs::remove_file(install_dir.join(SERVER_EXE_NAME));
+        let _ = std::fs::remove_file(install_dir.join(CLIENT_EXE_NAME));
+        let _ = std::fs::remove_file(install_dir.join(LEGACY_EXE_NAME));
+        let _ = std::fs::remove_dir_all(install_dir.join("updates"));
         if choice == UninstallDataChoice::DeleteEverything {
             let _ = std::fs::remove_dir_all(&paths.root);
         }
 
-        // Schedule delayed self-delete for installed lancafe.exe (+ install_dir when purging everything)
-        let exe_path = install_dir.join("lancafe.exe");
+        // Schedule delayed self-delete for cached LanCafe-Setup.exe (+ install_dir when purging everything)
+        let setup_path = install_dir.join(SETUP_EXE_NAME);
         let cmd_str = if choice == UninstallDataChoice::DeleteEverything {
             format!(
                 "ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\" & rmdir /S /Q \"{}\"",
-                exe_path.display(),
+                setup_path.display(),
                 install_dir.display()
             )
         } else {
-            format!("ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\"", exe_path.display())
+            format!("ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\"", setup_path.display())
         };
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -788,7 +735,10 @@ pub fn run_uninstall(
         })
     } else {
         // SimulatedHeadless: only touch files inside install_dir (used by unit tests inside .build_tmp)
-        let _ = std::fs::remove_file(install_dir.join("lancafe.exe"));
+        let _ = std::fs::remove_file(install_dir.join(SERVER_EXE_NAME));
+        let _ = std::fs::remove_file(install_dir.join(CLIENT_EXE_NAME));
+        let _ = std::fs::remove_file(install_dir.join(LEGACY_EXE_NAME));
+        let _ = std::fs::remove_dir_all(install_dir.join("updates"));
         let _ = std::fs::remove_file(paths.maintenance_flag_file());
         if choice == UninstallDataChoice::DeleteEverything {
             let _ = std::fs::remove_dir_all(&paths.root);
@@ -821,7 +771,10 @@ fn terminate_other_lancafe_processes() {
                 if pe.th32ProcessID != self_pid && pe.th32ProcessID > 4 {
                     let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                    if name.eq_ignore_ascii_case("lancafe.exe") {
+                    if name.eq_ignore_ascii_case(LEGACY_EXE_NAME)
+                        || name.eq_ignore_ascii_case(SERVER_EXE_NAME)
+                        || name.eq_ignore_ascii_case(CLIENT_EXE_NAME)
+                    {
                         let h = OpenProcess(PROCESS_TERMINATE, 0, pe.th32ProcessID);
                         if !h.is_null() {
                             let _ = TerminateProcess(h, 0);
@@ -864,9 +817,57 @@ mod tests {
         };
         let exe_out = perform_windows_install(LockExecutionMode::SimulatedHeadless, &spec).unwrap();
         assert!(exe_out.exists());
+        assert_eq!(
+            exe_out.file_name().and_then(|n| n.to_str()),
+            Some(SERVER_EXE_NAME)
+        );
+        assert!(dir.join("updates").join(CLIENT_EXE_NAME).is_file());
         let saved = DataPaths::from_root(dir.join("data")).load_config();
         assert!(saved.installed);
         assert_eq!(saved.cafe_name, "TestInstallCafe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v14_single_exe_migrates_to_v15_dedicated_binaries() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".build_tmp")
+            .join(format!("legacy_mig_{}", crate::config::new_uuid_v4()));
+        let paths = DataPaths::from_root(dir.join("data"));
+        paths.ensure_dirs().unwrap();
+        std::fs::write(dir.join(LEGACY_EXE_NAME), b"MZ-LEGACY-V14").unwrap();
+        paths
+            .save_config(&AppConfig {
+                role: AppRole::Server,
+                cafe_name: "LegacyCafe".into(),
+                installed: true,
+                install_dir: dir.to_string_lossy().into_owned(),
+                ..AppConfig::default()
+            })
+            .unwrap();
+        let db = Database::open(&paths.db_file).unwrap();
+        db.create_user("bob", "member123", "member", "Bob", 1500).unwrap();
+        drop(db);
+
+        let mig_spec = InstallSpec {
+            install_dir: dir.to_string_lossy().into_owned(),
+            cfg: AppConfig::default(),
+            admin_user: "admin".into(),
+            admin_pass: String::new(),
+            admin_pass_hash: None,
+            default_rate_sec: 360,
+            is_server: true,
+            preserve_existing_config: true,
+        };
+        let out_exe = perform_windows_install(LockExecutionMode::SimulatedHeadless, &mig_spec).unwrap();
+        assert_eq!(out_exe, dir.join(SERVER_EXE_NAME));
+        assert!(dir.join(SERVER_EXE_NAME).is_file());
+        assert!(dir.join("updates").join(CLIENT_EXE_NAME).is_file());
+        assert!(!dir.join(LEGACY_EXE_NAME).exists(), "Obsolete lancafe.exe must be cleaned up");
+        assert_eq!(paths.load_config().cafe_name, "LegacyCafe");
+        let db2 = Database::open(&paths.db_file).unwrap();
+        assert_eq!(db2.list_users(Some("member")).unwrap().len(), 1);
+        drop(db2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

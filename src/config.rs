@@ -9,7 +9,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.4.1";
+pub const APP_VERSION: &str = "1.5.0";
+pub const SERVER_EXE_NAME: &str = "LanCafeServer.exe";
+pub const CLIENT_EXE_NAME: &str = "LanCafeClient.exe";
+pub const SETUP_EXE_NAME: &str = "LanCafe-Setup.exe";
+pub const LEGACY_EXE_NAME: &str = "lancafe.exe";
+pub const SERVER_WINDOW_TITLE: &str = "LanCafe Server Console";
+pub const SERVER_MUTEX_GLOBAL: &str = "Global\\LanCafeServerInstance";
 pub const OPEN_HUB_EVENT_GLOBAL: &str = "Global\\LanCafeShowHubEvent";
 pub const OPEN_HUB_EVENT_LOCAL: &str = "Local\\LanCafeShowHubEvent";
 pub const WM_APP_OPEN_HUB: u32 = 0x8000 + 78; // WM_APP + 78
@@ -41,6 +47,133 @@ pub struct ExistingInstallInfo {
     pub install_dir: PathBuf,
     pub installed_version: String,
     pub role: AppRole,
+    pub is_legacy_single_exe: bool,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct HostnameSyncResult {
+    pub previous_hostname: String,
+    pub sanitized_hostname: String,
+    pub changed: bool,
+    pub reboot_required: bool,
+}
+
+/// Sanitizes a station label for Windows NetBIOS/DNS Computer Name rules:
+/// ASCII alphanumeric and hyphens only, max 15 characters, no leading/trailing hyphen.
+/// Prefixes `"PC-"` if all remaining characters are numeric.
+pub fn sanitize_windows_hostname(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let mapped = if ch == ' ' || ch == '_' || ch == '-' {
+            Some('-')
+        } else if ch.is_ascii_alphanumeric() {
+            Some(ch.to_ascii_uppercase())
+        } else {
+            None
+        };
+        if let Some(c) = mapped {
+            if c == '-' {
+                if !cleaned.is_empty() && !last_dash {
+                    cleaned.push('-');
+                    last_dash = true;
+                }
+            } else {
+                cleaned.push(c);
+                last_dash = false;
+            }
+        }
+    }
+    while cleaned.ends_with('-') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        cleaned = format!("PC-{cleaned}");
+    }
+    if cleaned.len() > 15 {
+        cleaned.truncate(15);
+        while cleaned.ends_with('-') {
+            cleaned.pop();
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Updates Windows Computer/Device Name (`ComputerNamePhysicalDnsHostname` + NetBIOS) strictly in `Live` mode.
+/// In `SimulatedHeadless`, computes the rename preview without modifying the host PC name.
+pub fn sync_windows_computer_name(
+    exec_mode: LockExecutionMode,
+    raw_station_label: &str,
+) -> AppResult<HostnameSyncResult> {
+    let previous = detect_hostname();
+    let Some(sanitized) = sanitize_windows_hostname(raw_station_label) else {
+        return Ok(HostnameSyncResult {
+            previous_hostname: previous.clone(),
+            sanitized_hostname: previous,
+            changed: false,
+            reboot_required: false,
+        });
+    };
+    let would_change = !previous.eq_ignore_ascii_case(&sanitized);
+    if !exec_mode.is_live() || !would_change {
+        return Ok(HostnameSyncResult {
+            previous_hostname: previous,
+            sanitized_hostname: sanitized,
+            changed: would_change,
+            reboot_required: would_change,
+        });
+    }
+
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, ComputerNamePhysicalNetBIOS, SetComputerNameExW,
+    };
+
+    let wide: Vec<u16> = OsStr::new(&sanitized)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let ok_dns = SetComputerNameExW(ComputerNamePhysicalDnsHostname, wide.as_ptr());
+        let ok_nb = SetComputerNameExW(ComputerNamePhysicalNetBIOS, wide.as_ptr());
+        if ok_dns == 0 && ok_nb == 0 {
+            return Err(AppError::Policy(format!(
+                "Failed to rename Windows PC to '{sanitized}' (Administrator required)"
+            )));
+        }
+    }
+
+    Ok(HostnameSyncResult {
+        previous_hostname: previous,
+        sanitized_hostname: sanitized,
+        changed: true,
+        reboot_required: true,
+    })
+}
+
+/// Resolves the Server's bundled `LanCafeClient.exe` path for 1-click LAN push updates:
+/// checks `<exe_dir>\updates\LanCafeClient.exe` first, then `<exe_dir>\LanCafeClient.exe`.
+pub fn default_client_update_exe() -> Option<PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    let dir = cur.parent()?;
+    let bundled = dir.join("updates").join(CLIENT_EXE_NAME);
+    if bundled.is_file() {
+        return Some(bundled);
+    }
+    let sibling = dir.join(CLIENT_EXE_NAME);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    None
 }
 pub const DEFAULT_UDP_PORT: u16 = 49870;
 pub const DEFAULT_TCP_PORT: u16 = 49871;
@@ -249,9 +382,11 @@ pub fn detect_existing_installation(exec_mode: LockExecutionMode) -> Option<Exis
         return None;
     }
     let path = PathBuf::from(trimmed);
-    let has_exe = path.join("lancafe.exe").is_file();
+    let has_server_exe = path.join(SERVER_EXE_NAME).is_file();
+    let has_client_exe = path.join(CLIENT_EXE_NAME).is_file();
+    let has_legacy_exe = path.join(LEGACY_EXE_NAME).is_file();
     let cfg_path = path.join("data").join("config.json");
-    if !has_exe && !cfg_path.is_file() {
+    if !has_server_exe && !has_client_exe && !has_legacy_exe && !cfg_path.is_file() {
         return None;
     }
     let installed_version: String = key
@@ -264,31 +399,29 @@ pub fn detect_existing_installation(exec_mode: LockExecutionMode) -> Option<Exis
         install_dir: path,
         installed_version,
         role,
+        is_legacy_single_exe: has_legacy_exe && !has_server_exe && !has_client_exe,
     })
 }
 
-/// Returns `true` when `current_exe()` is the exact installed `<install_dir>\lancafe.exe`.
-pub fn is_running_from_install_dir(install_dir: &Path) -> bool {
-    let target = install_dir.join("lancafe.exe");
-    let Ok(cur) = std::env::current_exe() else {
-        return false;
-    };
-    let c1 = fs::canonicalize(&cur).unwrap_or(cur);
-    let c2 = fs::canonicalize(&target).unwrap_or(target);
-    c1.to_string_lossy().eq_ignore_ascii_case(&c2.to_string_lossy())
-}
-
-/// Best-effort cleanup of leftover LAN updater staging files (`lancafe.exe.old*`, `lancafe.exe.part`).
+/// Best-effort cleanup of leftover updater staging files (`*.exe.old*`, `*.exe.part`).
 pub fn cleanup_old_update_binary() {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if name == "lancafe.exe.old"
-                        || name.starts_with("lancafe.exe.old.")
-                        || name == "lancafe.exe.part"
-                    {
+                    let is_staging = matches!(
+                        name.as_str(),
+                        "lancafe.exe.old"
+                            | "lancafe.exe.part"
+                            | "lancafeclient.exe.old"
+                            | "lancafeclient.exe.part"
+                            | "lancafeserver.exe.old"
+                            | "lancafeserver.exe.part"
+                    ) || name.starts_with("lancafe.exe.old.")
+                        || name.starts_with("lancafeclient.exe.old.")
+                        || name.starts_with("lancafeserver.exe.old.");
+                    if is_staging {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -538,7 +671,10 @@ pub fn is_lancafe_pid_alive(pid: u32) -> bool {
             let mut len = buf.len() as u32;
             if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
                 let path_s = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-                is_lancafe = path_s.ends_with("\\lancafe.exe") || path_s == "lancafe.exe";
+                is_lancafe = path_s.ends_with("\\lancafeclient.exe")
+                    || path_s == "lancafeclient.exe"
+                    || path_s.ends_with("\\lancafe.exe")
+                    || path_s == "lancafe.exe";
             } else {
                 // Process exists and is active, even if path query was restricted
                 is_lancafe = true;
@@ -679,6 +815,133 @@ pub fn acquire_client_single_instance(
         handle: acquired_handle,
         pid_file: pid_file.map(|p| p.to_path_buf()),
     })
+}
+
+/// Enforces single-instance execution for `LanCafeServer.exe` (`Global\LanCafeServerInstance`).
+/// Returns `None` if another Server Console is already running so the caller can focus it cleanly.
+pub fn acquire_server_single_instance(exec_mode: LockExecutionMode) -> Option<SingleInstanceGuard> {
+    if !exec_mode.is_live() {
+        return Some(SingleInstanceGuard {
+            handle: std::ptr::null_mut(),
+            pid_file: None,
+        });
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name_w: Vec<u16> = OsStr::new(SERVER_MUTEX_GLOBAL)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let sd_ptr = unsafe {
+        sddl_to_security_descriptor("D:(A;;0x001F0001;;;SY)(A;;0x001F0001;;;BA)(A;;0x00100000;;;IU)")
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if sd_ptr.is_null() {
+        std::ptr::null()
+    } else {
+        &sa as *const SECURITY_ATTRIBUTES
+    };
+    let h = unsafe { CreateMutexW(sa_ptr, 1, name_w.as_ptr()) };
+    let err = unsafe { GetLastError() };
+    if !sd_ptr.is_null() {
+        unsafe {
+            let _ = LocalFree(sd_ptr);
+        }
+    }
+    if h.is_null() {
+        if err == ERROR_ACCESS_DENIED {
+            return None;
+        }
+        return Some(SingleInstanceGuard {
+            handle: std::ptr::null_mut(),
+            pid_file: None,
+        });
+    }
+    if err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard {
+        handle: h,
+        pid_file: None,
+    })
+}
+
+/// Finds an already-running `LanCafe Server Console` window and brings it to the foreground.
+pub fn focus_existing_server_window(exec_mode: LockExecutionMode) -> bool {
+    if !exec_mode.is_live() {
+        return false;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title_w: Vec<u16> = OsStr::new(SERVER_WINDOW_TITLE)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+        if !hwnd.is_null() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+/// Logs a fatal startup error to `<data>\startup_error.log` and shows a native Win32 Error Dialog
+/// in `Live` mode so `LanCafeServer.exe` / `LanCafe-Setup.exe` NEVER fail silently.
+pub fn report_fatal_startup_error(
+    paths: Option<&DataPaths>,
+    exec_mode: LockExecutionMode,
+    title: &str,
+    details: &str,
+) {
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let log_line = format!("[{ts}] {title}: {details}\r\n");
+    if let Some(p) = paths {
+        let _ = fs::create_dir_all(&p.root);
+        let log_path = p.root.join("startup_error.log");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            use std::io::Write;
+            let _ = f.write_all(log_line.as_bytes());
+        }
+    }
+    if !exec_mode.is_live() {
+        eprintln!("{title}: {details}");
+        return;
+    }
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let body = if let Some(p) = paths {
+        format!(
+            "{details}\n\nDetails were also written to:\n{}",
+            p.root.join("startup_error.log").display()
+        )
+    } else {
+        details.to_string()
+    };
+    let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(std::iter::once(0)).collect();
+    let body_w: Vec<u16> = OsStr::new(&body).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(std::ptr::null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+    }
 }
 
 pub fn detect_machine_guid() -> String {

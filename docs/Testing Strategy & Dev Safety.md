@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.4.1
+status: phase-2-v1.5.0
 updated: 2026-12-24
 ---
 
@@ -68,6 +68,13 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
 - **Upgrade / Repair Installer Detection:** Verifies running from a separate path over an existing simulated install triggers Upgrade/Repair mode, preserves `data/config.json` & `lancafe.db`, replaces `lancafe.exe`, and rejects `install_dir` paths containing shell metacharacters.
 - **Update Payload Security:** Verifies non-`x86_64` PE headers, truncated binaries, path-traversal target names, and invalid signatures/checksums are all rejected cleanly before staging.
 - **Async Non-Blocking Startup:** Verifies background policy/shell worker executes off the UI thread and cold boot skips redundant Explorer restarts when `NoDrives` already matches.
+
+## v1.5.0 Separation & Self-Extracting Installer Tests
+
+- **Embedded Payload Compression & Decompression:** Verifies GZIP round-trip extraction and PE x64 validation for extracted `LanCafeServer.exe` and `LanCafeClient.exe`.
+- **Legacy `v1.4.x` (`lancafe.exe`) → `v1.5.0` Migration Test:** Seeds a simulated legacy `lancafe.exe` + `data\config.json` + `data\lancafe.db` install in `.build_tmp`, runs `perform_windows_install` with `preserve_existing_config: true`, and asserts `LanCafeServer.exe` + `updates\LanCafeClient.exe` are extracted, legacy `lancafe.exe` is removed, and `config.json` + DB remain 100% intact.
+- **Zero-GUI Client Binary Build Gate:** Verifies `cargo build --release --offline --no-default-features --bin LanCafeClient` succeeds with zero `eframe`/`egui`/`wgpu`/SQLite crates, plus `--version` & `--self-test` on `LanCafeClient.exe`, `LanCafeServer.exe`, and `LanCafe-Setup.exe` under `LANCAFE_DEV_SAFE=1` + `RunAsInvoker`.
+- **Server Single-Instance & Startup Error Log:** Verifies `Global\LanCafeServerInstance` dedup and `startup_error.log` writer safely inside `.build_tmp`.
 
 ## Related Notes
 

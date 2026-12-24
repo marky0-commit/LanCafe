@@ -1,8 +1,7 @@
 use crate::billing::open_time_billable_pesos;
 use crate::config::{format_duration_hms, format_pesos_exact, monotonic_ms, WM_APP_OPEN_HUB};
-use crate::db::repo::AppCatalogEntry;
 use crate::net::client::{ClientSessionSnapshot, LanClient};
-use crate::net::protocol::WireMessage;
+use crate::net::protocol::{AppCatalogEntry, WireMessage};
 use crate::service::launcher::spawn_as_interactive_user;
 use crate::ui_client::client_hub::send_end_or_logout_with_confirm;
 use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};

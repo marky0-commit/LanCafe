@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod protocol;
 pub mod screen_capture;
+#[cfg(feature = "server")]
 pub mod server;
 
 pub const DISCOVERY_MAGIC: &[u8; 4] = b"LCFD";

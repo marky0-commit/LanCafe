@@ -329,7 +329,7 @@ impl eframe::App for SetupWizardApp {
                                     egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
                                         .fill(p.accent),
                                 )
-                                .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
+                                .on_hover_text("Extract the dedicated LanCafe app binary, configure Firewall rules, auto-start/service, and launch immediately")
                                 .clicked()
                             {
                                 self.run_install();
@@ -412,10 +412,19 @@ impl eframe::App for SetupWizardApp {
                             ui.label(format!("Installed Version:  {installed_ver_label}  →  Installer: v{APP_VERSION}"));
                             ui.label(format!("Current Role:       {role_label}"));
                             ui.label(format!("Install Directory:  {}", existing.install_dir.display()));
+                            if existing.is_legacy_single_exe {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Legacy v1.3/v1.4 single-exe detected — will migrate cleanly to dedicated LanCafeServer.exe / LanCafeClient.exe binaries while preserving 100% of your data.")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(p.open_time),
+                                );
+                            }
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(
-                                    "Updating/Repairing stops running LanCafe services cleanly, replaces lancafe.exe, hardens data/ permissions, updates registry & shortcuts, and keeps your database, members, rates, and config intact.",
+                                    "Updating/Repairing stops running LanCafe services cleanly, extracts the dedicated app binary (LanCafeServer.exe or LanCafeClient.exe), hardens data/ permissions, updates registry & shortcuts, and keeps your database, members, rates, and config intact.",
                                 )
                                 .size(12.0)
                                 .color(p.text_muted),
@@ -433,7 +442,7 @@ impl eframe::App for SetupWizardApp {
                             egui::Button::new(RichText::new(primary_lbl).size(14.5).strong().color(egui::Color32::WHITE))
                                 .fill(p.accent),
                         )
-                        .on_hover_text("Stop running service/client processes, overwrite installed lancafe.exe, refresh shortcuts & firewall, and preserve all config/DB files")
+                        .on_hover_text("Stop running service/app processes, extract the dedicated v1.5.0 binary, refresh shortcuts & firewall, and preserve all config/DB files")
                         .clicked()
                     {
                         self.run_upgrade_or_repair();
@@ -566,7 +575,7 @@ impl eframe::App for SetupWizardApp {
                             .spacing([18.0, 12.0])
                             .show(ui, |ui| {
                                 ui.label("Install Folder:")
-                                    .on_hover_text("Destination directory where lancafe.exe and its data folder will be installed");
+                                    .on_hover_text("Destination directory where the LanCafe app binary and its data folder will be installed");
                                 ui.add(egui::TextEdit::singleline(&mut self.install_dir).desired_width(380.0))
                                     .on_hover_text("Default: C:\\Program Files\\LanCafe");
                                 ui.end_row();

@@ -118,12 +118,14 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                             .lock()
                             .last_push_exe_path
                             .clone()
-                            .or_else(|| std::env::current_exe().ok());
+                            .or_else(crate::config::default_client_update_exe);
                         if let Some(exe) = path_opt {
                             match app.server.push_update_binary(&exe, Some(st.id.clone())) {
                                 Ok(_) => app.toast_info = Some(format!("Retrying update on {}...", st.display_name)),
                                 Err(e) => app.toast_error = Some(e.to_string()),
                             }
+                        } else {
+                            app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
                         }
                     }
                 });
@@ -138,14 +140,16 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     egui::Button::new(RichText::new(format!("Update Available → v{APP_VERSION}")).strong().color(Color32::BLACK))
                         .fill(p.open_time),
                 )
-                .on_hover_text("Push Server's binary to this Client (applies immediately if Idle, or after session ends)")
+                .on_hover_text("Push bundled LanCafeClient.exe to this Client (applies immediately if Idle, or after session ends)")
                 .clicked()
             {
-                if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe) = crate::config::default_client_update_exe() {
                     match app.server.push_update_binary(&exe, Some(st.id.clone())) {
-                        Ok(_) => app.toast_info = Some(format!("Pushing v{APP_VERSION} to {}...", st.display_name)),
+                        Ok(_) => app.toast_info = Some(format!("Pushing LanCafeClient.exe v{APP_VERSION} to {}...", st.display_name)),
                         Err(e) => app.toast_error = Some(e.to_string()),
                     }
+                } else {
+                    app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
                 }
             }
         }

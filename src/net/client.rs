@@ -1,7 +1,8 @@
 use crate::config::{
     clear_encrypted_session_state, compute_hardware_id, compute_self_build_id, detect_primary_mac,
-    load_encrypted_session_state, monotonic_ms, save_encrypted_session_state, verify_password,
-    AppConfig, DataPaths, LastServerCache, PersistedClientSession, ServerClockSync,
+    load_encrypted_session_state, monotonic_ms, save_encrypted_session_state,
+    sync_windows_computer_name, verify_password, AppConfig, DataPaths, LastServerCache,
+    PersistedClientSession, ServerClockSync, CLIENT_EXE_NAME,
 };
 use crate::error::{AppError, AppResult};
 use crate::net::crypto::{
@@ -18,7 +19,6 @@ use crate::net::PROTO_VERSION;
 use crate::security::cleanup::spawn_session_end_cleanup;
 use crate::security::os_detect::detect_windows_version;
 use crate::security::{LockExecutionMode, SecurityAction, SecurityJournal};
-use crate::service::installer::sync_windows_computer_name;
 use crate::service::updater::{
     consume_startup_update_result, save_pending_update_result, spawn_updated_client_and_exit,
     swap_staged_update_files, ClientUpdateReceiver,
@@ -616,8 +616,8 @@ fn connect_and_run(
     let target_exe_path = paths
         .root
         .parent()
-        .map(|p| p.join("lancafe.exe"))
-        .unwrap_or_else(|| PathBuf::from("lancafe.exe"));
+        .map(|p| p.join(CLIENT_EXE_NAME))
+        .unwrap_or_else(|| PathBuf::from(CLIENT_EXE_NAME));
 
     let proof = ClientAuthProof {
         client_sig: identity.sign(&transcript).to_vec(),

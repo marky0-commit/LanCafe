@@ -1,5 +1,8 @@
+#[cfg(feature = "setup")]
 pub mod installer;
 pub mod launcher;
+#[cfg(feature = "setup")]
+pub mod payload;
 pub mod power;
 pub mod updater;
 

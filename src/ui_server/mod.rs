@@ -1,21 +1,40 @@
+#[cfg(feature = "setup")]
 pub mod setup_wizard;
 pub mod theme;
+#[cfg(feature = "server")]
 pub mod views_grid;
+#[cfg(feature = "server")]
 pub mod views_inspector;
+#[cfg(feature = "server")]
 pub mod views_modals;
 
+#[cfg(feature = "server")]
 use crate::billing::session_sm::StationState;
-use crate::config::{detect_local_ipv4, format_pesos, monotonic_ms, AppConfig, DataPaths, APP_VERSION};
+#[cfg(feature = "server")]
+use crate::config::{detect_local_ipv4, format_pesos, monotonic_ms, SERVER_WINDOW_TITLE, APP_VERSION};
+use crate::config::{AppConfig, DataPaths};
+#[cfg(feature = "server")]
 use crate::db::repo::GlobalPolicies;
+#[cfg(feature = "server")]
 use crate::db::Database;
+#[cfg(feature = "server")]
 use crate::net::server::{LanServer, PendingCheckout, StreamTargetSpec};
+#[cfg(feature = "setup")]
 use crate::security::LockExecutionMode;
+#[cfg(feature = "setup")]
 use crate::ui_server::setup_wizard::{SetupWizardApp, UninstallDialogApp, WizardOutcome};
-use crate::ui_server::theme::{apply_font_scale, apply_theme, install_windows_system_fonts, Palette, UiTheme};
-use egui::{Align, Context, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
+use crate::ui_server::theme::install_windows_system_fonts;
+#[cfg(feature = "server")]
+use crate::ui_server::theme::{apply_font_scale, apply_theme, Palette, UiTheme};
+use egui::Context;
+#[cfg(feature = "server")]
+use egui::{Align, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
+#[cfg(feature = "server")]
 use std::collections::HashMap;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerTab {
     Stations,
@@ -28,6 +47,7 @@ pub enum ServerTab {
     Settings,
 }
 
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StationViewMode {
     Cards,
@@ -35,6 +55,7 @@ pub enum StationViewMode {
     LiveScreens,
 }
 
+#[cfg(feature = "server")]
 pub struct ServerConsoleApp {
     pub server: LanServer,
     pub theme: UiTheme,
@@ -93,8 +114,11 @@ pub struct ServerConsoleApp {
     pub rename_station_draft: String,
     pub last_header_left_rect: Rect,
     pub last_header_right_rect: Rect,
+    pub show_close_confirm_modal: bool,
+    pub allow_close_confirmed: bool,
 }
 
+#[cfg(feature = "server")]
 impl ServerConsoleApp {
     pub fn new(server: LanServer) -> Self {
         let (theme_key, scale_pct, pol, def_tariff_id) = {
@@ -163,6 +187,8 @@ impl ServerConsoleApp {
             rename_station_draft: String::new(),
             last_header_left_rect: Rect::NOTHING,
             last_header_right_rect: Rect::NOTHING,
+            show_close_confirm_modal: false,
+            allow_close_confirmed: false,
         }
     }
 
@@ -666,8 +692,19 @@ impl ServerConsoleApp {
     }
 }
 
+#[cfg(feature = "server")]
 impl eframe::App for ServerConsoleApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close_confirmed {
+            let stations = self.server.list_stations_snapshot();
+            let has_connected_or_active = stations
+                .iter()
+                .any(|s| s.connected || s.session.is_some());
+            if has_connected_or_active {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_close_confirm_modal = true;
+            }
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
         self.render_ui(ctx);
     }
@@ -678,37 +715,41 @@ impl eframe::App for ServerConsoleApp {
 }
 
 /// Launches the Windows Installer Wizard with Glow primary renderer and automatic Wgpu fallback.
+#[cfg(feature = "setup")]
 pub fn run_setup_wizard(
     paths: DataPaths,
     exec_mode: LockExecutionMode,
     existing_install: Option<crate::config::ExistingInstallInfo>,
-) -> WizardOutcome {
+) -> Result<WizardOutcome, String> {
     let outcome_cell = std::sync::Arc::new(parking_lot::Mutex::new(WizardOutcome::Running));
     let out_c = outcome_cell.clone();
     let paths_c = paths.clone();
 
-    let res = run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |cc| {
+    run_with_renderer_fallback("LanCafe Setup", [840.0, 580.0], move |cc| {
         install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(SetupWizardWrapper {
             inner: SetupWizardApp::new(paths_c.clone(), exec_mode, existing_install.clone()),
             outcome_out: out_c.clone(),
         }))
-    });
-    if res.is_err() {
-        return WizardOutcome::Running;
-    }
+    })?;
     let out = outcome_cell.lock().clone();
-    out
+    Ok(out)
 }
 
-pub fn run_uninstall_dialog(paths: DataPaths, cfg: AppConfig, exec_mode: LockExecutionMode) {
-    let _ = run_with_renderer_fallback("Uninstall LanCafe", [520.0, 260.0], move |cc| {
+#[cfg(feature = "setup")]
+pub fn run_uninstall_dialog(
+    paths: DataPaths,
+    cfg: AppConfig,
+    exec_mode: LockExecutionMode,
+) -> Result<(), String> {
+    run_with_renderer_fallback("Uninstall LanCafe", [520.0, 260.0], move |cc| {
         install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(UninstallDialogApp::new(paths.clone(), cfg.clone(), exec_mode)))
-    });
+    })
 }
 
 /// Opens native Windows `IFileOpenDialog` filtered to `*.exe` for the 1-Click LAN Updater.
+#[cfg(feature = "server")]
 pub fn pick_custom_exe_file() -> Option<std::path::PathBuf> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Com::{
@@ -744,11 +785,13 @@ pub fn pick_custom_exe_file() -> Option<std::path::PathBuf> {
     }
 }
 
+#[cfg(feature = "setup")]
 struct SetupWizardWrapper {
     inner: SetupWizardApp,
     outcome_out: std::sync::Arc<parking_lot::Mutex<WizardOutcome>>,
 }
 
+#[cfg(feature = "setup")]
 impl eframe::App for SetupWizardWrapper {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.inner.update(ctx, frame);
@@ -756,8 +799,9 @@ impl eframe::App for SetupWizardWrapper {
     }
 }
 
+#[cfg(feature = "server")]
 pub fn run_server_gui(cfg: AppConfig, paths: DataPaths) -> Result<(), String> {
-    let db = Database::open(&paths.db_file).map_err(|e| e.to_string())?;
+    let db = Database::open(&paths.db_file).map_err(|e| format!("Failed to open SQLite database ({}): {e}", paths.db_file.display()))?;
     let server = LanServer::start(
         db,
         paths,
@@ -766,15 +810,15 @@ pub fn run_server_gui(cfg: AppConfig, paths: DataPaths) -> Result<(), String> {
         cfg.tcp_port,
         cfg.cafe_name,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("Failed to start LAN Server on TCP {} / UDP {}: {e}", cfg.tcp_port, cfg.udp_port))?;
 
-    run_with_renderer_fallback("LanCafe Server Console", [1280.0, 780.0], move |cc| {
+    run_with_renderer_fallback(SERVER_WINDOW_TITLE, [1280.0, 780.0], move |cc| {
         install_windows_system_fonts(&cc.egui_ctx);
         Ok(Box::new(ServerConsoleApp::new(server.clone())))
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
     use crate::billing::session_sm::{ActiveSessionView, StationRuntime};

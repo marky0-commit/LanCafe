@@ -10,13 +10,13 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.4.1
+status: phase-2-v1.5.0
 updated: 2026-12-24
 ---
 
 # Installer, Deployment & Operations
 
-Back to [[LanCafe Vault Home]]. Implements the single-file Windows Installer lifecycle defined in [[Tech Stack & System Architecture]].
+Back to [[LanCafe Vault Home]]. Implements the self-extracting Windows Installer (`LanCafe-Setup.exe`) and dedicated `LanCafeServer.exe` / `LanCafeClient.exe` lifecycle defined in [[Tech Stack & System Architecture]].
 
 ## Embedded UAC Elevation (`requireAdministrator`) & App Icon
 
@@ -109,6 +109,18 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
   - Stop `LanCafeClientSvc` (polling up to 5s for `STOPPED`) and cleanly terminate running `lancafe.exe` processes before replacing `InstallLocation\lancafe.exe` (rotating locked target to `.old.<ts>` if needed), preserving existing `data\` on Update/Repair.
   - Update `Uninstall\LanCafe` `DisplayVersion`, Firewall rules, `LanCafeClientSvc` (removing redundant Client `ONLOGON` task), and role-based shortcuts (`LanCafe Server.lnk` for Server, `LanCafe Games.lnk` for Client).
   - Harden service registration with strictly quoted `ImagePath`, reject shell metacharacters in `install_dir`, and lock `<InstallDir>\data\` NTFS ACLs to `SYSTEM` + `Administrators` only.
+
+## v1.5.0 Self-Extracting Installer & Dedicated App Separation
+
+- **1 Download Only (`LanCafe-Setup.exe`):** Double-clicking `LanCafe-Setup.exe` **always** opens the Installer / Updater / Repair / Uninstaller wizard — never tries to guess whether to launch the Server or Client app.
+- **Role-Specific Extraction:**
+  - **Server Install / Update:** Extracts `LanCafeServer.exe`, extracts `updates\LanCafeClient.exe` (used by 1-click **Push `LanCafeClient.exe` to All Clients**), caches `LanCafe-Setup.exe` for Add/Remove Programs, creates `LanCafe Server.lnk` (Desktop & Start Menu) pointing directly to `LanCafeServer.exe`, and registers `\LanCafe\LanCafeServer` Scheduled Task (`ONLOGON`, `HIGHEST`).
+  - **Client Install / Update:** Extracts only the ultra-light `LanCafeClient.exe` (~1.5 MB), caches `LanCafe-Setup.exe` for Add/Remove Programs (`--uninstall`), registers `LanCafeClientSvc` with strictly quoted `ImagePath` (`"<InstallDir>\LanCafeClient.exe" --client-service`), and creates safe `LanCafe Games.lnk` pointing to `LanCafeClient.exe --open-hub`.
+- **Automatic Legacy `v1.3.0` / `v1.4.x` Migration:** Detects existing `lancafe.exe` installs, stops `LanCafeClientSvc` and all `lancafe.exe` / `LanCafeServer.exe` / `LanCafeClient.exe` processes, preserves 100% of `<InstallDir>\data\` (SQLite DB, members, tariffs, promos, config), extracts the new dedicated binaries, deletes obsolete `lancafe.exe`, refreshes shortcuts & registry metadata, and launches the installed `LanCafeServer.exe` or `LanCafeClient.exe` cleanly as a fresh process.
+- **Server Launch Hardening (`LanCafeServer.exe`):**
+  - Enforces `Global\LanCafeServerInstance` single-instance mutex — re-launching brings the existing `"LanCafe Server Console"` window to the foreground instead of failing silently on TCP `49871`.
+  - Any fatal startup error displays a native Windows `MessageBoxW` error popup AND appends to `<InstallDir>\data\startup_error.log`.
+  - Clicking `X` while stations are connected or active opens a confirmation prompt (`Keep Server Running` / `Close Server`) so cashiers never accidentally close the Server mid-shift.
 
 ## Related Notes
 

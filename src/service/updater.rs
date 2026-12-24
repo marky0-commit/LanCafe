@@ -66,16 +66,19 @@ pub fn validate_update_target_exe(target_exe: &Path) -> AppResult<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if !fname.eq_ignore_ascii_case("lancafe.exe") {
+    if !fname.eq_ignore_ascii_case(crate::config::CLIENT_EXE_NAME)
+        && !fname.eq_ignore_ascii_case(crate::config::LEGACY_EXE_NAME)
+    {
         return Err(AppError::Auth(format!(
-            "Refusing to overwrite unexpected update target '{fname}' (must be lancafe.exe)"
+            "Refusing to overwrite unexpected update target '{fname}' (must be {})",
+            crate::config::CLIENT_EXE_NAME
         )));
     }
     Ok(())
 }
 
-/// Creates a minimal valid x86_64 PE payload for unit/integration tests.
-#[cfg(test)]
+/// Creates a minimal valid x86_64 PE payload for unit/integration tests and SimulatedHeadless staging.
+#[cfg(any(test, feature = "setup"))]
 pub fn make_mock_pe_x64_bytes(len: usize) -> Vec<u8> {
     let mut payload = vec![0u8; len.max(128)];
     payload[0] = b'M';
@@ -172,11 +175,19 @@ impl ClientUpdateReceiver {
 }
 
 pub fn staged_new_path(target_exe: &Path) -> PathBuf {
-    target_exe.with_file_name("lancafe.exe.new")
+    let fname = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(crate::config::CLIENT_EXE_NAME);
+    target_exe.with_file_name(format!("{fname}.new"))
 }
 
 pub fn staged_old_path(target_exe: &Path) -> PathBuf {
-    target_exe.with_file_name("lancafe.exe.old")
+    let fname = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(crate::config::CLIENT_EXE_NAME);
+    target_exe.with_file_name(format!("{fname}.old"))
 }
 
 pub fn save_pending_update_result(result_file: &Path, expected_version: &str, expected_build_id: &str) {
@@ -222,17 +233,21 @@ pub fn consume_startup_update_result(result_file: &Path, current_build_id: &str)
 /// Caller handles UI tray cleanup + mutex release + restart via `spawn_updated_client_and_exit` in `Live` mode.
 pub fn swap_staged_update_files(target_exe: &Path) -> AppResult<()> {
     validate_update_target_exe(target_exe)?;
+    let fname = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(crate::config::CLIENT_EXE_NAME);
     let new_exe = staged_new_path(target_exe);
     if !new_exe.is_file() {
-        return Err(AppError::Net("Staged update file lancafe.exe.new missing".into()));
+        return Err(AppError::Net(format!("Staged update file {fname}.new missing")));
     }
     let old_exe = staged_old_path(target_exe);
     let backup_dest = if old_exe.exists() {
         if fs::remove_file(&old_exe).is_ok() {
             old_exe
         } else {
-            // `lancafe.exe.old` is still locked by a previous service handle -> rotate safely!
-            target_exe.with_file_name(format!("lancafe.exe.old.{}", now_utc_ms()))
+            // Previous `.old` is still locked by a service handle -> rotate safely!
+            target_exe.with_file_name(format!("{fname}.old.{}", now_utc_ms()))
         }
     } else {
         old_exe
@@ -287,7 +302,7 @@ mod tests {
             .join(".build_tmp")
             .join(format!("updater_test_{}", crate::config::new_uuid_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let target_exe = dir.join("lancafe.exe");
+        let target_exe = dir.join(crate::config::CLIENT_EXE_NAME);
         fs::write(&target_exe, b"MZ-OLD-BINARY").unwrap();
 
         let id = IdentityKey::generate_ephemeral().unwrap();

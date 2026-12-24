@@ -26,6 +26,9 @@ pub const PROTECTED_CORE_PROCESSES: &[&str] = &[
     "audiodg.exe",
     "conhost.exe",
     "lancafe.exe",
+    "lancafeserver.exe",
+    "lancafeclient.exe",
+    "lancafe-setup.exe",
 ];
 
 pub const GAME_LAUNCHER_PROCESSES: &[&str] = &[

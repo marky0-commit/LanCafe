@@ -8,19 +8,19 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.4.1
+status: phase-2-v1.5.0
 updated: 2026-12-24
 ---
 
 # LanCafe Vault Home
 
-**LanCafe** is a lightweight, single-executable (`lancafe.exe`) Windows 10 & Windows 11 internet cafe management, billing, and kiosk lockdown system. It runs with **zero third-party runtimes**, automatic LAN discovery, encrypted LAN control, offline session resilience, tamper-proof monotonic timing, reversible Windows lockdown policies, and Deep-Freeze-free game drive hiding.
+**LanCafe** is a lightweight Windows 10 & Windows 11 internet cafe management, billing, and kiosk lockdown system distributed as a **single self-extracting installer (`LanCafe-Setup.exe`)** that deploys dedicated, role-specific native binaries (`LanCafeServer.exe` on the Cashier PC; ultra-light `LanCafeClient.exe` on Customer PCs). It runs with **zero third-party runtimes**, automatic LAN discovery, encrypted LAN control, offline session resilience, tamper-proof monotonic timing, reversible Windows lockdown policies, and Deep-Freeze-free game drive hiding.
 
-> [!important] Hard Resource Budget & Windows Installer Architecture
-> - **RAM:** `< 100 MB` strictly enforced — target **~8–18 MB** on Client, **~30–75 MB** on Server
+> [!important] Hard Resource Budget & Clean Separation (`v1.5.0`)
+> - **RAM:** `< 100 MB` strictly enforced — target **~6–16 MB** on Client (`LanCafeClient.exe` links zero `egui`/`wgpu`/SQLite crates!), **~30–75 MB** on Server
 > - **Idle CPU:** `< 1%` — target **0.00–0.2%** when idle or locked
 > - **GPU:** **Near-zero** — **0.00% GPU** pure Win32 GDI on Client (zero 3D context, zero anti-cheat conflict); reactive event-driven Server UI (`Glow` primary with `Wgpu` fallback, **0% GPU** when minimized)
-> - **Single-File Windows Installer:** When run uninstalled, `lancafe.exe` acts as a real Windows Installer copying itself to `C:\Program Files\LanCafe\` (or chosen folder), configuring Firewall rules, auto-start / `LanCafeClientSvc`, Add/Remove Programs uninstall registration, and **role-based shortcuts** (Server = Desktop + Start Menu `LanCafe Server.lnk`; Client = single safe Desktop `LanCafe Games.lnk` shortcut opening the Client Hub via `--open-hub`).
+> - **Clean Installer vs. App Separation:** `LanCafe-Setup.exe` is **strictly** the Installer / Updater / Repair / Uninstaller. Installed PCs run dedicated pure-app binaries (`LanCafeServer.exe` or `LanCafeClient.exe`) that **never** trigger the setup wizard or fail silently.
 
 ## System Knowledge Graph
 

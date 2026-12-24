@@ -186,16 +186,7 @@ pub struct LedgerRecord {
     pub created_utc_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppCatalogEntry {
-    pub id: i64,
-    pub name: String,
-    pub category: String,
-    pub exe_path: String,
-    pub args: String,
-    pub sort_order: i64,
-    pub enabled: bool,
-}
+pub use crate::net::protocol::AppCatalogEntry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRecord {

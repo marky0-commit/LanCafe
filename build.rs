@@ -6,12 +6,30 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/lancafe.manifest");
+    println!("cargo:rerun-if-env-changed=LANCAFE_EMBED_DIR");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
+
+    // Stage optional GZIP-compressed app payloads for LanCafe-Setup.exe self-extractor
+    let embed_dir = env::var("LANCAFE_EMBED_DIR").ok().map(PathBuf::from);
+    for fname in ["LanCafeServer.exe.gz", "LanCafeClient.exe.gz"] {
+        let dst = out_dir.join(fname);
+        if let Some(ref dir) = embed_dir {
+            let src = dir.join(fname);
+            println!("cargo:rerun-if-changed={}", src.display());
+            if src.is_file() {
+                fs::copy(&src, &dst).unwrap_or_else(|e| panic!("Failed to stage {fname}: {e}"));
+                continue;
+            }
+        }
+        // Empty stub when building without embedded payloads (e.g., cargo test / app binaries)
+        let _ = fs::write(&dst, &[]);
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let manifest_src = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"))
         .join("assets")
         .join("lancafe.manifest");

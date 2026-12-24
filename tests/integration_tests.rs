@@ -1,0 +1,714 @@
+use lancafe::config::{
+    self, acquire_server_single_instance, report_fatal_startup_error, AppConfig, AppRole,
+    DataPaths, APP_VERSION, CLIENT_EXE_NAME,
+};
+use lancafe::db::Database;
+use lancafe::net;
+use lancafe::net::client::LanClient;
+use lancafe::net::protocol::StopReason;
+use lancafe::net::server::LanServer;
+use lancafe::security::{LockExecutionMode, SecurityJournal};
+use lancafe::service;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn test_scratch_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".build_tmp")
+        .join(format!("it_{}_{}", name, config::new_uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn stations_has_member(server: &LanServer, tid: &str) -> Option<String> {
+    server
+        .state
+        .lock()
+        .stations
+        .get(tid)
+        .and_then(|s| s.session.as_ref())
+        .filter(|x| x.mode == "member")
+        .map(|x| x.id.clone())
+}
+
+#[test]
+fn five_client_encrypted_loopback_full_workflow() {
+    let scratch = test_scratch_dir("5cli");
+    let srv_paths = DataPaths::from_root(scratch.join("srv"));
+    let db = Database::open(&srv_paths.db_file).unwrap();
+
+    db.create_user("alice", "pass1234", "member", "Alice", 2500).unwrap();
+    let vouchers = db.generate_voucher_batch(1, 1000, 3600, None, true).unwrap();
+    let vcode = vouchers[0].code.clone();
+
+    let server = LanServer::start(db.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "TestCafe".into()).unwrap();
+
+    let mut clients = Vec::new();
+    for idx in 1..=5 {
+        let cp = DataPaths::from_root(scratch.join(format!("cli_{idx}")));
+        let cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: format!("PC-0{idx}"),
+            udp_port: server.udp_port,
+            tcp_port: server.tcp_port,
+            ..AppConfig::default()
+        };
+        let c = LanClient::start_with_hw_salt(
+            cfg,
+            cp,
+            LockExecutionMode::SimulatedHeadless,
+            Some(Ipv4Addr::LOCALHOST),
+            SecurityJournal::new(),
+            Some(format!("five-cli-{idx}")),
+        )
+        .unwrap();
+        clients.push(c);
+    }
+
+    let mut ready = false;
+    for _ in 0..80 {
+        let snaps = server.list_stations_snapshot();
+        if snaps.len() == 5 && snaps.iter().all(|s| s.connected) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "All 5 clients must discover & pair");
+
+    let snaps = server.list_stations_snapshot();
+    let pc1 = snaps[0].id.clone();
+    let pc2 = snaps[1].id.clone();
+
+    server.start_prepaid(&pc1, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+    server.transfer_session(&pc1, &pc2).unwrap();
+    let after_xfer = server.list_stations_snapshot();
+    assert!(after_xfer.iter().find(|s| s.id == pc1).unwrap().session.is_none());
+    assert!(after_xfer.iter().find(|s| s.id == pc2).unwrap().session.is_some());
+
+    let pc3 = snaps[2].id.clone();
+    server.start_open_time(&pc3, Some(1), 360, 1, "Guest").unwrap();
+    server.state.lock().stations.get_mut(&pc3).unwrap().session.as_mut().unwrap().elapsed_seconds = 3660;
+    let checkout = server.stop_session(&pc3, StopReason::CashierStop).unwrap().unwrap();
+    assert_eq!(checkout.amount_centavos, 1100);
+    let change = server.settle_checkout(&checkout.session_id, 2000, None).unwrap();
+    assert_eq!(change, 900);
+
+    clients[3].send(net::protocol::WireMessage::RedeemVoucherRequest { code: vcode.clone() });
+    let mut redeemed_ok = false;
+    for _ in 0..40 {
+        if let Ok(vlist) = db.list_vouchers(Some("redeemed")) {
+            if vlist.len() == 1 && vlist[0].code == vcode {
+                redeemed_ok = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(redeemed_ok, "Voucher must be redeemed exactly once");
+
+    clients[4].send(net::protocol::WireMessage::MemberLoginRequest {
+        username: "alice".into(),
+        password: "pass1234".into(),
+    });
+    let mut member_ok = false;
+    for _ in 0..60 {
+        if stations_has_member(&server, &snaps[4].id).is_some() {
+            member_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(member_ok, "Member login must unlock PC-05");
+
+    let csv_path = db.export_ledger_csv(&srv_paths.exports_dir).unwrap();
+    assert!(csv_path.exists());
+
+    for c in &clients {
+        c.stop();
+    }
+    server.stop();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn offline_continuity_reconnect_reconcile_and_hwid_dedup() {
+    let scratch = test_scratch_dir("offline_reconcile");
+    let srv_paths = DataPaths::from_root(scratch.join("srv"));
+    let cli_paths = DataPaths::from_root(scratch.join("cli"));
+
+    let db1 = Database::open(&srv_paths.db_file).unwrap();
+    let server1 = LanServer::start(db1.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "CafeReconcile".into()).unwrap();
+    let fixed_udp = server1.udp_port;
+    let fixed_tcp = server1.tcp_port;
+
+    let cli_cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "PC-OFFLINE".into(),
+        udp_port: fixed_udp,
+        tcp_port: fixed_tcp,
+        manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+        ..AppConfig::default()
+    };
+    let client = LanClient::start_with_hw_salt(
+        cli_cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("hwid-pc-offline".into()),
+    )
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..60 {
+        if client.connected.load(std::sync::atomic::Ordering::Relaxed)
+            && !server1.list_stations_snapshot().is_empty()
+        {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected);
+    let tid = server1.list_stations_snapshot()[0].id.clone();
+
+    server1.start_prepaid(&tid, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+    server1.adjust_session_time(&tid, 300, 100).unwrap();
+    assert_eq!(server1.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds, 3900);
+    server1.adjust_session_time(&tid, -600, -200).unwrap();
+    assert_eq!(server1.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds, 3300);
+
+    std::thread::sleep(Duration::from_millis(300));
+    server1.stop();
+    drop(server1);
+    drop(db1);
+
+    let elapsed_before = client.state.lock().elapsed_seconds;
+    std::thread::sleep(Duration::from_millis(2200));
+    let elapsed_after = client.state.lock().elapsed_seconds;
+    assert!(client.state.lock().active);
+    assert!(elapsed_after > elapsed_before);
+
+    let db2 = Database::open(&srv_paths.db_file).unwrap();
+    let server2 = LanServer::start(db2, srv_paths, "127.0.0.1", 0, fixed_tcp, "CafeReconcile".into()).unwrap();
+
+    let mut reconciled = false;
+    for _ in 0..80 {
+        let snaps = server2.list_stations_snapshot();
+        if snaps.len() == 1 && snaps[0].connected {
+            if let Some(s) = &snaps[0].session {
+                if s.elapsed_seconds >= elapsed_after && !s.paused {
+                    reconciled = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(reconciled);
+    assert_eq!(server2.list_stations_snapshot().len(), 1);
+
+    server2.adjust_session_time(&tid, -99_999, -99_999).unwrap();
+    assert!(server2.list_stations_snapshot()[0].session.is_none());
+
+    client.stop();
+    server2.stop();
+    drop(client);
+    drop(server2);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn brownout_wal_checkpoint_recovery_preserves_elapsed() {
+    let scratch = test_scratch_dir("brownout");
+    let db_path = scratch.join("cafe.db");
+    let db1 = Database::open(&db_path).unwrap();
+    let term = db1
+        .upsert_terminal_tofu("t1", "PC-01", "AA:BB:CC:DD:EE:01", "pk1", "127.0.0.1", 22631, APP_VERSION, true)
+        .unwrap();
+    let sess = db1
+        .create_session_with_ledger(&term.id, None, Some(1), None, "prepaid", 360, 3600, 1000, "Guest", Some("prepaid_start"), None, "test")
+        .unwrap();
+    db1.checkpoint_sessions_batch(&[(sess.id.clone(), 420, 1000, "active".into())]).unwrap();
+    drop(db1);
+
+    let db2 = Database::open(&db_path).unwrap();
+    let recovered = db2.recover_sessions_after_crash().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].state, "paused");
+    assert_eq!(recovered[0].elapsed_seconds, 420);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn on_demand_live_screen_stream_starts_and_stops_cleanly() {
+    let scratch = test_scratch_dir("live_screen");
+    let srv_paths = DataPaths::from_root(scratch.join("srv"));
+    let cli_paths = DataPaths::from_root(scratch.join("cli"));
+    srv_paths.ensure_dirs().unwrap();
+    cli_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeLive".into()).unwrap();
+    let cli_cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "LIVE-PC-01".into(),
+        manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+        ..AppConfig::default()
+    };
+    let client = LanClient::start_with_hw_salt(
+        cli_cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("live-hw-01".into()),
+    )
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..80 {
+        if server.list_stations_snapshot().iter().any(|s| s.connected) {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected);
+    let tid = server.list_stations_snapshot()[0].id.clone();
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(server.state.lock().live_frames.is_empty());
+
+    let mut desired = std::collections::HashMap::new();
+    desired.insert(
+        tid.clone(),
+        net::server::StreamTargetSpec {
+            max_width: 480,
+            max_height: 270,
+            fps_x10: 20,
+            jpeg_quality: 58,
+        },
+    );
+    server.update_live_streams(&desired, true);
+
+    let mut got_frame = false;
+    for _ in 0..60 {
+        if let Some(f) = server.state.lock().live_frames.get(&tid) {
+            assert_eq!((f.width, f.height), (480, 270));
+            assert!(f.jpeg_bytes.len() > 500);
+            got_frame = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(got_frame);
+
+    server.update_live_streams(&std::collections::HashMap::new(), false);
+    assert!(server.state.lock().active_streams.is_empty());
+    assert!(server.state.lock().live_frames.is_empty());
+
+    client.stop();
+    server.stop();
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn lan_push_update_queues_during_active_session_and_remote_rename_syncs() {
+    let scratch = test_scratch_dir("lan_upd_rename");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli_root = scratch.join("cli");
+    let cli_paths = DataPaths::from_root(cli_root.join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli_paths.ensure_dirs().unwrap();
+
+    let cli_exe = cli_root.join(CLIENT_EXE_NAME);
+    std::fs::write(&cli_exe, b"MZ-OLD-CLIENT").unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeUpd".into()).unwrap();
+    let cli_cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "OLD-NAME".into(),
+        manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+        ..AppConfig::default()
+    };
+    cli_paths.save_config(&cli_cfg).unwrap();
+
+    let client = LanClient::start_with_hw_salt(
+        cli_cfg,
+        cli_paths.clone(),
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("upd-hw-01".into()),
+    )
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..80 {
+        if server.list_stations_snapshot().iter().any(|s| s.connected) {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected);
+    let tid = server.list_stations_snapshot()[0].id.clone();
+
+    server.rename_station(&tid, "VIP-07").unwrap();
+    let mut renamed = false;
+    for _ in 0..60 {
+        if cli_paths.load_config().station_name == "VIP-07" {
+            renamed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(renamed);
+
+    server.start_prepaid(&tid, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    let fake_upd = scratch.join("new_client.exe");
+    let upd_bytes = service::updater::make_mock_pe_x64_bytes(80_000);
+    std::fs::write(&fake_upd, &upd_bytes).unwrap();
+
+    assert_eq!(server.push_update_binary(&fake_upd, Some(tid.clone())).unwrap(), 1);
+    let mut queued = false;
+    for _ in 0..80 {
+        if let Some(u) = server.list_stations_snapshot()[0].update_status.as_deref() {
+            if u.contains("Queued") {
+                queued = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(queued);
+    assert_eq!(std::fs::read(&cli_exe).unwrap(), b"MZ-OLD-CLIENT");
+
+    let _ = server.stop_session(&tid, StopReason::CashierStop).unwrap();
+    let mut swapped = false;
+    for _ in 0..80 {
+        if std::fs::read(&cli_exe).ok().as_deref() == Some(upd_bytes.as_slice()) {
+            swapped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(swapped);
+    assert_eq!(
+        std::fs::read(cli_root.join(format!("{CLIENT_EXE_NAME}.old"))).unwrap(),
+        b"MZ-OLD-CLIENT"
+    );
+
+    client.stop();
+    server.stop();
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn promo_codes_christmas2026_rules_early_logout_zreading_and_maint_reconnect() {
+    let scratch = test_scratch_dir("promo_v14");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli_paths = DataPaths::from_root(scratch.join("cli").join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    assert!(db.load_global_policies().allow_guest_self_end);
+    assert!(db.load_global_policies().client_auto_open_hub);
+
+    let alice = db.create_user("alice", "pass1234", "member", "Alice", 1000).unwrap();
+    let shift_id = db.open_shift(None, "admin", 50_000).unwrap();
+
+    let christmas = db
+        .create_promo_code("christmas2026", "Holiday event", "minutes", 60, true, 2, 1, None, None)
+        .unwrap();
+    assert_eq!(christmas.code, "CHRISTMAS2026");
+
+    db.create_promo_code("OPENEVENT", "Public demo", "minutes", 30, false, 10, 1, None, None).unwrap();
+    let paused_p = db.create_promo_code("PAUSED99", "", "minutes", 15, false, 10, 1, None, None).unwrap();
+    db.set_promo_code_active(paused_p.id, false).unwrap();
+    db.create_promo_code("EXPIRED1", "", "minutes", 15, false, 10, 1, Some(config::now_utc_ms() - 10_000), None).unwrap();
+
+    let server = LanServer::start(db.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "PromoCafe".into()).unwrap();
+    let fixed_tcp = server.tcp_port;
+    let cli_cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "PROMO-PC-01".into(),
+        manual_server_addr: Some(format!("127.0.0.1:{fixed_tcp}")),
+        ..AppConfig::default()
+    };
+    let client = LanClient::start_with_hw_salt(
+        cli_cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("promo-hw-01".into()),
+    )
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..80 {
+        if client.connected.load(std::sync::atomic::Ordering::Relaxed)
+            && !server.list_stations_snapshot().is_empty()
+        {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected);
+    let tid = server.list_stations_snapshot()[0].id.clone();
+
+    client.send(net::protocol::WireMessage::RedeemCodeRequest {
+        code: "christmas2026".into(),
+        session_id: None,
+    });
+    let mut saw_members_only = false;
+    for _ in 0..60 {
+        while let Ok(ev) = client.rx_ui.try_recv() {
+            if let net::client::ClientUiEvent::CodeRedeemFeedback { ok, message, .. } = ev {
+                if !ok && message.to_ascii_lowercase().contains("members only") {
+                    saw_members_only = true;
+                }
+            }
+        }
+        if saw_members_only {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(saw_members_only);
+
+    assert!(db.redeem_promo_code("PAUSED99", None, &tid, None, 360).is_err());
+    assert!(db.redeem_promo_code("EXPIRED1", None, &tid, None, 360).is_err());
+
+    client.send(net::protocol::WireMessage::MemberLoginRequest {
+        username: "alice".into(),
+        password: "pass1234".into(),
+    });
+    let mut alice_sid = None;
+    for _ in 0..80 {
+        alice_sid = stations_has_member(&server, &tid);
+        if alice_sid.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let alice_sid = alice_sid.expect("Alice must log in");
+    let alloc_before = server.list_stations_snapshot()[0].session.as_ref().unwrap().allocated_seconds;
+
+    client.send(net::protocol::WireMessage::RedeemCodeRequest {
+        code: "christmas2026".into(),
+        session_id: Some(alice_sid.clone()),
+    });
+    let mut added_ok = false;
+    for _ in 0..60 {
+        if let Some(s) = server.list_stations_snapshot()[0].session.as_ref() {
+            if s.allocated_seconds == alloc_before + 3600 {
+                added_ok = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(added_ok);
+    assert!(db.redeem_promo_code("CHRISTMAS2026", Some(alice), &tid, Some(&alice_sid), 360).is_err());
+
+    let _ = server.stop_session(&tid, StopReason::MemberLogout).unwrap();
+    let alice_after = db.list_users(Some("member")).unwrap().into_iter().find(|u| u.id == alice).unwrap();
+    assert_eq!(alice_after.balance_centavos, 2000);
+
+    client.send(net::protocol::WireMessage::RedeemCodeRequest {
+        code: "OPENEVENT".into(),
+        session_id: None,
+    });
+    let mut guest_unlocked = false;
+    for _ in 0..60 {
+        if server.list_stations_snapshot()[0].session.is_some() {
+            guest_unlocked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(guest_unlocked);
+    assert!(db.redeem_promo_code("OPENEVENT", None, &tid, None, 360).is_err());
+    let _ = server.stop_session(&tid, StopReason::GuestEnd).unwrap();
+
+    let z = db.compute_z_reading(Some(shift_id)).unwrap();
+    assert_eq!(z.promo_redemptions_count, 2);
+    assert_eq!(z.net_sales_centavos, 0);
+    assert_eq!(z.expected_drawer_centavos, 50_000);
+
+    let promo_csv = db.export_promo_redemptions_csv(&srv_paths.exports_dir).unwrap();
+    assert!(promo_csv.exists());
+
+    client.in_maint.store(true, std::sync::atomic::Ordering::Relaxed);
+    client.state.lock().in_maintenance = true;
+    client.send(net::protocol::WireMessage::ClientMaintenanceSync { in_maintenance: true });
+    std::thread::sleep(Duration::from_millis(200));
+    server.stop();
+    drop(server);
+    drop(db);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let db2 = Database::open(&srv_paths.db_file).unwrap();
+    let server2 = LanServer::start(db2, srv_paths, "127.0.0.1", 0, fixed_tcp, "PromoCafe".into()).unwrap();
+    let mut maint_preserved = false;
+    for _ in 0..80 {
+        let snaps = server2.list_stations_snapshot();
+        if !snaps.is_empty() && snaps[0].connected && snaps[0].in_maintenance {
+            maint_preserved = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(maint_preserved);
+
+    client.stop();
+    server2.stop();
+    drop(client);
+    drop(server2);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn push_update_reconciles_on_reconnect_and_times_out_stalled_push() {
+    let scratch = test_scratch_dir("upd_reconcile_v150");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli_root = scratch.join("cli");
+    let cli_paths = DataPaths::from_root(cli_root.join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeReconcileUpd".into()).unwrap();
+    let cli_cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "UPD-PC-01".into(),
+        manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+        ..AppConfig::default()
+    };
+    cli_paths.save_config(&cli_cfg).unwrap();
+
+    let client1 = LanClient::start_with_hw_salt(
+        cli_cfg.clone(),
+        cli_paths.clone(),
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("upd-reconcile-hw-01".into()),
+    )
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..80 {
+        let snaps = server.list_stations_snapshot();
+        if snaps.iter().any(|s| s.connected && !s.client_build_id.is_empty()) {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected);
+    let tid = server.list_stations_snapshot()[0].id.clone();
+
+    {
+        let mut st = server.state.lock();
+        let entry = st.stations.get_mut(&tid).unwrap();
+        entry.update_status = Some("Restarting...".into());
+        entry.update_target_version = Some(APP_VERSION.into());
+        entry.update_target_build_id = Some("deadbeef00000000".into());
+        entry.update_started_mono_ms = Some(config::monotonic_ms().saturating_sub(65_000));
+        entry.update_failed = false;
+    }
+    let mut timed_out = false;
+    for _ in 0..40 {
+        let snap = server.list_stations_snapshot();
+        if snap[0].update_failed && snap[0].update_status.as_deref() == Some("Failed: Timeout") {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(timed_out);
+
+    client1.stop();
+    drop(client1);
+    std::thread::sleep(Duration::from_millis(200));
+
+    {
+        let mut st = server.state.lock();
+        let entry = st.stations.get_mut(&tid).unwrap();
+        entry.update_status = Some("Restarting...".into());
+        entry.update_target_version = Some(APP_VERSION.into());
+        entry.update_target_build_id = Some(config::compute_self_build_id());
+        entry.update_started_mono_ms = Some(config::monotonic_ms());
+        entry.update_failed = false;
+    }
+
+    let client2 = LanClient::start_with_hw_salt(
+        cli_cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        None,
+        SecurityJournal::new(),
+        Some("upd-reconcile-hw-01".into()),
+    )
+    .unwrap();
+
+    let mut cleared = false;
+    for _ in 0..80 {
+        let snap = server.list_stations_snapshot();
+        if snap.len() == 1
+            && snap[0].connected
+            && snap[0].update_status.is_none()
+            && !snap[0].update_failed
+            && !snap[0].client_build_id.is_empty()
+        {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(cleared);
+
+    client2.stop();
+    server.stop();
+    drop(client2);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn server_single_instance_and_startup_error_log_work_in_headless_mode() {
+    let scratch = test_scratch_dir("srv_err_log");
+    let paths = DataPaths::from_root(scratch.join("data"));
+
+    // SimulatedHeadless single-instance guard succeeds cleanly without touching OS mutexes
+    assert!(acquire_server_single_instance(LockExecutionMode::SimulatedHeadless).is_some());
+
+    // Fatal startup error writes timestamped log to <data>\startup_error.log without popping UI in headless tests
+    report_fatal_startup_error(
+        Some(&paths),
+        LockExecutionMode::SimulatedHeadless,
+        "Test Startup Error",
+        "Simulated TCP bind error on port 49871",
+    );
+    let log_txt = std::fs::read_to_string(paths.root.join("startup_error.log")).unwrap();
+    assert!(log_txt.contains("Test Startup Error"));
+    assert!(log_txt.contains("49871"));
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
