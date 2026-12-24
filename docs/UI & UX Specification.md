@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.6.1
+status: phase-2-v1.7.0
 updated: 2026-12-24
 ---
 
@@ -103,6 +103,16 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 - **Client Hub Hide / Close Fix:**
   - Fixed the root cause where `LanCafeClientSvc` spawned duplicate `--client-agent` processes every `250ms` after a LAN auto-update/logon handover, which called `signal_open_client_hub` and popped the Client Hub back onto the screen immediately whenever the user tried to hide or close it.
   - Clicking **`×`**, **`_`** (Minimize), **`Hide to Tray`**, or pressing **`Esc`** (even while typing inside Search/Promo/Chat boxes) now reliably hides `ClientHubWindow` cleanly to the System Tray until explicitly reopened via the Tray icon, Desktop Widget `[Open Hub]`, or `LanCafe Games.lnk --open-hub`.
+
+## Refined Minimalist UI, Zero-Scroll Inspector, Executive Reports & Client Redesign
+
+- **Obsidian Minimalist Palette (Server + Client Unified):** Deeper obsidian canvas (`#0B0F15`), elevated chrome panels (`#111722`), crisp cards (`#161E2B`), refined `1px` hairlines (`#243042`), high-contrast slate text (`#F1F5F9`), and custom drawn toggle switches in Settings (`Clean Light` and `High-Contrast` themes preserved).
+- **Direct Zero-Scroll Left Station Inspector (`src/ui_server/views_inspector.rs`):** Compact station header (with inline `[Rename]` modal trigger), compact `3×2` Quick Time preset grid (`+₱5•30m` through `+₱50•5h`), `Free ₱0` Comp/Bonus toggle (adds time at `₱0` cash without inflating Shift Z-Reading totals), single-line Custom `[min] [₱] [Apply]` row, and always-visible `Pause` / `Move` / `Give` + `Stop & Checkout` actions — fits directly on screen with zero vertical scrolling at `1366×768` and above.
+- **Double-Click Active/Paused PC → End Session (`src/ui_server/views_grid.rs`):** Double-clicking an **Idle** PC starts Open Time; double-clicking an **Active Open Time** PC stops & opens Checkout immediately; double-clicking an **Active/Paused Prepaid or Member** PC opens a crisp 1-click confirmation modal (`Enter` to confirm, `Esc` to cancel).
+- **Server Quick Hotkeys:** `Esc` closes open modals / clears multi-select; `Space` pauses/resumes the selected PC.
+- **Executive Reports & Daily Tracking (`src/ui_server/views_modals.rs` + `src/db/repo.rs`):** Date range selector (`Today` | `Yesterday` | `7 Days` | `30 Days` | `This Month` | `All Time`), 4 KPI summary cards, pure-`egui` daily revenue bar chart, clickable **Daily Summary** day-by-day table (click any date to drill into its transactions), searchable/filterable **Transactions** with formatted local timestamps, **By Station** revenue & usage hours ranking, **Shift History** with Over/Short cash variance, and Daily / Ledger / Promo CSV exports.
+- **Organized 2-Pane Zero-Scroll Settings:** Left category rail (`General & Billing`, `Client Restrictions`, `Client Hub & Timer`, `Power Saver`, `LAN Auto-Updater`) paired with a direct right settings pane using modern pill toggle switches and live Client sync.
+- **Client UI Redesign (Pure Win32 GDI, `0.00% GPU`, `< 15 MB` RAM):** Shared `BS_OWNERDRAW` flat modern button renderer (`draw_modern_button` in `src/ui_client/mod.rs`) replacing legacy Windows-classic gray buttons across the **Lock Screen** (rounded dark card, active tab pills, Accent Blue primary CTA), **Client Hub** (highlighted active category filters, Accent Blue `Redeem`/`Send`, obsidian-crimson `End Session`), and **Desktop Widget**.
 
 ## Related Notes
 

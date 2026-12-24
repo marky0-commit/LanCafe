@@ -430,12 +430,14 @@ fn render_table_view(
                             let row_resp = ui
                                 .selectable_label(sel, lbl)
                                 .on_hover_text(if sstate == StationState::Idle {
-                                    "Click to select • Ctrl+Click to multi-select • Double-click Idle PC to start Open Time immediately"
+                                    "Click to select • Ctrl+Click multi-select • Double-click Idle PC to start Open Time"
+                                } else if st.session.is_some() {
+                                    "Click to select • Ctrl+Click multi-select • Double-click active PC to End Session / Checkout"
                                 } else {
                                     "Click to select • Ctrl+Click to multi-select"
                                 });
-                            if row_resp.double_clicked() && sstate == StationState::Idle {
-                                quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+                            if row_resp.double_clicked() {
+                                handle_station_double_click(app, st);
                             } else if row_resp.clicked() {
                                 let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                                 handle_station_select_click(app, &st.id, ctrl);
@@ -565,29 +567,36 @@ fn render_cards_view(
                     });
 
                 let painter = ui.painter().with_clip_rect(rect);
-                painter.rect_filled(rect, 8.0, p.bg_card);
+                let card_bg = if resp.hovered() && !is_sel {
+                    p.bg_card.linear_multiply(1.12)
+                } else {
+                    p.bg_card
+                };
+                painter.rect_filled(rect, 10.0, card_bg);
                 painter.rect_stroke(
                     rect,
-                    8.0,
+                    10.0,
                     Stroke::new(
-                        if is_sel { 2.0_f32 } else { p.border_width },
-                        if is_sel { p.accent } else { p.border },
+                        if is_sel { 1.75_f32 } else { p.border_width },
+                        if is_sel {
+                            p.accent
+                        } else if resp.hovered() {
+                            p.border.linear_multiply(1.45)
+                        } else {
+                            p.border
+                        },
                     ),
                 );
-
-                // Top 4px status accent bar
-                let bar = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 4.0));
-                painter.rect_filled(bar, egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 }, sc);
 
                 // Header row: Name (left) + Status Badge Pill & optional MSG pill (right)
                 let badge_txt = format!("{} {}", sstate.glyph(), sstate.label());
                 let badge_w = (badge_txt.chars().count() as f32 * 6.4 + 14.0).clamp(54.0, 92.0);
                 let badge_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.max.x - 12.0 - badge_w, rect.min.y + 13.0),
+                    egui::pos2(rect.max.x - 12.0 - badge_w, rect.min.y + 12.0),
                     Vec2::new(badge_w, 20.0),
                 );
-                painter.rect_filled(badge_rect, 10.0, sc.linear_multiply(0.18));
-                painter.rect_stroke(badge_rect, 10.0, Stroke::new(1.0_f32, sc.linear_multiply(0.7)));
+                painter.rect_filled(badge_rect, 10.0, sc.linear_multiply(0.16));
+                painter.rect_stroke(badge_rect, 10.0, Stroke::new(1.0_f32, sc.linear_multiply(0.65)));
                 painter.text(
                     badge_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -773,6 +782,8 @@ fn render_cards_view(
                 } else {
                     let hint = if sstate == StationState::Idle {
                         "Click to select • Ctrl+Click multi-select • Double-click to start Open Time • Right-click menu"
+                    } else if st.session.is_some() {
+                        "Click to select • Ctrl+Click multi-select • Double-click to End Session / Checkout • Right-click menu"
                     } else {
                         "Click to select • Ctrl+Click multi-select • Right-click for quick actions"
                     };
@@ -785,8 +796,8 @@ fn render_cards_view(
                         st.ram_mb
                     );
                     let resp = resp.on_hover_text(tip);
-                    if resp.double_clicked() && sstate == StationState::Idle {
-                        quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+                    if resp.double_clicked() {
+                        handle_station_double_click(app, st);
                     } else if resp.clicked() {
                         let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                         handle_station_select_click(app, &st.id, ctrl);
@@ -888,6 +899,41 @@ fn handle_station_select_click(app: &mut ServerConsoleApp, tid: &str, ctrl_held:
         app.selected_terminal_ids.clear();
         app.selected_terminal_ids.insert(tid.to_string());
         app.selected_terminal_id = Some(tid.to_string());
+    }
+}
+
+fn handle_station_double_click(
+    app: &mut ServerConsoleApp,
+    st: &crate::billing::session_sm::StationRuntime,
+) {
+    let sstate = st.state();
+    if sstate == StationState::Idle {
+        quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+        return;
+    }
+    if let Some(ref sess) = st.session {
+        app.selected_terminal_id = Some(st.id.clone());
+        if sess.mode == "open_time" {
+            // Open Time immediately stops and opens the Checkout settlement modal
+            match app
+                .server
+                .stop_session(&st.id, crate::net::protocol::StopReason::CashierStop)
+            {
+                Ok(Some(pc)) => {
+                    app.tendered_pesos = pc.amount_centavos / 100;
+                    app.active_checkout = Some(pc);
+                }
+                Ok(None) => {}
+                Err(e) => app.toast_error = Some(e.to_string()),
+            }
+        } else {
+            // Prepaid / Member: 1-click confirmation modal prevents misclick loss of remaining time
+            app.confirm_end_station = Some((
+                st.id.clone(),
+                st.display_name.clone(),
+                sess.mode.clone(),
+            ));
+        }
     }
 }
 

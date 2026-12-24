@@ -3,7 +3,9 @@ use crate::config::{format_duration_hms, format_pesos_exact, APP_VERSION};
 use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::{AppCatalogEntry, WireMessage};
 use crate::service::launcher::spawn_as_interactive_user;
-use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};
+use crate::ui_client::{
+    attach_win32_tooltip, create_tooltip_host, draw_modern_button, wide, ClientBtnStyle,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -20,15 +22,15 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-// Slate Dark palette matching Server Console
-const COL_BG: COLORREF = rgb(0x0F, 0x14, 0x1B);
-const COL_CARD: COLORREF = rgb(0x16, 0x1D, 0x27);
-const COL_CARD_HOVER: COLORREF = rgb(0x1E, 0x29, 0x38);
-const COL_HEADER: COLORREF = rgb(0x12, 0x18, 0x21);
-const COL_INPUT: COLORREF = rgb(0x1C, 0x25, 0x32);
-const COL_BORDER: COLORREF = rgb(0x2B, 0x37, 0x48);
-const COL_TEXT: COLORREF = rgb(0xEE, 0xF2, 0xF7);
-const COL_MUTED: COLORREF = rgb(0x94, 0xA3, 0xB8);
+// Refined Obsidian Dark palette matching Server Console
+const COL_BG: COLORREF = rgb(0x0B, 0x0F, 0x15);
+const COL_CARD: COLORREF = rgb(0x11, 0x17, 0x22);
+const COL_CARD_HOVER: COLORREF = rgb(0x18, 0x22, 0x33);
+const COL_HEADER: COLORREF = rgb(0x0E, 0x13, 0x1C);
+const COL_INPUT: COLORREF = rgb(0x16, 0x1E, 0x2B);
+const COL_BORDER: COLORREF = rgb(0x24, 0x30, 0x42);
+const COL_TEXT: COLORREF = rgb(0xF1, 0xF5, 0xF9);
+const COL_MUTED: COLORREF = rgb(0x8B, 0x9B, 0xB2);
 const COL_DIM: COLORREF = rgb(0x64, 0x74, 0x8B);
 const COL_ACCENT: COLORREF = rgb(0x3B, 0x82, 0xF6);
 const COL_GREEN: COLORREF = rgb(0x22, 0xC5, 0x5E);
@@ -275,24 +277,24 @@ impl ClientHubWindow {
         let font_small = CreateFontW(12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let br_input = CreateSolidBrush(COL_INPUT);
 
-        // Header controls
+        // Header controls (modern flat owner-drawn buttons!)
         let btn_widget_toggle = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Timer: Compact Pill").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             HUB_W - 294, 14, 166, 30, hwnd, IDC_HUB_WIDGET_TOGGLE as _, hinst, std::ptr::null(),
         );
         let btn_hide = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Hide to Tray").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             HUB_W - 120, 14, 104, 30, hwnd, IDC_HUB_HIDE as _, hinst, std::ptr::null(),
         );
 
         // Category pills (All | Games | Office | Browsers | Tools) + Search + Scan button
-        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT, 76, 48, 30, hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
-        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 54, 76, 66, 30, hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
-        let btn_office = CreateWindowExW(0, btn_cls.as_ptr(), wide("Office").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 126, 76, 62, 30, hwnd, IDC_HUB_CAT_OFFICE as _, hinst, std::ptr::null());
-        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 194, 76, 76, 30, hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
-        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + 276, 76, 56, 30, hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
+        let btn_all = CreateWindowExW(0, btn_cls.as_ptr(), wide("All").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT, 76, 48, 30, hwnd, IDC_HUB_CAT_ALL as _, hinst, std::ptr::null());
+        let btn_game = CreateWindowExW(0, btn_cls.as_ptr(), wide("Games").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 54, 76, 66, 30, hwnd, IDC_HUB_CAT_GAME as _, hinst, std::ptr::null());
+        let btn_office = CreateWindowExW(0, btn_cls.as_ptr(), wide("Office").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 126, 76, 62, 30, hwnd, IDC_HUB_CAT_OFFICE as _, hinst, std::ptr::null());
+        let btn_browser = CreateWindowExW(0, btn_cls.as_ptr(), wide("Browsers").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 194, 76, 76, 30, hwnd, IDC_HUB_CAT_BROWSER as _, hinst, std::ptr::null());
+        let btn_tool = CreateWindowExW(0, btn_cls.as_ptr(), wide("Tools").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + 276, 76, 56, 30, hwnd, IDC_HUB_CAT_TOOL as _, hinst, std::ptr::null());
         let edit_search = CreateWindowExW(
             WS_EX_CLIENTEDGE, edit_cls.as_ptr(), wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
@@ -301,19 +303,19 @@ impl ClientHubWindow {
         SendMessageW(edit_search, EM_SETCUEBANNER, 1, wide("Search games & Office...").as_ptr() as isize);
         let btn_scan = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Scan").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             GRID_LEFT + GRID_W - 64, 76, 64, 30, hwnd, IDC_HUB_SCAN_APPS as _, hinst, std::ptr::null(),
         );
 
         // Pagination footer below game grid
         let page_y = GRID_TOP + (ROWS as i32) * (CARD_H + CARD_GAP) + 8;
-        let btn_prev_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("‹ Prev").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT, page_y, 78, 28, hwnd, IDC_HUB_PREV_PAGE as _, hinst, std::ptr::null());
-        let btn_next_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("Next ›").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, GRID_LEFT + GRID_W - 78, page_y, 78, 28, hwnd, IDC_HUB_NEXT_PAGE as _, hinst, std::ptr::null());
+        let btn_prev_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("‹ Prev").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT, page_y, 78, 28, hwnd, IDC_HUB_PREV_PAGE as _, hinst, std::ptr::null());
+        let btn_next_page = CreateWindowExW(0, btn_cls.as_ptr(), wide("Next ›").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, GRID_LEFT + GRID_W - 78, page_y, 78, 28, hwnd, IDC_HUB_NEXT_PAGE as _, hinst, std::ptr::null());
 
         // Sidebar Card 1: Session End / Logout button
         let btn_end_session = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("End Session").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             SIDEBAR_X + 14, 180, SIDEBAR_W - 28, 34, hwnd, IDC_HUB_END_SESSION as _, hinst, std::ptr::null(),
         );
 
@@ -326,7 +328,7 @@ impl ClientHubWindow {
         SendMessageW(edit_promo, EM_SETCUEBANNER, 1, wide("e.g. CHRISTMAS2026").as_ptr() as isize);
         let btn_redeem = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Redeem").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             SIDEBAR_X + SIDEBAR_W - 84, 276, 70, 30, hwnd, IDC_HUB_PROMO_REDEEM as _, hinst, std::ptr::null(),
         );
 
@@ -339,7 +341,7 @@ impl ClientHubWindow {
         SendMessageW(edit_chat, EM_SETCUEBANNER, 1, wide("Message Cashier...").as_ptr() as isize);
         let btn_chat_send = CreateWindowExW(
             0, btn_cls.as_ptr(), wide("Send").as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
             SIDEBAR_X + SIDEBAR_W - 66, HUB_H - 62, 52, 30, hwnd, IDC_HUB_CHAT_SEND as _, hinst, std::ptr::null(),
         );
 
@@ -727,6 +729,40 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             hide_hub_to_tray(hwnd);
             0
         }
+        WM_DRAWITEM => {
+            if !HUB_PTR.is_null() {
+                let s = &*HUB_PTR;
+                let id = wparam & 0xFFFF;
+                let (style, font, bg) = match id {
+                    IDC_HUB_CAT_ALL => (
+                        if s.category_filter == "All" { ClientBtnStyle::ActiveTab } else { ClientBtnStyle::Secondary },
+                        s.font_bold, COL_BG,
+                    ),
+                    IDC_HUB_CAT_GAME => (
+                        if s.category_filter == "Game" { ClientBtnStyle::ActiveTab } else { ClientBtnStyle::Secondary },
+                        s.font_bold, COL_BG,
+                    ),
+                    IDC_HUB_CAT_OFFICE => (
+                        if s.category_filter == "Office" { ClientBtnStyle::ActiveTab } else { ClientBtnStyle::Secondary },
+                        s.font_bold, COL_BG,
+                    ),
+                    IDC_HUB_CAT_BROWSER => (
+                        if s.category_filter == "Browser" { ClientBtnStyle::ActiveTab } else { ClientBtnStyle::Secondary },
+                        s.font_bold, COL_BG,
+                    ),
+                    IDC_HUB_CAT_TOOL => (
+                        if s.category_filter == "Tool" { ClientBtnStyle::ActiveTab } else { ClientBtnStyle::Secondary },
+                        s.font_bold, COL_BG,
+                    ),
+                    IDC_HUB_END_SESSION => (ClientBtnStyle::Danger, s.font_bold, COL_CARD),
+                    IDC_HUB_PROMO_REDEEM | IDC_HUB_CHAT_SEND => (ClientBtnStyle::Primary, s.font_bold, COL_CARD),
+                    IDC_HUB_WIDGET_TOGGLE | IDC_HUB_HIDE => (ClientBtnStyle::Secondary, s.font_body, COL_HEADER),
+                    _ => (ClientBtnStyle::Secondary, s.font_body, COL_BG),
+                };
+                return draw_modern_button(lparam, style, font, bg);
+            }
+            0
+        }
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) != 0 && !HUB_PTR.is_null() {
                 (*HUB_PTR).unread_chat = 0;
@@ -842,27 +878,27 @@ unsafe extern "system" fn hub_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     IDC_HUB_CAT_ALL => {
                         s.category_filter = "All".into();
                         s.page = 0;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
                     }
                     IDC_HUB_CAT_GAME => {
                         s.category_filter = "Game".into();
                         s.page = 0;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
                     }
                     IDC_HUB_CAT_OFFICE => {
                         s.category_filter = "Office".into();
                         s.page = 0;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
                     }
                     IDC_HUB_CAT_BROWSER => {
                         s.category_filter = "Browser".into();
                         s.page = 0;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
                     }
                     IDC_HUB_CAT_TOOL => {
                         s.category_filter = "Tool".into();
                         s.page = 0;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        RedrawWindow(hwnd, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
                     }
                     IDC_HUB_SCAN_APPS => {
                         s.rescan_apps_requested = true;

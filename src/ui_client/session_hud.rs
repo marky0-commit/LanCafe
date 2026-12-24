@@ -4,7 +4,9 @@ use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::{AppCatalogEntry, WireMessage};
 use crate::service::launcher::spawn_as_interactive_user;
 use crate::ui_client::client_hub::send_end_or_logout_with_confirm;
-use crate::ui_client::{attach_win32_tooltip, create_tooltip_host, wide};
+use crate::ui_client::{
+    attach_win32_tooltip, create_tooltip_host, draw_modern_button, wide, ClientBtnStyle,
+};
 use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -291,8 +293,8 @@ impl SessionHudWindow {
         let font_small = CreateFontW(12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr());
         let br_dark_edit = CreateSolidBrush(rgb(0x1C, 0x25, 0x32));
 
-        let btn_desk_hub = CreateWindowExW(0, btn_cls.as_ptr(), wide("Open Hub").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 12, DESK_WIDGET_H - 38, 120, 28, desk_hwnd, IDC_DESK_OPEN_HUB as _, hinst, std::ptr::null());
-        let btn_desk_end = CreateWindowExW(0, btn_cls.as_ptr(), wide("End Session").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 140, DESK_WIDGET_H - 38, 124, 28, desk_hwnd, IDC_DESK_END_SESSION as _, hinst, std::ptr::null());
+        let btn_desk_hub = CreateWindowExW(0, btn_cls.as_ptr(), wide("Open Hub").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 12, DESK_WIDGET_H - 38, 120, 28, desk_hwnd, IDC_DESK_OPEN_HUB as _, hinst, std::ptr::null());
+        let btn_desk_end = CreateWindowExW(0, btn_cls.as_ptr(), wide("End Session").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 140, DESK_WIDGET_H - 38, 124, 28, desk_hwnd, IDC_DESK_END_SESSION as _, hinst, std::ptr::null());
         SendMessageW(btn_desk_hub, WM_SETFONT, font_ui as usize, 1);
         SendMessageW(btn_desk_end, WM_SETFONT, font_ui as usize, 1);
         let tip_desk = create_tooltip_host(hinst, desk_hwnd);
@@ -747,6 +749,18 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             0
         }
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                let style = match wparam & 0xFFFF {
+                    IDC_DESK_OPEN_HUB => ClientBtnStyle::Primary,
+                    IDC_DESK_END_SESSION => ClientBtnStyle::Danger,
+                    _ => ClientBtnStyle::Secondary,
+                };
+                return draw_modern_button(lparam, style, s.font_ui, rgb(0x11, 0x17, 0x22));
+            }
+            0
+        }
         WM_HOTKEY => {
             if !HUD_PTR.is_null() && wparam as i32 == HOTKEY_TOGGLE_TIMER {
                 toggle_or_restore_pill(&mut *HUD_PTR);
@@ -888,6 +902,18 @@ unsafe extern "system" fn desk_widget_wnd_proc(hwnd: HWND, msg: u32, wparam: WPA
             }
             0
         }
+        WM_DRAWITEM => {
+            if !HUD_PTR.is_null() {
+                let s = &*HUD_PTR;
+                let style = match wparam & 0xFFFF {
+                    IDC_DESK_OPEN_HUB => ClientBtnStyle::Primary,
+                    IDC_DESK_END_SESSION => ClientBtnStyle::Danger,
+                    _ => ClientBtnStyle::Secondary,
+                };
+                return draw_modern_button(lparam, style, s.font_ui, rgb(0x11, 0x17, 0x22));
+            }
+            0
+        }
         WM_COMMAND => {
             if !HUD_PTR.is_null() {
                 let s = &mut *HUD_PTR;
@@ -908,7 +934,7 @@ unsafe extern "system" fn desk_widget_wnd_proc(hwnd: HWND, msg: u32, wparam: WPA
                 let s = &*HUD_PTR;
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let bg = CreateSolidBrush(rgb(0x16, 0x1D, 0x27));
+                let bg = CreateSolidBrush(rgb(0x11, 0x17, 0x22));
                 FillRect(hdc, &rc, bg);
                 DeleteObject(bg);
 

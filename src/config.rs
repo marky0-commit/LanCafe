@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.6.1";
+pub const APP_VERSION: &str = "1.7.0";
 pub const SERVER_EXE_NAME: &str = "LanCafeServer.exe";
 pub const CLIENT_EXE_NAME: &str = "LanCafeClient.exe";
 pub const SETUP_EXE_NAME: &str = "LanCafe-Setup.exe";

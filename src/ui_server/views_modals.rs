@@ -3,6 +3,7 @@ use crate::billing::{
 };
 use crate::config::{format_duration_hms, format_pesos, format_pesos_exact};
 use crate::security::policies::{compute_drive_mask, decode_drive_mask, format_drive_mask_label};
+use crate::ui_server::theme::toggle_switch;
 use crate::ui_server::ServerConsoleApp;
 use egui::{Color32, Context, RichText, ScrollArea, Stroke, Ui};
 
@@ -768,77 +769,525 @@ pub fn render_shift_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     });
 }
 
+fn report_period_bounds_ms(period: u8) -> (i64, i64, &'static str) {
+    use chrono::{Datelike, Duration, Local, TimeZone};
+    let now_local = Local::now();
+    let today_start = Local
+        .with_ymd_and_hms(now_local.year(), now_local.month(), now_local.day(), 0, 0, 0)
+        .single()
+        .unwrap_or(now_local);
+    let tomorrow_start = today_start + Duration::days(1);
+    let end_ms = tomorrow_start.timestamp_millis();
+    match period {
+        0 => (today_start.timestamp_millis(), end_ms, "Today"),
+        1 => (
+            (today_start - Duration::days(1)).timestamp_millis(),
+            today_start.timestamp_millis(),
+            "Yesterday",
+        ),
+        2 => ((today_start - Duration::days(6)).timestamp_millis(), end_ms, "Last 7 Days"),
+        3 => ((today_start - Duration::days(29)).timestamp_millis(), end_ms, "Last 30 Days"),
+        4 => {
+            let month_start = Local
+                .with_ymd_and_hms(now_local.year(), now_local.month(), 1, 0, 0, 0)
+                .single()
+                .unwrap_or(today_start);
+            (month_start.timestamp_millis(), end_ms, "This Month")
+        }
+        _ => (0, end_ms, "All Time"),
+    }
+}
+
+fn day_label_bounds_ms(day_yyyy_mm_dd: &str) -> Option<(i64, i64)> {
+    use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+    let d = NaiveDate::parse_from_str(day_yyyy_mm_dd, "%Y-%m-%d").ok()?;
+    let start = Local
+        .with_ymd_and_hms(d.year(), d.month(), d.day(), 0, 0, 0)
+        .single()?;
+    let end = start + Duration::days(1);
+    Some((start.timestamp_millis(), end.timestamp_millis()))
+}
+
+fn format_local_ts(utc_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(utc_ms)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn friendly_tx_type(raw: &str) -> (&'static str, bool) {
+    match raw {
+        "prepaid_start" => ("Prepaid Start", false),
+        "prepaid_topup" => ("Prepaid Top-Up", false),
+        "open_time_settle" => ("Open Time", false),
+        "member_topup" => ("Member Top-Up", false),
+        "promo_start" => ("Promo", false),
+        "voucher_issue" => ("Voucher", false),
+        "refund" => ("Refund", true),
+        "void" => ("Void", true),
+        _ => ("Other", false),
+    }
+}
+
 pub fn render_reports_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let (db, exports_dir) = {
         let st = app.server.state.lock();
         (st.db.clone(), st.paths.exports_dir.clone())
     };
-    ui.heading("Reports & Ledger");
-    ui.separator();
 
-    let open_shift = db.current_open_shift().ok().flatten();
-    let z = db.compute_z_reading(open_shift.as_ref().map(|s| s.id)).unwrap_or_default();
-
-    egui::Frame::none()
-        .fill(p.bg_card)
-        .stroke(Stroke::new(p.border_width, p.border))
-        .rounding(8.0)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("Net Sales: {}", format_pesos(z.net_sales_centavos)))
-                        .strong()
-                        .size(16.0)
-                        .color(p.prepaid),
-                );
-                ui.separator();
-                ui.label(
-                    RichText::new(format!("Expected Drawer: {}", format_pesos(z.expected_drawer_centavos)))
-                        .color(p.text_muted),
-                );
-                ui.separator();
-                if ui
-                    .button("Export Ledger CSV")
-                    .on_hover_text("Save recent transactions as CSV in the Server exports folder")
-                    .clicked()
-                {
-                    match db.export_ledger_csv(&exports_dir) {
-                        Ok(path) => app.toast_info = Some(format!("Exported CSV: {}", path.display())),
-                        Err(e) => app.toast_error = Some(e.to_string()),
-                    }
-                }
-                if ui
-                    .button("Export Promo CSV")
-                    .on_hover_text("Save event promo code redemption audit log as CSV")
-                    .clicked()
-                {
-                    match db.export_promo_redemptions_csv(&exports_dir) {
-                        Ok(path) => app.toast_info = Some(format!("Exported Promo CSV: {}", path.display())),
-                        Err(e) => app.toast_error = Some(e.to_string()),
-                    }
-                }
-            });
-        });
+    // Header + Period Selector + Exports
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.label(RichText::new("Reports & Analytics").size(18.0).strong().color(p.text_primary));
+        ui.add_space(8.0);
+        for (idx, lbl) in [
+            (0u8, "Today"),
+            (1, "Yesterday"),
+            (2, "7 Days"),
+            (3, "30 Days"),
+            (4, "This Month"),
+            (5, "All Time"),
+        ] {
+            let active = app.report_period == idx && app.report_selected_day.is_none();
+            let btn = egui::Button::new(
+                RichText::new(lbl)
+                    .size(11.5)
+                    .strong()
+                    .color(if active { Color32::WHITE } else { p.text_primary }),
+            )
+            .fill(if active { p.accent } else { p.bg_card })
+            .min_size(egui::vec2(0.0, 28.0));
+            if ui.add(btn).clicked() {
+                app.report_period = idx;
+                app.report_selected_day = None;
+            }
+        }
+        if let Some(ref day) = app.report_selected_day.clone() {
+            ui.separator();
+            ui.label(RichText::new(format!("Day: {day}")).strong().color(p.open_time));
+            if ui.small_button("× Clear Day").clicked() {
+                app.report_selected_day = None;
+            }
+        }
+    });
 
     ui.add_space(8.0);
-    let txs = db.list_recent_ledger(200).unwrap_or_default();
-    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-        egui::Grid::new("ledger_tbl").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
-            for h in ["ID", "Type", "Amount", "Tendered", "Change", "Note"] {
-                ui.label(RichText::new(h).strong().color(p.text_muted));
+
+    let (start_ms, end_ms, period_name) = if let Some(ref day) = app.report_selected_day {
+        if let Some((s, e)) = day_label_bounds_ms(day) {
+            (s, e, "Selected Day")
+        } else {
+            report_period_bounds_ms(app.report_period)
+        }
+    } else {
+        report_period_bounds_ms(app.report_period)
+    };
+
+    let daily_rows = db
+        .compute_daily_sales_breakdown(start_ms, end_ms)
+        .unwrap_or_default();
+    let station_rows = db
+        .compute_station_revenue_breakdown(start_ms, end_ms)
+        .unwrap_or_default();
+
+    let total_net: i64 = daily_rows.iter().map(|d| d.net_sales_centavos).sum();
+    let total_sessions: i64 = daily_rows.iter().map(|d| d.sessions_count).sum();
+    let total_prepaid: i64 = daily_rows.iter().map(|d| d.prepaid_centavos).sum();
+    let total_open: i64 = daily_rows.iter().map(|d| d.open_time_centavos).sum();
+    let total_member: i64 = daily_rows.iter().map(|d| d.member_topup_centavos).sum();
+    let total_promo_v: i64 = daily_rows.iter().map(|d| d.promo_centavos + d.voucher_centavos).sum();
+    let avg_ticket = if total_sessions > 0 {
+        total_net / total_sessions
+    } else {
+        0
+    };
+
+    // Executive KPI Strip (4 balanced equal-width cards)
+    let avail_w = ui.available_width().max(480.0);
+    let kpi_w = ((avail_w - 30.0) / 4.0).max(116.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
+        let kpis = [
+            (
+                format!("Net Revenue ({period_name})"),
+                format_pesos(total_net),
+                format!("{} active day(s)", daily_rows.len()),
+                p.prepaid,
+            ),
+            (
+                "Total Sessions".to_string(),
+                total_sessions.to_string(),
+                format!("Avg {} / session", format_pesos(avg_ticket)),
+                p.accent,
+            ),
+            (
+                "Prepaid & Open Time".to_string(),
+                format!("{} / {}", format_pesos(total_prepaid), format_pesos(total_open)),
+                "Prepaid vs Open Time".to_string(),
+                p.open_time,
+            ),
+            (
+                "Members & Promos".to_string(),
+                format!("{} / {}", format_pesos(total_member), format_pesos(total_promo_v)),
+                "Top-ups vs Bundles/Vouchers".to_string(),
+                p.member,
+            ),
+        ];
+        for (lbl, val, sub, col) in kpis {
+            egui::Frame::none()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(p.border_width, p.border))
+                .rounding(8.0)
+                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(kpi_w - 24.0);
+                    ui.set_max_width(kpi_w - 24.0);
+                    ui.label(RichText::new(lbl).size(11.0).color(p.text_muted));
+                    ui.label(RichText::new(val).size(18.0).strong().color(col));
+                    ui.label(RichText::new(sub).size(10.5).color(p.text_muted));
+                });
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Sub-view Tabs + CSV Export Row
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (idx, lbl) in [
+            (0u8, "Daily Summary"),
+            (1, "Transactions"),
+            (2, "By Station"),
+            (3, "Shift History"),
+        ] {
+            let active = app.report_subtab == idx;
+            let btn = egui::Button::new(
+                RichText::new(lbl)
+                    .size(12.0)
+                    .strong()
+                    .color(if active { Color32::WHITE } else { p.text_primary }),
+            )
+            .fill(if active { p.accent } else { p.bg_card })
+            .min_size(egui::vec2(0.0, 28.0));
+            if ui.add(btn).clicked() {
+                app.report_subtab = idx;
             }
-            ui.end_row();
-            for t in txs {
-                ui.label(t.id.to_string());
-                ui.label(&t.tx_type);
-                ui.label(format_pesos_exact(t.amount_centavos));
-                ui.label(format_pesos_exact(t.tendered_centavos));
-                ui.label(format_pesos_exact(t.change_centavos));
-                ui.label(&t.note);
-                ui.end_row();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(egui::Button::new("Promo CSV").min_size(egui::vec2(0.0, 28.0)))
+                .on_hover_text("Export event promo code redemption audit log to CSV")
+                .clicked()
+            {
+                match db.export_promo_redemptions_csv(&exports_dir) {
+                    Ok(path) => app.toast_info = Some(format!("Exported Promo CSV: {}", path.display())),
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
             }
+            if ui
+                .add(egui::Button::new("Ledger CSV").min_size(egui::vec2(0.0, 28.0)))
+                .on_hover_text("Export detailed transaction ledger to CSV")
+                .clicked()
+            {
+                match db.export_ledger_csv(&exports_dir) {
+                    Ok(path) => app.toast_info = Some(format!("Exported Ledger CSV: {}", path.display())),
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
+            }
+            if ui
+                .add(egui::Button::new("Daily CSV").min_size(egui::vec2(0.0, 28.0)))
+                .on_hover_text("Export day-by-day revenue summary for the selected date range to CSV")
+                .clicked()
+            {
+                match db.export_daily_summary_csv(&exports_dir, start_ms, end_ms) {
+                    Ok(path) => app.toast_info = Some(format!("Exported Daily CSV: {}", path.display())),
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    match app.report_subtab {
+        0 => {
+            // Daily Revenue Bar Chart (pure egui Painter, up to 14 most recent days in chronological order)
+            if !daily_rows.is_empty() {
+                tab_card(p).show(ui, |ui| {
+                    let chart_days: Vec<_> = daily_rows.iter().take(14).rev().collect();
+                    let max_val = chart_days
+                        .iter()
+                        .map(|d| d.net_sales_centavos.max(0))
+                        .max()
+                        .unwrap_or(100)
+                        .max(100);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Daily Revenue Trend").size(12.0).strong().color(p.text_muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Click any day row below to inspect its transactions").size(10.5).color(p.text_muted));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let chart_w = ui.available_width().max(260.0);
+                    let chart_h = 92.0;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(chart_w, chart_h), egui::Sense::hover());
+                    let painter = ui.painter().with_clip_rect(rect);
+                    // Subtle baseline
+                    let base_y = rect.max.y - 18.0;
+                    painter.line_segment(
+                        [egui::pos2(rect.min.x, base_y), egui::pos2(rect.max.x, base_y)],
+                        Stroke::new(1.0_f32, p.border),
+                    );
+                    let n = chart_days.len().max(1);
+                    let slot_w = rect.width() / n as f32;
+                    let bar_w = (slot_w * 0.56).clamp(12.0, 44.0);
+                    let usable_h = (base_y - rect.min.y - 16.0).max(16.0);
+                    for (i, d) in chart_days.iter().enumerate() {
+                        let frac = (d.net_sales_centavos.max(0) as f32 / max_val as f32).clamp(0.0, 1.0);
+                        let bh = (usable_h * frac).max(if d.net_sales_centavos > 0 { 4.0 } else { 1.0 });
+                        let cx = rect.min.x + slot_w * (i as f32 + 0.5);
+                        let bar_rect = egui::Rect::from_min_max(
+                            egui::pos2(cx - bar_w * 0.5, base_y - bh),
+                            egui::pos2(cx + bar_w * 0.5, base_y),
+                        );
+                        painter.rect_filled(bar_rect, 4.0, p.accent);
+                        if d.net_sales_centavos > 0 {
+                            painter.text(
+                                egui::pos2(cx, bar_rect.min.y - 2.0),
+                                egui::Align2::CENTER_BOTTOM,
+                                format_pesos(d.net_sales_centavos),
+                                egui::FontId::proportional(10.0),
+                                p.text_primary,
+                            );
+                        }
+                        let short_date = if d.date_label.len() >= 10 {
+                            &d.date_label[5..10]
+                        } else {
+                            &d.date_label
+                        };
+                        painter.text(
+                            egui::pos2(cx, base_y + 3.0),
+                            egui::Align2::CENTER_TOP,
+                            short_date,
+                            egui::FontId::proportional(10.0),
+                            p.text_muted,
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            // Day-by-Day Table
+            tab_card(p).show(ui, |ui| {
+                if daily_rows.is_empty() {
+                    ui.label(RichText::new("No sales recorded in this date range yet.").color(p.text_muted));
+                } else {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("daily_summary_tbl")
+                            .striped(true)
+                            .min_col_width(72.0)
+                            .spacing([16.0, 7.0])
+                            .show(ui, |ui| {
+                                for h in ["Date", "Sessions", "Prepaid", "Open Time", "Member", "Promos/Vouch", "Refunds", "Net Total"] {
+                                    ui.label(RichText::new(h).strong().size(11.5).color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for d in &daily_rows {
+                                    if ui
+                                        .selectable_label(
+                                            app.report_selected_day.as_deref() == Some(d.date_label.as_str()),
+                                            RichText::new(&d.date_label).monospace().strong(),
+                                        )
+                                        .on_hover_text("Click to inspect all transactions for this calendar day")
+                                        .clicked()
+                                    {
+                                        app.report_selected_day = Some(d.date_label.clone());
+                                        app.report_subtab = 1;
+                                    }
+                                    ui.label(d.sessions_count.to_string());
+                                    ui.label(format_pesos_exact(d.prepaid_centavos));
+                                    ui.label(format_pesos_exact(d.open_time_centavos));
+                                    ui.label(format_pesos_exact(d.member_topup_centavos));
+                                    ui.label(format_pesos_exact(d.promo_centavos + d.voucher_centavos));
+                                    ui.colored_label(
+                                        if d.refund_void_centavos < 0 { p.offline } else { p.text_muted },
+                                        format_pesos_exact(d.refund_void_centavos),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_pesos_exact(d.net_sales_centavos))
+                                            .strong()
+                                            .color(p.prepaid),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+        1 => {
+            // Transactions Tab with Search + Type Filter
+            tab_card(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    ui.label(RichText::new("Type:").size(11.5).color(p.text_muted));
+                    egui::ComboBox::from_id_salt("report_tx_type_filter")
+                        .selected_text(&app.report_tx_filter)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for opt in ["All", "Prepaid", "Open Time", "Member", "Promo", "Voucher", "Refund/Void"] {
+                                ui.selectable_value(&mut app.report_tx_filter, opt.to_string(), opt);
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.report_search)
+                            .hint_text("Search note or ID...")
+                            .desired_width(200.0),
+                    );
+                });
+                ui.add_space(6.0);
+                let txs = db
+                    .list_ledger_in_range(start_ms, end_ms, Some(&app.report_tx_filter), &app.report_search, 300)
+                    .unwrap_or_default();
+                if txs.is_empty() {
+                    ui.label(RichText::new("No matching transactions in this range.").color(p.text_muted));
+                } else {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("ledger_tbl")
+                            .striped(true)
+                            .min_col_width(68.0)
+                            .spacing([16.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in ["Date & Time", "Type", "Amount", "Tendered", "Change", "Note"] {
+                                    ui.label(RichText::new(h).strong().size(11.5).color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for t in txs {
+                                    let (friendly, is_neg) = friendly_tx_type(&t.tx_type);
+                                    ui.label(RichText::new(format_local_ts(t.created_utc_ms)).monospace().size(11.5).color(p.text_muted));
+                                    ui.colored_label(if is_neg { p.offline } else { p.accent }, friendly);
+                                    ui.label(
+                                        RichText::new(format_pesos_exact(t.amount_centavos))
+                                            .strong()
+                                            .color(if t.amount_centavos < 0 { p.offline } else { p.text_primary }),
+                                    );
+                                    ui.label(format_pesos_exact(t.tendered_centavos));
+                                    ui.label(format_pesos_exact(t.change_centavos));
+                                    ui.label(&t.note);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+        2 => {
+            // Per-PC Revenue & Hours Breakdown (Feature B)
+            tab_card(p).show(ui, |ui| {
+                if station_rows.is_empty() {
+                    ui.label(RichText::new("No station sessions recorded in this date range yet.").color(p.text_muted));
+                } else {
+                    let grand_c: i64 = station_rows.iter().map(|s| s.total_centavos.max(0)).sum::<i64>().max(1);
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("station_rev_tbl")
+                            .striped(true)
+                            .min_col_width(88.0)
+                            .spacing([18.0, 7.0])
+                            .show(ui, |ui| {
+                                for h in ["Station", "Sessions", "Total Usage", "Revenue", "Share"] {
+                                    ui.label(RichText::new(h).strong().size(11.5).color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for s in &station_rows {
+                                    let hrs = s.total_seconds / 3600;
+                                    let mins = (s.total_seconds % 3600) / 60;
+                                    let pct = (s.total_centavos.max(0) as f32 / grand_c as f32) * 100.0;
+                                    ui.label(RichText::new(&s.display_name).strong());
+                                    ui.label(s.session_count.to_string());
+                                    ui.label(RichText::new(format!("{hrs}h {mins:02}m")).monospace());
+                                    ui.label(RichText::new(format_pesos_exact(s.total_centavos)).strong().color(p.prepaid));
+                                    ui.label(format!("{pct:.1}%"));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+        _ => {
+            // Shift History Tab
+            let shifts = db.list_shifts(100).unwrap_or_default();
+            tab_card(p).show(ui, |ui| {
+                if shifts.is_empty() {
+                    ui.label(RichText::new("No cashier shifts recorded yet. Open a shift from the Shift tab.").color(p.text_muted));
+                } else {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("shift_hist_tbl")
+                            .striped(true)
+                            .min_col_width(72.0)
+                            .spacing([14.0, 7.0])
+                            .show(ui, |ui| {
+                                for h in ["Shift", "Cashier", "Opened", "Closed", "Float", "Expected", "Counted", "Variance"] {
+                                    ui.label(RichText::new(h).strong().size(11.5).color(p.text_muted));
+                                }
+                                ui.end_row();
+                                for sh in shifts {
+                                    ui.label(RichText::new(format!("#{}", sh.id)).monospace());
+                                    ui.label(&sh.cashier_name);
+                                    ui.label(RichText::new(format_local_ts(sh.opened_utc_ms)).size(11.5).color(p.text_muted));
+                                    ui.label(
+                                        RichText::new(
+                                            sh.closed_utc_ms
+                                                .map(format_local_ts)
+                                                .unwrap_or_else(|| "OPEN".into()),
+                                        )
+                                        .size(11.5)
+                                        .color(if sh.closed_utc_ms.is_none() { p.prepaid } else { p.text_muted }),
+                                    );
+                                    ui.label(format_pesos_exact(sh.opening_float_centavos));
+                                    ui.label(format_pesos_exact(sh.expected_cash_centavos));
+                                    if let Some(counted) = sh.counted_cash_centavos {
+                                        let diff = counted - sh.expected_cash_centavos;
+                                        ui.label(format_pesos_exact(counted));
+                                        let col = if diff == 0 {
+                                            p.prepaid
+                                        } else if diff > 0 {
+                                            p.accent
+                                        } else {
+                                            p.offline
+                                        };
+                                        let sign = if diff > 0 { "+" } else { "" };
+                                        ui.colored_label(col, format!("{sign}{}", format_pesos_exact(diff)));
+                                    } else {
+                                        ui.label("—");
+                                        ui.label("—");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        }
+    }
+}
+
+fn setting_toggle_row(
+    ui: &mut Ui,
+    p: crate::ui_server::theme::Palette,
+    title: &str,
+    subtitle: &str,
+    value: &mut bool,
+    tooltip: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 56.0).max(160.0));
+            ui.label(RichText::new(title).strong().size(13.0).color(p.text_primary));
+            ui.label(RichText::new(subtitle).size(11.0).color(p.text_muted));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, value, p).on_hover_text(tooltip);
         });
     });
 }
@@ -846,8 +1295,6 @@ pub fn render_reports_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let db = app.server.state.lock().db.clone();
-    ui.heading("Settings & Client OS Restrictions");
-    ui.separator();
 
     let mut pol = app.settings_draft.clone();
     let prev_pol = pol.clone();
@@ -859,317 +1306,551 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let mut hf = letters.contains(&'F');
     let mut hg = letters.contains(&'G');
 
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        // Granular Client Restrictions Card (Live-synced on toggle!)
+    // Clean 2-Pane Professional Settings Layout (Zero Endless Vertical Scroll!)
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Settings").size(18.0).strong().color(p.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Save & Sync All").strong().color(Color32::WHITE))
+                        .fill(p.accent)
+                        .min_size(egui::vec2(132.0, 30.0)),
+                )
+                .on_hover_text("Persist all cafe settings and broadcast live to every connected Client")
+                .clicked()
+            {
+                match db.save_global_policies(&pol) {
+                    Ok(_) => {
+                        app.server.broadcast_policies();
+                        app.toast_info = Some("Settings saved and synced to all connected Clients.".into());
+                    }
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
+            }
+            ui.label(RichText::new("Changes sync live to Clients").size(11.5).color(p.text_muted));
+        });
+    });
+    ui.add_space(8.0);
+
+    let total_w = ui.available_width().max(520.0);
+    let nav_w = 186.0_f32;
+    let body_w = (total_w - nav_w - 12.0).max(300.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+
+        // Left Category Rail
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
             .rounding(8.0)
-            .inner_margin(14.0)
+            .inner_margin(8.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("Client OS Restrictions (Live Sync)").strong().size(15.0));
-                ui.label(RichText::new("Toggling any switch below pushes updates immediately to all connected Clients.").size(11.5).color(p.text_muted));
-                ui.add_space(8.0);
-
-                ui.checkbox(&mut pol.block_task_manager, "Block Task Manager")
-                    .on_hover_text("Sets DisableTaskMgr=1 in HKLM+HKCU, blocks Ctrl+Shift+Esc, and stops Taskmgr.exe / Process Explorer");
-                ui.checkbox(&mut pol.block_control_panel_settings, "Block Control Panel & Windows Settings")
-                    .on_hover_text("Sets NoControlPanel=1 in HKLM+HKCU and blocks SystemSettings.exe (ms-settings:), control.exe, and msconfig.exe");
-                ui.checkbox(&mut pol.block_regedit_shells, "Block Registry Editor & Command Prompt / PowerShell / Terminal")
-                    .on_hover_text("Sets DisableRegistryTools=1 in HKLM+HKCU and blocks regedit.exe, cmd.exe, powershell.exe, pwsh.exe, and wt.exe / Windows Terminal");
-                ui.checkbox(&mut pol.hide_game_drives_enabled, "Hide Game Drives (NoDrives + NoViewOnDrive)")
-                    .on_hover_text("Applies both NoDrives and NoViewOnDrive to HKLM & HKCU and refreshes Explorer immediately without reboot. NTFS file permissions stay normal so games/launchers update freely.");
-
-                ui.add_enabled_ui(pol.hide_game_drives_enabled, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(22.0);
-                        ui.label("Hidden Drives:");
-                        ui.checkbox(&mut hc, "C:").on_hover_text("Hide OS drive C: in File Explorer");
-                        ui.checkbox(&mut hd, "D:").on_hover_text("Hide game drive D: in File Explorer");
-                        ui.checkbox(&mut he, "E:").on_hover_text("Hide game drive E: in File Explorer");
-                        ui.checkbox(&mut hf, "F:").on_hover_text("Hide drive F: in File Explorer");
-                        ui.checkbox(&mut hg, "G:").on_hover_text("Hide drive G: in File Explorer");
-                        letters.clear();
-                        if hc { letters.push('C'); }
-                        if hd { letters.push('D'); }
-                        if he { letters.push('E'); }
-                        if hf { letters.push('F'); }
-                        if hg { letters.push('G'); }
-                        pol.hidden_drives_mask = compute_drive_mask(&letters);
-                        ui.label(RichText::new(format!("Mask {} ({})", pol.hidden_drives_mask, format_drive_mask_label(pol.hidden_drives_mask))).color(p.text_muted));
-                    });
-                });
-
-                ui.add_space(4.0);
-                ui.checkbox(&mut pol.block_alt_tab_when_active, "Block Alt+Tab & Alt+F4 even during active paid sessions")
-                    .on_hover_text("OFF (default): blocked on Lock Screen, allowed while gaming so users can switch apps. ON: always blocked.");
-            });
-
-        ui.add_space(12.0);
-
-        // 1-Click LAN Auto-Updater Card (zero uninstall needed!)
-        egui::Frame::none()
-            .fill(p.bg_card)
-            .stroke(Stroke::new(p.border_width, p.border))
-            .rounding(8.0)
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                let stations = app.server.list_stations_snapshot();
-                let connected_cnt = stations.iter().filter(|s| s.connected).count();
-                let outdated_cnt = stations
-                    .iter()
-                    .filter(|s| s.connected && !s.client_version.is_empty() && s.client_version != crate::config::APP_VERSION)
-                    .count();
-                ui.label(RichText::new("1-Click LAN Client Auto-Updater").strong().size(15.0));
-                ui.label(
-                    RichText::new(format!(
-                        "Server v{}  •  {connected_cnt} connected client(s)  •  {outdated_cnt} update(s) available. Active paid sessions automatically queue the update until the session ends.",
-                        crate::config::APP_VERSION
-                    ))
-                    .size(11.5)
-                    .color(p.text_muted),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("Push LanCafeClient.exe (v{}) to All Clients", crate::config::APP_VERSION))
+                ui.set_min_width(nav_w - 16.0);
+                ui.set_max_width(nav_w - 16.0);
+                let sections = [
+                    (0u8, "General & Billing", "Cafe name, Open Time min"),
+                    (1, "Client Restrictions", "TaskMgr, Drives, Shells"),
+                    (2, "Client Hub & Timer", "Pill, Widget, Chime"),
+                    (3, "Power Saver", "Idle auto-shutdown"),
+                    (4, "LAN Auto-Updater", "Push client updates"),
+                ];
+                for (idx, title, desc) in sections {
+                    let active = app.settings_section == idx;
+                    let fill = if active { p.accent.linear_multiply(0.18) } else { Color32::TRANSPARENT };
+                    let stroke = if active { Stroke::new(1.0_f32, p.accent) } else { Stroke::NONE };
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(nav_w - 38.0);
+                            ui.label(
+                                RichText::new(title)
                                     .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .min_size(egui::vec2(0.0, CTRL_H)),
-                        )
-                        .on_hover_text("Stream the Server's bundled signed LanCafeClient.exe (~1.5 MB) to every connected Client over encrypted LAN")
-                        .clicked()
-                    {
-                        match crate::config::default_client_update_exe() {
-                            Some(exe) => match app.server.push_update_binary(&exe, None) {
-                                Ok(n) => app.toast_info = Some(format!("Pushing LanCafeClient.exe v{} to {n} client(s)...", crate::config::APP_VERSION)),
-                                Err(e) => app.toast_error = Some(e.to_string()),
-                            },
-                            None => app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found. Run LanCafe-Setup.exe Update or use Select Custom LanCafeClient.exe...".into()),
-                        }
+                                    .size(12.5)
+                                    .color(if active { p.accent } else { p.text_primary }),
+                            );
+                            ui.label(RichText::new(desc).size(10.5).color(p.text_muted));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        app.settings_section = idx;
                     }
-                    if ui
-                        .add(egui::Button::new("Select Custom LanCafeClient.exe...").min_size(egui::vec2(0.0, CTRL_H)))
-                        .on_hover_text("Choose a newer LanCafeClient.exe file to verify (SHA-256 + Ed25519 + PE x64) and push to all Clients")
-                        .clicked()
-                    {
-                        if let Some(custom_path) = crate::ui_server::pick_custom_exe_file() {
-                            match app.server.push_update_binary(&custom_path, None) {
-                                Ok(n) => app.toast_info = Some(format!("Pushing {} to {n} client(s)...", custom_path.display())),
-                                Err(e) => app.toast_error = Some(e.to_string()),
-                            }
-                        }
-                    }
-                });
+                    ui.add_space(4.0);
+                }
             });
 
-        ui.add_space(12.0);
-
-        // Customizable Idle Auto-Shutdown (Power Saver) Card
+        // Right Direct Settings Pane
         egui::Frame::none()
             .fill(p.bg_card)
             .stroke(Stroke::new(p.border_width, p.border))
             .rounding(8.0)
-            .inner_margin(14.0)
+            .inner_margin(16.0)
             .show(ui, |ui| {
-                ui.label(RichText::new("Idle Auto-Shutdown (Power Saver)").strong().size(15.0));
-                ui.label(
-                    RichText::new("Shows a 20-second cancelable countdown on the Lock Screen before cleanly shutting down idle PCs (never affects active sessions or Maintenance Mode).")
-                        .size(11.5)
-                        .color(p.text_muted),
-                );
-                ui.add_space(8.0);
-                ui.checkbox(&mut pol.idle_shutdown_enabled, "Enable Idle Auto-Shutdown")
-                    .on_hover_text("Automatically shut down locked/idle Client PCs after the timeout below");
-                ui.add_enabled_ui(pol.idle_shutdown_enabled, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                        ui.label("Timeout:");
-                        for m in [5i64, 10, 15, 30] {
-                            let active = pol.idle_shutdown_minutes == m;
-                            let btn = egui::Button::new(format!("{m} min"))
-                                .fill(if active { p.accent } else { p.bg_panel })
-                                .min_size(egui::vec2(64.0, 28.0));
+                ui.set_min_width(body_w - 32.0);
+                ui.set_max_width(body_w - 32.0);
+
+                match app.settings_section {
+                    0 => {
+                        ui.label(RichText::new("General Cafe & Open Time Billing").strong().size(15.0));
+                        ui.add_space(10.0);
+                        egui::Grid::new("settings_general_grid")
+                            .num_columns(2)
+                            .spacing([20.0, 12.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Cafe Name").strong())
+                                    .on_hover_text("Displayed on Server console and Client Lock Screen");
+                                ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(260.0));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Open Time Starting Charge").strong())
+                                    .on_hover_text("Minimum peso amount billed for Open Time sessions (e.g. ₱5 covers first 30m at ₱1/6m and only climbs above ₱5 after 30m). Synced with Rates & Promos.");
+                                {
+                                    let def_tariff = db.default_tariff().ok();
+                                    let cur_rate_s = def_tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+                                    let cur_min_p = def_tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(5);
+                                    let mut draft_min_p = cur_min_p;
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                            for preset in [1i64, 5, 10, 15, 20] {
+                                                let active = draft_min_p == preset;
+                                                let btn = egui::Button::new(format!("₱{preset}"))
+                                                    .fill(if active { p.accent } else { p.bg_panel })
+                                                    .min_size(egui::vec2(42.0, 26.0));
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_text(format!("Set Open Time starting minimum to ₱{preset}"))
+                                                    .clicked()
+                                                {
+                                                    draft_min_p = preset;
+                                                }
+                                            }
+                                            ui.add(egui::DragValue::new(&mut draft_min_p).range(0..=500).prefix("₱"))
+                                                .on_hover_text("Custom minimum Open Time starting charge (₱0–₱500)");
+                                        });
+                                        let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
+                                        ui.label(
+                                            RichText::new(if draft_min_p > 0 {
+                                                format!("Starts at ₱{draft_min_p} (covers first {inc_m} min, climbs after)")
+                                            } else {
+                                                "No minimum floor (bills per-peso from minute 1)".into()
+                                            })
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    if draft_min_p != cur_min_p {
+                                        let t_name = def_tariff
+                                            .as_ref()
+                                            .map(|t| t.name.clone())
+                                            .unwrap_or_else(|| "Standard Rate".into());
+                                        if db.upsert_tariff(Some(1), &t_name, cur_rate_s, draft_min_p, true).is_ok() {
+                                            app.edit_rate_seconds = cur_rate_s;
+                                            app.edit_min_open_pesos = draft_min_p;
+                                            app.server.broadcast_policies();
+                                            let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
+                                            app.toast_info = Some(format!(
+                                                "Open Time starting charge set to ₱{draft_min_p} (covers first {inc_m}m)."
+                                            ));
+                                        }
+                                    }
+                                }
+                                ui.end_row();
+
+                                ui.label(RichText::new("Open Time Cancel Grace").strong())
+                                    .on_hover_text("Allows voiding accidental Open Time starts at ₱0 within this window");
+                                ui.add(egui::DragValue::new(&mut pol.cancel_grace_seconds).range(0..=300).suffix(" sec"));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Process Allowlist (CSV)").strong())
+                                    .on_hover_text("Comma-separated executable names spared during watchdog & session-end cleanup");
+                                ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width((body_w - 220.0).clamp(180.0, 420.0)));
+                                ui.end_row();
+                            });
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Auto-Approve New LAN Clients (TOFU)",
+                            "Automatically trust and pair newly discovered Client PCs on this LAN.",
+                            &mut pol.auto_approve_clients,
+                            "Automatically approve newly discovered LAN client PCs",
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Database Auto-Backup: Active (rolling 7-day daily snapshots saved in data\\backups\\).")
+                                .size(11.0)
+                                .color(p.prepaid),
+                        );
+                    }
+                    1 => {
+                        ui.label(RichText::new("Client OS Restrictions (Live Sync)").strong().size(15.0));
+                        ui.add_space(10.0);
+
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Block Task Manager",
+                            "Sets DisableTaskMgr in HKLM+HKCU, blocks Ctrl+Shift+Esc, and stops Taskmgr / Process Explorer.",
+                            &mut pol.block_task_manager,
+                            "Block Task Manager on non-maintenance Client PCs",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Block Control Panel & Windows Settings",
+                            "Blocks SystemSettings.exe (ms-settings:), control.exe, and msconfig.exe.",
+                            &mut pol.block_control_panel_settings,
+                            "Block Control Panel & Windows Settings",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Block Registry Editor, CMD, PowerShell & Terminal",
+                            "Silently blocks regedit.exe, cmd.exe, powershell.exe, pwsh.exe, and wt.exe with zero popups.",
+                            &mut pol.block_regedit_shells,
+                            "Block Registry Editor & command shells",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Hide Game Drives (NoDrives + NoViewOnDrive)",
+                            "Hides selected drives in Explorer without restricting NTFS game update permissions.",
+                            &mut pol.hide_game_drives_enabled,
+                            "Hide game drives in both HKLM & HKCU immediately without reboot",
+                        );
+                        ui.add_enabled_ui(pol.hide_game_drives_enabled, |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+                                ui.label(RichText::new("Hidden Drives:").size(12.0).color(p.text_muted));
+                                ui.checkbox(&mut hc, "C:");
+                                ui.checkbox(&mut hd, "D:");
+                                ui.checkbox(&mut he, "E:");
+                                ui.checkbox(&mut hf, "F:");
+                                ui.checkbox(&mut hg, "G:");
+                                letters.clear();
+                                if hc { letters.push('C'); }
+                                if hd { letters.push('D'); }
+                                if he { letters.push('E'); }
+                                if hf { letters.push('F'); }
+                                if hg { letters.push('G'); }
+                                pol.hidden_drives_mask = compute_drive_mask(&letters);
+                                ui.label(
+                                    RichText::new(format!("({})", format_drive_mask_label(pol.hidden_drives_mask)))
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                );
+                            });
+                        });
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Block Alt+Tab & Alt+F4 During Active Sessions",
+                            "OFF (default): allowed while gaming; always blocked on the Lock Screen.",
+                            &mut pol.block_alt_tab_when_active,
+                            "Block Alt+Tab and Alt+F4 even during paid sessions",
+                        );
+                    }
+                    2 => {
+                        ui.label(RichText::new("Client Hub, Timer Pill & Session Controls").strong().size(15.0));
+                        ui.add_space(10.0);
+
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Auto-Open Client Hub on Session Start",
+                            "Opens the LanCafe Games hub automatically when a customer logs in or starts.",
+                            &mut pol.client_auto_open_hub,
+                            "Auto-open Client Hub when a session starts",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Desktop-Only Session Widget (Behind Games)",
+                            "Places the session card at desktop level (HWND_BOTTOM) instead of a topmost pill.",
+                            &mut pol.client_desktop_widget_mode,
+                            "Switch between Compact Topmost Pill and Desktop-Only Session Widget",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Minimal Time-Only Timer Pill",
+                            "Shows only remaining time at bottom-right above taskbar (right-click or tray for menu).",
+                            &mut pol.timer_time_only_mode,
+                            "Toggle ultra-minimal time-only timer pill",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Low-Time Warning Audio Chime",
+                            "Plays a soft notification chime alongside the auto-fading 5m / 1m warning banner.",
+                            &mut pol.low_time_audio_chime,
+                            "Play soft chime on 5m / 1m warning",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Guest / Prepaid Self End Session (2-Step Confirm)",
+                            "Lets customers end their session from Client Hub/widget after a confirmation prompt.",
+                            &mut pol.allow_guest_self_end,
+                            "Allow Prepaid/Open Time customers to end sessions with confirmation",
+                        );
+                        ui.separator();
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Close Launchers & Wipe Clipboard on Session End",
+                            "Automatically closes Steam, Riot, Epic, Battle.net and clears Clipboard on lock.",
+                            &mut pol.close_launchers_on_end,
+                            "Close game launchers and wipe Clipboard when a session ends",
+                        );
+                    }
+                    3 => {
+                        ui.label(RichText::new("Idle Auto-Shutdown (Power Saver)").strong().size(15.0));
+                        ui.add_space(10.0);
+                        setting_toggle_row(
+                            ui,
+                            p,
+                            "Enable Idle Auto-Shutdown",
+                            "Shows a 20-second cancelable countdown on the Lock Screen before shutting down idle PCs (never affects active sessions or Maintenance Mode).",
+                            &mut pol.idle_shutdown_enabled,
+                            "Automatically shut down locked/idle Client PCs after timeout",
+                        );
+                        ui.add_space(12.0);
+                        ui.add_enabled_ui(pol.idle_shutdown_enabled, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                ui.label(RichText::new("Idle Timeout:").strong());
+                                for m in [5i64, 10, 15, 30] {
+                                    let active = pol.idle_shutdown_minutes == m;
+                                    let btn = egui::Button::new(format!("{m} min"))
+                                        .fill(if active { p.accent } else { p.bg_panel })
+                                        .min_size(egui::vec2(64.0, 28.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!("Set idle auto-shutdown timeout to {m} minutes"))
+                                        .clicked()
+                                    {
+                                        pol.idle_shutdown_minutes = m;
+                                    }
+                                }
+                                ui.label("Custom:");
+                                ui.add_sized(
+                                    [86.0, 28.0],
+                                    egui::DragValue::new(&mut pol.idle_shutdown_minutes)
+                                        .range(1..=240)
+                                        .suffix(" min"),
+                                )
+                                .on_hover_text("Custom timeout in minutes (1–240)");
+                            });
+                        });
+                    }
+                    _ => {
+                        let stations = app.server.list_stations_snapshot();
+                        let connected_cnt = stations.iter().filter(|s| s.connected).count();
+                        let outdated_cnt = stations
+                            .iter()
+                            .filter(|s| s.connected && !s.client_version.is_empty() && s.client_version != crate::config::APP_VERSION)
+                            .count();
+                        ui.label(RichText::new("1-Click LAN Client Auto-Updater").strong().size(15.0));
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Server v{}  •  {connected_cnt} connected client(s)  •  {outdated_cnt} update(s) available.\nActive paid sessions automatically queue updates and apply cleanly the moment the session ends.",
+                                crate::config::APP_VERSION
+                            ))
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
                             if ui
-                                .add(btn)
-                                .on_hover_text(format!("Set idle auto-shutdown timeout to {m} minutes"))
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Push LanCafeClient.exe (v{}) to All Clients", crate::config::APP_VERSION))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.accent)
+                                    .min_size(egui::vec2(0.0, CTRL_H)),
+                                )
+                                .on_hover_text("Stream the Server's bundled signed LanCafeClient.exe (~1 MB) to every connected Client over encrypted LAN")
                                 .clicked()
                             {
-                                pol.idle_shutdown_minutes = m;
-                            }
-                        }
-                        ui.label("Custom:");
-                        ui.add_sized([82.0, 28.0], egui::DragValue::new(&mut pol.idle_shutdown_minutes).range(1..=240).suffix(" min"))
-                            .on_hover_text("Custom timeout in minutes (1–240)");
-                    });
-                });
-            });
-
-        ui.add_space(12.0);
-
-        egui::Frame::none()
-            .fill(p.bg_card)
-            .stroke(Stroke::new(p.border_width, p.border))
-            .rounding(8.0)
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("General Cafe, Timer Pill & Session Settings").strong().size(15.0));
-                ui.add_space(8.0);
-                egui::Grid::new("settings_grid").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
-                    let field_w = (ui.available_width() * 0.48).clamp(140.0, 320.0);
-                    ui.label("Cafe Name:")
-                        .on_hover_text("Displayed on Server console and Client Lock Screen");
-                    ui.add(egui::TextEdit::singleline(&mut pol.cafe_name).desired_width(field_w));
-                    ui.end_row();
-
-                    ui.label("Auto-Open Client Hub:")
-                        .on_hover_text("ON (default): opens the LanCafe Games Client Hub automatically whenever a session starts");
-                    ui.checkbox(&mut pol.client_auto_open_hub, "Open Client Hub on session start");
-                    ui.end_row();
-
-                    ui.label("Timer Display Mode:")
-                        .on_hover_text("OFF (default): compact bottom-right topmost pill. ON: Desktop-Only non-topmost session widget (HWND_BOTTOM, behind games). Customers can also toggle inside the Client Hub.");
-                    ui.checkbox(&mut pol.client_desktop_widget_mode, "Desktop-Only Session Widget (Behind Games)");
-                    ui.end_row();
-
-                    ui.label("Minimal Timer Pill (Bottom-Right):")
-                        .on_hover_text("ON (default): shows ONLY remaining time above taskbar (right-click pill or tray icon for Hub & Chat). OFF: shows menu & hide buttons.");
-                    ui.checkbox(&mut pol.timer_time_only_mode, "Time-Only Minimal Mode");
-                    ui.end_row();
-
-                    ui.label("Low-Time Audio Chime:")
-                        .on_hover_text("Play a soft Windows notification chime alongside the top-right auto-fading 5m / 1m warning toast");
-                    ui.checkbox(&mut pol.low_time_audio_chime, "Play soft chime on 5m / 1m warning");
-                    ui.end_row();
-
-                    ui.label("Guest / Prepaid End Session:")
-                        .on_hover_text("ON (default): allows customers to end Prepaid/Open Time sessions from Client Hub/widget/tray after a 2-step confirmation dialog");
-                    ui.checkbox(&mut pol.allow_guest_self_end, "Enable End Session (2-Step Confirm)");
-                    ui.end_row();
-
-                    ui.label("Close Launchers on Session End:")
-                        .on_hover_text("Closes Steam, Riot Client, Epic, and Battle.net + wipes Clipboard when a session finishes");
-                    ui.checkbox(&mut pol.close_launchers_on_end, "Close game launchers & wipe Clipboard");
-                    ui.end_row();
-
-                    ui.label("Open Time Starting Charge:")
-                        .on_hover_text("Minimum peso amount billed for Open Time sessions (e.g. ₱5 covers first 30m at ₱1/6m and only climbs above ₱5 after 30m). Synced with Rates & Promos.");
-                    {
-                        let def_tariff = db.default_tariff().ok();
-                        let cur_rate_s = def_tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
-                        let cur_min_p = def_tariff.as_ref().map(|t| t.min_open_pesos).unwrap_or(5);
-                        let mut draft_min_p = cur_min_p;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                            for preset in [1i64, 5, 10, 15, 20] {
-                                let active = draft_min_p == preset;
-                                let btn = egui::Button::new(format!("₱{preset}"))
-                                    .fill(if active { p.accent } else { p.bg_panel })
-                                    .min_size(egui::vec2(42.0, 26.0));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_text(format!("Set Open Time starting minimum to ₱{preset}"))
-                                    .clicked()
-                                {
-                                    draft_min_p = preset;
+                                match crate::config::default_client_update_exe() {
+                                    Some(exe) => match app.server.push_update_binary(&exe, None) {
+                                        Ok(n) => app.toast_info = Some(format!("Pushing LanCafeClient.exe v{} to {n} client(s)...", crate::config::APP_VERSION)),
+                                        Err(e) => app.toast_error = Some(e.to_string()),
+                                    },
+                                    None => app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found. Run LanCafe-Setup.exe Update or use Select Custom LanCafeClient.exe...".into()),
                                 }
                             }
-                            ui.add(egui::DragValue::new(&mut draft_min_p).range(0..=500).prefix("₱"))
-                                .on_hover_text("Custom minimum Open Time starting charge (₱0–₱500)");
-                            let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
-                            ui.label(
-                                RichText::new(if draft_min_p > 0 {
-                                    format!("(covers first {inc_m}m, climbs after)")
-                                } else {
-                                    "(no minimum floor)".into()
-                                })
-                                .size(11.5)
-                                .color(p.text_muted),
-                            );
-                        });
-                        if draft_min_p != cur_min_p {
-                            let t_name = def_tariff
-                                .as_ref()
-                                .map(|t| t.name.clone())
-                                .unwrap_or_else(|| "Standard Rate".into());
-                            if db.upsert_tariff(Some(1), &t_name, cur_rate_s, draft_min_p, true).is_ok() {
-                                app.edit_rate_seconds = cur_rate_s;
-                                app.edit_min_open_pesos = draft_min_p;
-                                app.server.broadcast_policies();
-                                let inc_m = open_time_included_minutes(cur_rate_s, draft_min_p);
-                                app.toast_info = Some(format!(
-                                    "Open Time starting charge set to ₱{draft_min_p} (covers first {inc_m}m)."
-                                ));
+                            if ui
+                                .add(egui::Button::new("Select Custom LanCafeClient.exe...").min_size(egui::vec2(0.0, CTRL_H)))
+                                .on_hover_text("Choose a newer LanCafeClient.exe file to verify (SHA-256 + Ed25519 + PE x64) and push to all Clients")
+                                .clicked()
+                            {
+                                if let Some(custom_path) = crate::ui_server::pick_custom_exe_file() {
+                                    match app.server.push_update_binary(&custom_path, None) {
+                                        Ok(n) => app.toast_info = Some(format!("Pushing {} to {n} client(s)...", custom_path.display())),
+                                        Err(e) => app.toast_error = Some(e.to_string()),
+                                    }
+                                }
                             }
-                        }
+                        });
                     }
-                    ui.end_row();
-
-                    ui.label("Open Time Cancel Grace (sec):")
-                        .on_hover_text("Allows voiding accidental Open Time starts at ₱0 within this window");
-                    ui.add(egui::DragValue::new(&mut pol.cancel_grace_seconds).range(0..=300));
-                    ui.end_row();
-
-                    ui.label("TOFU Client Auto-Approve:")
-                        .on_hover_text("Automatically approve newly discovered LAN client PCs");
-                    ui.checkbox(&mut pol.auto_approve_clients, "Auto-approve new LAN PCs");
-                    ui.end_row();
-
-                    ui.label("Process Allowlist (CSV):")
-                        .on_hover_text("Comma-separated executable names spared during watchdog & session-end cleanup");
-                    let csv_w = (ui.available_width() - 24.0).clamp(160.0, 420.0);
-                    ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width(csv_w));
-                    ui.end_row();
-                });
-            });
-
-        // Instant live sync whenever any restriction, timer pill, chime, or idle-shutdown setting changes
-        let restrictions_changed = pol.block_task_manager != prev_pol.block_task_manager
-            || pol.block_control_panel_settings != prev_pol.block_control_panel_settings
-            || pol.block_regedit_shells != prev_pol.block_regedit_shells
-            || pol.hide_game_drives_enabled != prev_pol.hide_game_drives_enabled
-            || pol.hidden_drives_mask != prev_pol.hidden_drives_mask
-            || pol.block_alt_tab_when_active != prev_pol.block_alt_tab_when_active
-            || pol.timer_time_only_mode != prev_pol.timer_time_only_mode
-            || pol.client_auto_open_hub != prev_pol.client_auto_open_hub
-            || pol.client_desktop_widget_mode != prev_pol.client_desktop_widget_mode
-            || pol.allow_guest_self_end != prev_pol.allow_guest_self_end
-            || pol.low_time_audio_chime != prev_pol.low_time_audio_chime
-            || pol.idle_shutdown_enabled != prev_pol.idle_shutdown_enabled
-            || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes;
-
-        app.settings_draft = pol.clone();
-        if restrictions_changed {
-            if db.save_global_policies(&pol).is_ok() {
-                app.server.broadcast_policies();
-                app.toast_info = Some("Setting updated and synced live to all Clients.".into());
-            }
-        }
-
-        ui.add_space(12.0);
-        if ui
-            .add(egui::Button::new(RichText::new("Save & Sync All Settings").strong()))
-            .on_hover_text("Persist all cafe settings and broadcast policies to every connected Client")
-            .clicked()
-        {
-            match db.save_global_policies(&pol) {
-                Ok(_) => {
-                    app.server.broadcast_policies();
-                    app.toast_info = Some("Settings saved and synced to all connected Clients.".into());
                 }
-                Err(e) => app.toast_error = Some(e.to_string()),
-            }
-        }
+            });
     });
+
+    // Instant live sync whenever any toggle or timeout changes
+    let live_changed = pol.block_task_manager != prev_pol.block_task_manager
+        || pol.block_control_panel_settings != prev_pol.block_control_panel_settings
+        || pol.block_regedit_shells != prev_pol.block_regedit_shells
+        || pol.hide_game_drives_enabled != prev_pol.hide_game_drives_enabled
+        || pol.hidden_drives_mask != prev_pol.hidden_drives_mask
+        || pol.block_alt_tab_when_active != prev_pol.block_alt_tab_when_active
+        || pol.timer_time_only_mode != prev_pol.timer_time_only_mode
+        || pol.client_auto_open_hub != prev_pol.client_auto_open_hub
+        || pol.client_desktop_widget_mode != prev_pol.client_desktop_widget_mode
+        || pol.allow_guest_self_end != prev_pol.allow_guest_self_end
+        || pol.close_launchers_on_end != prev_pol.close_launchers_on_end
+        || pol.auto_approve_clients != prev_pol.auto_approve_clients
+        || pol.low_time_audio_chime != prev_pol.low_time_audio_chime
+        || pol.idle_shutdown_enabled != prev_pol.idle_shutdown_enabled
+        || pol.idle_shutdown_minutes != prev_pol.idle_shutdown_minutes;
+
+    app.settings_draft = pol.clone();
+    if live_changed {
+        if db.save_global_policies(&pol).is_ok() {
+            app.server.broadcast_policies();
+            app.toast_info = Some("Setting updated and synced live to all Clients.".into());
+        }
+    }
 }
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     render_live_focus_modal(app, ctx);
+
+    // 1-Click Confirmation Modal when Double-Clicking an Active Prepaid/Member PC
+    if let Some((tid, name, mode)) = app.confirm_end_station.clone() {
+        let p = app.theme.palette();
+        egui::Window::new(format!("End Session — {name}?"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(330.0);
+                let desc = if mode == "member" {
+                    "Log out this Member session and lock the PC? Remaining balance will be saved safely to their wallet."
+                } else {
+                    "End this active Prepaid session and lock the PC? Any unused prepaid time remaining will be cleared."
+                };
+                ui.label(RichText::new(desc).size(12.5).color(p.text_muted));
+                ui.add_space(12.0);
+                let enter_confirm = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Yes, End Session").strong().color(Color32::WHITE))
+                                .fill(p.offline)
+                                .min_size(egui::vec2(148.0, 32.0)),
+                        )
+                        .clicked()
+                        || enter_confirm
+                    {
+                        match app.server.stop_session(&tid, crate::net::protocol::StopReason::CashierStop) {
+                            Ok(Some(pc)) => {
+                                app.tendered_pesos = pc.amount_centavos / 100;
+                                app.active_checkout = Some(pc);
+                            }
+                            Ok(None) => {
+                                app.toast_info = Some(format!("{name}: Session ended (double-click)."));
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                        app.confirm_end_station = None;
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(egui::vec2(96.0, 32.0)))
+                        .clicked()
+                    {
+                        app.confirm_end_station = None;
+                    }
+                });
+            });
+    }
+
+    // Compact Rename Station Modal (keeps Left Inspector zero-scroll!)
+    if app.show_rename_modal {
+        let p = app.theme.palette();
+        let target_id = app.rename_station_for_id.clone();
+        egui::Window::new("Rename Station")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label(
+                    RichText::new("Updates the station label live on the Server and queues a Windows Device Name sync on the Client PC.")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.rename_station_draft)
+                        .hint_text("e.g. PC-01 or VIP-02")
+                        .desired_width(280.0),
+                );
+                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Save Name").strong().color(Color32::WHITE))
+                                .fill(p.accent)
+                                .min_size(egui::vec2(116.0, 30.0)),
+                        )
+                        .clicked()
+                        || submitted
+                    {
+                        if let Some(tid) = target_id {
+                            let target_name = app.rename_station_draft.trim().to_string();
+                            match app.server.rename_station(&tid, &target_name) {
+                                Ok(_) => {
+                                    app.toast_info = Some(format!("Renamed station to '{target_name}'."));
+                                    app.show_rename_modal = false;
+                                }
+                                Err(e) => app.toast_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(egui::vec2(88.0, 30.0)))
+                        .clicked()
+                    {
+                        app.show_rename_modal = false;
+                    }
+                });
+            });
+    }
 
     if app.show_close_confirm_modal {
         let p = app.theme.palette();

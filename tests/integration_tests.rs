@@ -1022,3 +1022,92 @@ fn open_time_starting_minimum_charge_and_live_owner_update() {
     drop(server);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn daily_reports_station_revenue_comp_time_and_rolling_backup() {
+    let scratch = test_scratch_dir("reports_backup_v170");
+    let srv_paths = DataPaths::from_root(scratch.join("server_data"));
+    srv_paths.ensure_dirs().unwrap();
+    let db = Database::open(&srv_paths.db_file).unwrap();
+
+    // Pre-seed 9 fake older daily backups to verify pruning keeps strictly 7
+    let backups_dir = srv_paths.root.join("backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    for d in 1..=9 {
+        std::fs::write(backups_dir.join(format!("lancafe_2025-01-0{d}.db")), b"old").unwrap();
+    }
+
+    let server = LanServer::start(db.clone(), srv_paths.clone(), "127.0.0.1", 0, 0, "ReportCafe".into()).unwrap();
+
+    // Rolling 7-day backup created today's file and pruned down to 7 total
+    let kept: Vec<_> = std::fs::read_dir(&backups_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".db"))
+        .collect();
+    assert_eq!(kept.len(), 7, "Rolling backup must keep at most 7 daily files");
+
+    let cli_paths = DataPaths::from_root(scratch.join("pc01_data"));
+    cli_paths.ensure_dirs().unwrap();
+    let cfg = AppConfig {
+        role: AppRole::Client,
+        station_name: "PC-01".into(),
+        udp_port: server.udp_port,
+        tcp_port: server.tcp_port,
+        manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+        ..AppConfig::default()
+    };
+    let client = LanClient::start_with_hw_salt(
+        cfg,
+        cli_paths,
+        LockExecutionMode::SimulatedHeadless,
+        Some(Ipv4Addr::LOCALHOST),
+        SecurityJournal::new(),
+        Some("reports-pc01".into()),
+    )
+    .unwrap();
+
+    let mut pc1_opt = None;
+    for _ in 0..80 {
+        if let Some(s) = server.list_stations_snapshot().into_iter().find(|s| s.connected) {
+            pc1_opt = Some(s.id);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pc1 = pc1_opt.expect("PC-01 must connect");
+
+    // Start ₱20 Prepaid + add +10 min Free Comp (₱0) -> allocated grows by 600s, net sales stays ₱20!
+    server.start_prepaid(&pc1, 2000, 7200, Some(1), None, 360, "Guest").unwrap();
+    server.adjust_session_time(&pc1, 600, 0).unwrap();
+    {
+        let st = server.state.lock();
+        let sess = st.stations.get(&pc1).unwrap().session.as_ref().unwrap();
+        assert_eq!(sess.allocated_seconds, 7800);
+        assert_eq!(sess.billed_centavos, 2000, "Free Comp (+10m, ₱0) must not inflate cash sales");
+    }
+    let _ = server.stop_session(&pc1, StopReason::CashierStop).unwrap();
+
+    let end_ms = config::now_utc_ms() + 60_000;
+    let daily = db.compute_daily_sales_breakdown(0, end_ms).unwrap();
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0].net_sales_centavos, 2000);
+    assert_eq!(daily[0].prepaid_centavos, 2000);
+    assert_eq!(daily[0].sessions_count, 1);
+
+    let by_station = db.compute_station_revenue_breakdown(0, end_ms).unwrap();
+    assert_eq!(by_station.len(), 1);
+    assert_eq!(by_station[0].display_name, "PC-01");
+    assert_eq!(by_station[0].total_centavos, 2000);
+
+    let csv = db.export_daily_summary_csv(&srv_paths.exports_dir, 0, end_ms).unwrap();
+    let csv_body = std::fs::read_to_string(&csv).unwrap();
+    assert!(csv_body.contains("date,sessions,transactions,prepaid_php"));
+    assert!(csv_body.contains("20.00"));
+
+    client.stop();
+    server.stop();
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

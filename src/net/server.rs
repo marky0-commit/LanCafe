@@ -209,6 +209,7 @@ impl LanServer {
         listener.set_nonblocking(true)?;
 
         // Load known terminals & recover any unfinished sessions from crash/brownout
+        let _ = db.ensure_daily_auto_backup(&paths.db_file, &paths.root.join("backups"), 7);
         let terminals = db.list_terminals().unwrap_or_default();
         let recovered = db.recover_sessions_after_crash().unwrap_or_default();
         let default_min = db.default_tariff().map(|t| t.min_open_pesos).unwrap_or(1);

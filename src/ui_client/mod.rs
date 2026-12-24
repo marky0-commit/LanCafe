@@ -18,11 +18,120 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
-use windows_sys::Win32::UI::Controls::{
-    TTTOOLINFOW, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTF_IDISHWND, TTF_SUBCLASS, TTS_ALWAYSTIP,
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HFONT, PS_SOLID, TRANSPARENT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, SendMessageW, WS_EX_TOPMOST, WS_POPUP};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, TTTOOLINFOW, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTF_IDISHWND,
+    TTF_SUBCLASS, TTS_ALWAYSTIP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetWindowTextW, SendMessageW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientBtnStyle {
+    Primary,
+    Secondary,
+    ActiveTab,
+    Danger,
+    Amber,
+}
+
+const fn c_rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Renders a crisp, modern Obsidian-dark flat Win32 owner-drawn button (`0.00% GPU`)
+/// replacing Windows' legacy light-gray classic `BUTTON` chrome across Lock Screen, Hub & Widget.
+pub unsafe fn draw_modern_button(lparam: LPARAM, style: ClientBtnStyle, font: HFONT, parent_bg: COLORREF) -> isize {
+    if lparam == 0 {
+        return 0;
+    }
+    let dis = &*(lparam as *const DRAWITEMSTRUCT);
+    let hdc = dis.hDC;
+    let rc: RECT = dis.rcItem;
+    let pressed = (dis.itemState & 0x0001) != 0; // ODS_SELECTED
+    let disabled = (dis.itemState & 0x0004) != 0; // ODS_DISABLED
+
+    // Fill outer corners cleanly with parent background
+    let p_br = CreateSolidBrush(parent_bg);
+    FillRect(hdc, &rc, p_br);
+    DeleteObject(p_br);
+
+    let (fill, border, fg) = if disabled {
+        (c_rgb(0x13, 0x1A, 0x26), c_rgb(0x1E, 0x29, 0x3B), c_rgb(0x52, 0x62, 0x77))
+    } else {
+        match style {
+            ClientBtnStyle::Primary => {
+                if pressed {
+                    (c_rgb(0x1D, 0x4E, 0xD8), c_rgb(0x3B, 0x82, 0xF6), c_rgb(0xFF, 0xFF, 0xFF))
+                } else {
+                    (c_rgb(0x25, 0x63, 0xEB), c_rgb(0x3B, 0x82, 0xF6), c_rgb(0xFF, 0xFF, 0xFF))
+                }
+            }
+            ClientBtnStyle::ActiveTab => {
+                if pressed {
+                    (c_rgb(0x1E, 0x3A, 0x68), c_rgb(0x3B, 0x82, 0xF6), c_rgb(0xFF, 0xFF, 0xFF))
+                } else {
+                    (c_rgb(0x1E, 0x3A, 0x5F), c_rgb(0x3B, 0x82, 0xF6), c_rgb(0xF8, 0xFA, 0xFC))
+                }
+            }
+            ClientBtnStyle::Danger => {
+                if pressed {
+                    (c_rgb(0x7F, 0x1D, 0x1D), c_rgb(0xEF, 0x44, 0x44), c_rgb(0xFF, 0xFF, 0xFF))
+                } else {
+                    (c_rgb(0x2A, 0x14, 0x19), c_rgb(0xDC, 0x26, 0x26), c_rgb(0xFC, 0xA5, 0xA5))
+                }
+            }
+            ClientBtnStyle::Amber => {
+                if pressed {
+                    (c_rgb(0xB4, 0x53, 0x09), c_rgb(0xF5, 0x9E, 0x0B), c_rgb(0x0B, 0x0F, 0x15))
+                } else {
+                    (c_rgb(0xF5, 0x9E, 0x0B), c_rgb(0xF5, 0x9E, 0x0B), c_rgb(0x0B, 0x0F, 0x15))
+                }
+            }
+            ClientBtnStyle::Secondary => {
+                if pressed {
+                    (c_rgb(0x22, 0x2D, 0x40), c_rgb(0x3B, 0x82, 0xF6), c_rgb(0xF8, 0xFA, 0xFC))
+                } else {
+                    (c_rgb(0x1A, 0x23, 0x32), c_rgb(0x2A, 0x37, 0x4C), c_rgb(0xE2, 0xE8, 0xF0))
+                }
+            }
+        }
+    };
+
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_br = SelectObject(hdc, br);
+    let old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    let mut text_buf = [0u16; 128];
+    let n = GetWindowTextW(dis.hwndItem, text_buf.as_mut_ptr(), text_buf.len() as i32);
+    if n > 0 {
+        let old_font = if !font.is_null() {
+            SelectObject(hdc, font)
+        } else {
+            std::ptr::null_mut()
+        };
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, fg);
+        let mut tr = rc;
+        DrawTextW(hdc, text_buf.as_ptr(), n, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+    }
+    let _ = EM_SETCUEBANNER;
+    1
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()

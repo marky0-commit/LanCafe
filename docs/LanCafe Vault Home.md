@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.6.1
+status: phase-2-v1.7.0
 updated: 2026-12-24
 ---
 
@@ -121,3 +121,4 @@ Based on real Windows 10/11 VM testing of `v1.4.0`, `v1.4.1` ships four critical
 - [x] **Phase 2 (v1.5.0 / v1.5.1):** Self-extracting `LanCafe-Setup.exe` + dedicated `LanCafeServer.exe` & sub-1 MB `LanCafeClient.exe`, legacy `lancafe.exe` migration, and 3-step NTFS `data\` ACL self-heal
 - [x] **Phase 2 (v1.6.0):** Client install auto-restart, automatic Game & Office discovery (`Office` tab + `[Scan]`), rate-synced partial Prepaid `Give Time`, remote Client IPv4/DNS with 30s safety rollback + `Bulk DNS`, double-click Idle → instant Open Time, and multi-select bulk time
 - [x] **Phase 2 (v1.6.1):** Configurable Open Time starting minimum charge (default `₱5`, 1-click presets & custom value in **Rates & Promos**, **Settings**, and Setup Wizard) + root-cause fix for Client Hub failing to exit/hide (`LanCafeClientSvc` mutex check + silent duplicate `--client-agent` exit + `SC_CLOSE`/`SC_MINIMIZE`/`Esc` hide)
+- [x] **Phase 2 (UI Overhaul & Daily Analytics):** Obsidian minimalist Server & pure Win32 GDI Client redesign (`BS_OWNERDRAW` modern flat buttons), direct zero-scroll Left Station Inspector (`3×2` presets, `Free ₱0` Comp mode, inline Rename modal), double-click Active PC → End Session (with confirmation guard for Prepaid/Member), executive Daily Reports (bar chart, day-by-day drilldown, By Station revenue, Shift History), 2-pane zero-scroll Settings with toggle switches, `Space`/`Esc` hotkeys, and rolling 7-day SQLite auto-backup

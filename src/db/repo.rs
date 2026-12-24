@@ -102,6 +102,29 @@ pub struct VoucherRecord {
     pub redeemed_utc_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailySalesSummary {
+    pub date_label: String, // Local calendar date YYYY-MM-DD
+    pub tx_count: i64,
+    pub sessions_count: i64,
+    pub prepaid_centavos: i64,
+    pub open_time_centavos: i64,
+    pub member_topup_centavos: i64,
+    pub promo_centavos: i64,
+    pub voucher_centavos: i64,
+    pub refund_void_centavos: i64,
+    pub net_sales_centavos: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StationRevenueSummary {
+    pub terminal_id: String,
+    pub display_name: String,
+    pub session_count: i64,
+    pub total_seconds: i64,
+    pub total_centavos: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShiftRecord {
     pub id: i64,
@@ -1827,7 +1850,6 @@ impl Database {
         )
     }
 
-    #[allow(dead_code)]
     pub fn list_shifts(&self, limit: usize) -> AppResult<Vec<ShiftRecord>> {
         let conn = self.inner.lock();
         conn.query_all(
@@ -1837,6 +1859,245 @@ impl Database {
             &[SqlParam::Int(limit as i64)],
             map_shift,
         )
+    }
+
+    pub fn list_ledger_in_range(
+        &self,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        tx_type_filter: Option<&str>,
+        search: &str,
+        limit: usize,
+    ) -> AppResult<Vec<LedgerRecord>> {
+        let conn = self.inner.lock();
+        let rows = conn.query_all(
+            "SELECT id, session_id, shift_id, user_id, tx_type, amount_centavos, tendered_centavos, change_centavos, note, created_utc_ms \
+             FROM ledger_transactions WHERE created_utc_ms >= ?1 AND created_utc_ms < ?2 \
+             ORDER BY created_utc_ms DESC, id DESC LIMIT ?3",
+            &[
+                SqlParam::Int(start_utc_ms),
+                SqlParam::Int(end_utc_ms),
+                SqlParam::Int((limit.max(1) * 4) as i64),
+            ],
+            |r| LedgerRecord {
+                id: r.get_i64(0),
+                session_id: r.get_opt_string(1),
+                shift_id: r.get_opt_i64(2),
+                user_id: r.get_opt_i64(3),
+                tx_type: r.get_string(4),
+                amount_centavos: r.get_i64(5),
+                tendered_centavos: r.get_i64(6),
+                change_centavos: r.get_i64(7),
+                note: r.get_string(8),
+                created_utc_ms: r.get_i64(9),
+            },
+        )?;
+        let q = search.trim().to_ascii_lowercase();
+        let tf = tx_type_filter.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("All"));
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                if let Some(f) = tf {
+                    let ok = match f {
+                        "Prepaid" => matches!(r.tx_type.as_str(), "prepaid_start" | "prepaid_topup"),
+                        "Open Time" => r.tx_type == "open_time_settle",
+                        "Member" => r.tx_type == "member_topup",
+                        "Promo" => r.tx_type == "promo_start",
+                        "Voucher" => r.tx_type == "voucher_issue",
+                        "Refund/Void" => matches!(r.tx_type.as_str(), "refund" | "void"),
+                        other => r.tx_type == other,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                if !q.is_empty() {
+                    let hay = format!("{} {} {}", r.id, r.tx_type, r.note).to_ascii_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// Groups all transactions and completed/active sessions by local calendar day (`YYYY-MM-DD`)
+    /// inside `[start_utc_ms, end_utc_ms)` so the owner gets accurate day-by-day sales tracking.
+    pub fn compute_daily_sales_breakdown(
+        &self,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+    ) -> AppResult<Vec<DailySalesSummary>> {
+        use std::collections::BTreeMap;
+        let conn = self.inner.lock();
+        let tx_rows = conn.query_all(
+            "SELECT tx_type, amount_centavos, created_utc_ms FROM ledger_transactions \
+             WHERE created_utc_ms >= ?1 AND created_utc_ms < ?2 ORDER BY created_utc_ms ASC",
+            &[SqlParam::Int(start_utc_ms), SqlParam::Int(end_utc_ms)],
+            |r| (r.get_string(0), r.get_i64(1), r.get_i64(2)),
+        )?;
+        let sess_rows = conn.query_all(
+            "SELECT started_utc_ms FROM sessions WHERE started_utc_ms >= ?1 AND started_utc_ms < ?2",
+            &[SqlParam::Int(start_utc_ms), SqlParam::Int(end_utc_ms)],
+            |r| r.get_i64(0),
+        )?;
+        drop(conn);
+
+        let mut by_day: BTreeMap<String, DailySalesSummary> = BTreeMap::new();
+        let local_day = |utc_ms: i64| -> String {
+            chrono::DateTime::from_timestamp_millis(utc_ms)
+                .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "unknown".into())
+        };
+
+        for (ty, amt, ts) in tx_rows {
+            let day = local_day(ts);
+            let entry = by_day.entry(day.clone()).or_insert_with(|| DailySalesSummary {
+                date_label: day,
+                ..DailySalesSummary::default()
+            });
+            entry.tx_count += 1;
+            match ty.as_str() {
+                "prepaid_start" | "prepaid_topup" => entry.prepaid_centavos += amt,
+                "open_time_settle" => entry.open_time_centavos += amt,
+                "member_topup" => entry.member_topup_centavos += amt,
+                "promo_start" => entry.promo_centavos += amt,
+                "voucher_issue" => entry.voucher_centavos += amt,
+                "refund" | "void" => entry.refund_void_centavos += amt,
+                _ => {}
+            }
+            entry.net_sales_centavos = entry.prepaid_centavos
+                + entry.open_time_centavos
+                + entry.member_topup_centavos
+                + entry.promo_centavos
+                + entry.voucher_centavos
+                + entry.refund_void_centavos;
+        }
+
+        for ts in sess_rows {
+            let day = local_day(ts);
+            let entry = by_day.entry(day.clone()).or_insert_with(|| DailySalesSummary {
+                date_label: day,
+                ..DailySalesSummary::default()
+            });
+            entry.sessions_count += 1;
+        }
+
+        let mut list: Vec<DailySalesSummary> = by_day.into_values().collect();
+        list.reverse(); // Newest date first
+        Ok(list)
+    }
+
+    /// Per-station revenue and hours summary inside `[start_utc_ms, end_utc_ms)` sorted by revenue descending.
+    pub fn compute_station_revenue_breakdown(
+        &self,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+    ) -> AppResult<Vec<StationRevenueSummary>> {
+        let conn = self.inner.lock();
+        let mut rows = conn.query_all(
+            "SELECT s.terminal_id, COALESCE(t.display_name, s.terminal_id), \
+                    COUNT(s.id), COALESCE(SUM(s.elapsed_seconds), 0), COALESCE(SUM(s.billed_centavos), 0) \
+             FROM sessions s \
+             LEFT JOIN terminals t ON t.id = s.terminal_id \
+             WHERE s.started_utc_ms >= ?1 AND s.started_utc_ms < ?2 AND s.state != 'voided' \
+             GROUP BY s.terminal_id",
+            &[SqlParam::Int(start_utc_ms), SqlParam::Int(end_utc_ms)],
+            |r| StationRevenueSummary {
+                terminal_id: r.get_string(0),
+                display_name: r.get_string(1),
+                session_count: r.get_i64(2),
+                total_seconds: r.get_i64(3),
+                total_centavos: r.get_i64(4),
+            },
+        )?;
+        rows.sort_by(|a, b| {
+            b.total_centavos
+                .cmp(&a.total_centavos)
+                .then_with(|| b.total_seconds.cmp(&a.total_seconds))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        Ok(rows)
+    }
+
+    pub fn export_daily_summary_csv(
+        &self,
+        exports_dir: &Path,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+    ) -> AppResult<PathBuf> {
+        std::fs::create_dir_all(exports_dir)?;
+        let days = self.compute_daily_sales_breakdown(start_utc_ms, end_utc_ms)?;
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let path = exports_dir.join(format!("lancafe_daily_report_{ts}.csv"));
+        let mut out = String::from("date,sessions,transactions,prepaid_php,open_time_php,member_topup_php,promo_php,voucher_php,refund_void_php,net_sales_php\n");
+        for d in days {
+            out.push_str(&format!(
+                "{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}\n",
+                d.date_label,
+                d.sessions_count,
+                d.tx_count,
+                d.prepaid_centavos as f64 / 100.0,
+                d.open_time_centavos as f64 / 100.0,
+                d.member_topup_centavos as f64 / 100.0,
+                d.promo_centavos as f64 / 100.0,
+                d.voucher_centavos as f64 / 100.0,
+                d.refund_void_centavos as f64 / 100.0,
+                d.net_sales_centavos as f64 / 100.0,
+            ));
+        }
+        std::fs::write(&path, out)?;
+        Ok(path)
+    }
+
+    /// Creates a rolling daily SQLite backup inside `<data>\backups\lancafe_YYYY-MM-DD.db`,
+    /// pruning older backups beyond `keep_days` (default 7). Safe, non-blocking, strictly workspace/data-contained.
+    pub fn ensure_daily_auto_backup(
+        &self,
+        db_file: &Path,
+        backups_dir: &Path,
+        keep_days: usize,
+    ) -> AppResult<Option<PathBuf>> {
+        if !db_file.is_file() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(backups_dir)?;
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let target = backups_dir.join(format!("lancafe_{today}.db"));
+        let created = if !target.exists() {
+            {
+                let conn = self.inner.lock();
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+            let tmp = backups_dir.join(format!("lancafe_{today}.db.tmp"));
+            std::fs::copy(db_file, &tmp)?;
+            let _ = std::fs::rename(&tmp, &target);
+            Some(target)
+        } else {
+            None
+        };
+
+        // Prune backups older than `keep_days`
+        let mut files: Vec<PathBuf> = std::fs::read_dir(backups_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("lancafe_") && n.ends_with(".db"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        if files.len() > keep_days.max(1) {
+            let remove_n = files.len() - keep_days.max(1);
+            for old in files.into_iter().take(remove_n) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(created)
     }
 
     pub fn export_ledger_csv(&self, exports_dir: &Path) -> AppResult<PathBuf> {

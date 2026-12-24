@@ -110,6 +110,11 @@ CREATE INDEX IF NOT EXISTS idx_promo_redemptions_term_time ON promo_code_redempt
 | `client_desktop_widget_mode` | `0` | Global default: `0` = Compact Bottom-Right Pill; `1` = Desktop-Only non-topmost widget (`HWND_BOTTOM`) |
 | `client_auto_open_hub` | `1` | `1` = automatically open **LanCafe Client Hub** when a session starts |
 
+### Rolling 7-Day Daily Auto-Backup & Reporting Queries
+
+- **Daily Auto-Backup (`ensure_daily_auto_backup`):** On Server startup, runs a safe `PRAGMA wal_checkpoint(PASSIVE)` and writes a daily snapshot to `<InstallDir>\data\backups\lancafe_YYYY-MM-DD.db`, automatically pruning older backups beyond the 7 most recent days.
+- **Read-Only Daily & Station Analytics (Zero Schema Changes):** `compute_daily_sales_breakdown`, `compute_station_revenue_breakdown`, `list_ledger_in_range`, and `export_daily_summary_csv` aggregate existing `ledger_transactions`, `sessions`, and `shifts` tables cleanly across arbitrary date ranges with 100% backward compatibility.
+
 ## Related Notes
 
 - [[Billing & Session Engine]]

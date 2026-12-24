@@ -47,13 +47,13 @@ impl UiTheme {
     pub fn palette(self) -> Palette {
         match self {
             Self::SlateDark => Palette {
-                bg_canvas: rgb(0x0F, 0x14, 0x1B),
-                bg_panel: rgb(0x16, 0x1D, 0x27),
-                bg_card: rgb(0x1C, 0x25, 0x32),
-                border: rgb(0x2B, 0x37, 0x48),
+                bg_canvas: rgb(0x0B, 0x0F, 0x15),
+                bg_panel: rgb(0x11, 0x17, 0x22),
+                bg_card: rgb(0x16, 0x1E, 0x2B),
+                border: rgb(0x24, 0x30, 0x42),
                 border_width: 1.0,
-                text_primary: rgb(0xEE, 0xF2, 0xF7),
-                text_muted: rgb(0x94, 0xA3, 0xB8),
+                text_primary: rgb(0xF1, 0xF5, 0xF9),
+                text_muted: rgb(0x8B, 0x9B, 0xB2),
                 accent: rgb(0x3B, 0x82, 0xF6),
                 idle: rgb(0x64, 0x74, 0x8B),
                 prepaid: rgb(0x22, 0xC5, 0x5E),
@@ -219,9 +219,46 @@ pub fn apply_theme(ctx: &Context, theme: UiTheme) {
             visuals.selection.stroke = Stroke::new(1.5_f32, Color32::WHITE);
         }
     }
-    visuals.window_rounding = egui::Rounding::same(8.0);
-    visuals.menu_rounding = egui::Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.window_rounding = egui::Rounding::same(10.0);
+    visuals.menu_rounding = egui::Rounding::same(8.0);
     ctx.set_visuals(visuals);
+}
+
+/// Sleek modern pill toggle switch for Settings and preference controls.
+#[cfg(feature = "server")]
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, p: Palette) -> egui::Response {
+    let desired_size = egui::vec2(38.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let radius = 0.5 * rect.height();
+        let bg = if *on {
+            p.accent
+        } else if resp.hovered() {
+            p.border
+        } else {
+            p.bg_panel
+        };
+        ui.painter().rect(
+            rect,
+            radius,
+            bg,
+            Stroke::new(1.0_f32, if *on { p.accent } else { p.border }),
+        );
+        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = egui::pos2(cx, rect.center().y);
+        let knob_col = if *on { Color32::WHITE } else { p.text_muted };
+        ui.painter().circle_filled(center, 0.72 * radius, knob_col);
+    }
+    resp
 }
 
 pub fn apply_font_scale(ctx: &Context, scale_pct: u32) {

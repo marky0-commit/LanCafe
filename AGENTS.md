@@ -14,10 +14,13 @@ These rules apply automatically to **every prompt and task** in the LanCafe work
   - **Installer In-Place Upgrades:** `LanCafe-Setup.exe` must detect previous installations (both legacy `lancafe.exe` and dedicated `v1.5.x+` installs), update binaries/services/shortcuts cleanly, and preserve 100% of `<InstallDir>\data\` (`lancafe.db`, `config.json`, `keys\`, `exports\`).
   - **Additive SQLite & Config Migrations:** All database schema changes must be idempotent (`CREATE TABLE IF NOT EXISTS`, guarded `ALTER TABLE`, `schema_migrations`), and all new `AppConfig` / JSON fields must use `#[serde(default)]` so older `config.json` files always load cleanly.
 
-## 3. Never Guess — Audit First & Ask When Unsure
-- Always read the actual codebase before diagnosing a bug or proposing a feature.
-- Whenever requirements, edge cases, or UX choices are ambiguous, **stop and ask clarifying questions** (with clear recommended defaults) instead of guessing.
-- When the user asks to **plan only / do not code yet**, make zero changes to application source code (`.rs`, `Cargo.toml`, `build.rs`, binaries) until the user explicitly confirms (`"GO"`).
+## 3. Never Guess — Always Audit, Ask First & Wait for `"GO"`
+- **Always audit the actual codebase first** before diagnosing any bug or proposing any change.
+- **Default to Plan & Ask First on every feature or bug-fix request (even if the user does not explicitly say "don't code yet"):**
+  - Make **zero changes** to application source code (`.rs`, `Cargo.toml`, `build.rs`, binaries) until the user explicitly confirms (`"GO"`).
+  - Present the audited root cause / proposed plan, list any assumptions, edge cases, or UX choices, and ask **one concise batch of clarifying questions** (with clear recommended defaults) instead of guessing.
+  - Only skip straight to editing if the user explicitly says `"GO"` or gives an unambiguous one-off instruction (like updating a markdown file).
+- **Never commit, push, bump versions, or publish a GitHub Release** unless the user explicitly asks or confirms `"GO"` for that release.
 
 ## 4. Keep the `docs/` Obsidian Markdown Vault Updated
 - Keep all 9 notes inside `docs/` accurate and aligned with every design decision, fix, and feature release.

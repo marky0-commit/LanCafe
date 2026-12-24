@@ -69,6 +69,7 @@ pub struct ServerConsoleApp {
     pub selected_tariff_id: Option<i64>,
     pub inspector_prepaid: bool,
     pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
+    pub free_comp_mode: bool, // Feature C: Free bonus/comp time (₱0 cash, preserves Shift Z-Reading)
     pub quick_minutes: i64,
     pub quick_pesos: i64,
     pub view_mode: StationViewMode,
@@ -129,6 +130,14 @@ pub struct ServerConsoleApp {
     pub settings_draft: GlobalPolicies,
     pub rename_station_for_id: Option<String>,
     pub rename_station_draft: String,
+    pub show_rename_modal: bool,
+    pub confirm_end_station: Option<(String, String, String)>, // (terminal_id, display_name, mode)
+    pub report_period: u8, // 0=Today, 1=Yesterday, 2=7d, 3=30d, 4=ThisMonth, 5=AllTime
+    pub report_subtab: u8, // 0=Daily, 1=Transactions, 2=ByStation, 3=ShiftHistory
+    pub report_selected_day: Option<String>,
+    pub report_tx_filter: String,
+    pub report_search: String,
+    pub settings_section: u8, // 0=General, 1=Restrictions, 2=HubTimer, 3=Power, 4=Updater
     pub last_header_left_rect: Rect,
     pub last_header_right_rect: Rect,
     pub show_close_confirm_modal: bool,
@@ -158,6 +167,7 @@ impl ServerConsoleApp {
             selected_tariff_id: def_tariff_id,
             inspector_prepaid: true,
             time_add_mode: true,
+            free_comp_mode: false,
             quick_minutes: 60,
             quick_pesos: 10,
             view_mode: StationViewMode::Cards,
@@ -217,6 +227,14 @@ impl ServerConsoleApp {
             settings_draft: pol,
             rename_station_for_id: None,
             rename_station_draft: String::new(),
+            show_rename_modal: false,
+            confirm_end_station: None,
+            report_period: 2, // Default: Last 7 Days for immediate daily trend visibility
+            report_subtab: 0, // Default: Daily Breakdown
+            report_selected_day: None,
+            report_tx_filter: "All".to_string(),
+            report_search: String::new(),
+            settings_section: 0,
             last_header_left_rect: Rect::NOTHING,
             last_header_right_rect: Rect::NOTHING,
             show_close_confirm_modal: false,
@@ -593,12 +611,12 @@ impl ServerConsoleApp {
                 });
             });
 
-        // Zone 4a: Bottom Docked Event Log & Client Chat (clamped relative to viewport height)
-        let log_max_h = (ctx.screen_rect().height() * 0.28).clamp(96.0, 230.0);
+        // Zone 4a: Bottom Docked Event Log & Client Chat (compact so center + inspector never need scrolling)
+        let log_max_h = (ctx.screen_rect().height() * 0.24).clamp(84.0, 200.0);
         egui::TopBottomPanel::bottom("log_panel")
             .resizable(true)
-            .default_height(120.0)
-            .height_range(88.0..=log_max_h)
+            .default_height(98.0)
+            .height_range(76.0..=log_max_h)
             .show(ctx, |ui| {
                 let unread = self.server.state.lock().db.unread_chat_count();
                 ui.horizontal_wrapped(|ui| {
@@ -689,22 +707,61 @@ impl ServerConsoleApp {
                 }
             });
 
-        // Zone 2: Resizable, Scrollable Left Station Inspector
+        // Quick Server Hotkeys (only when no text input is focused)
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if self.confirm_end_station.is_some() {
+                    self.confirm_end_station = None;
+                } else if self.show_rename_modal {
+                    self.show_rename_modal = false;
+                } else if self.focus_live_station_id.is_some() {
+                    self.focus_live_station_id = None;
+                } else if self.show_transfer_modal {
+                    self.show_transfer_modal = false;
+                } else if self.show_share_time_modal {
+                    self.show_share_time_modal = false;
+                } else if self.show_net_cfg_modal {
+                    self.show_net_cfg_modal = false;
+                } else if self.show_bulk_dns_modal {
+                    self.show_bulk_dns_modal = false;
+                } else if self.selected_terminal_ids.len() > 1 || self.multi_select_mode {
+                    self.multi_select_mode = false;
+                    self.selected_terminal_ids.clear();
+                    if let Some(id) = self.selected_terminal_id.clone() {
+                        self.selected_terminal_ids.insert(id);
+                    }
+                }
+            } else if self.active_tab == ServerTab::Stations
+                && self.active_checkout.is_none()
+                && self.confirm_end_station.is_none()
+                && !self.show_rename_modal
+                && !self.show_transfer_modal
+                && !self.show_share_time_modal
+                && !self.show_net_cfg_modal
+                && !self.show_bulk_dns_modal
+                && self.selected_terminal_ids.len() <= 1
+                && ctx.input(|i| i.key_pressed(Key::Space))
+            {
+                if let Some(tid) = self.selected_terminal_id.clone() {
+                    let _ = self.server.toggle_pause(&tid);
+                }
+            }
+        }
+
+        // Zone 2: Direct Zero-Scroll Left Station Inspector
         if self.active_tab == ServerTab::Stations {
             egui::SidePanel::left("station_inspector")
                 .resizable(true)
-                .default_width(304.0)
-                .width_range(288.0..=380.0)
+                .default_width(316.0)
+                .width_range(296.0..=380.0)
                 .frame(
                     egui::Frame::none()
                         .fill(p.bg_panel)
                         .stroke(egui::Stroke::new(1.0_f32, p.border))
-                        .inner_margin(egui::Margin::same(12.0)),
+                        .inner_margin(egui::Margin::same(10.0)),
                 )
                 .show(ctx, |ui| {
-                    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        views_inspector::render_left_inspector(self, ui);
-                    });
+                    views_inspector::render_left_inspector(self, ui);
                 });
         }
 
