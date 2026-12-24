@@ -8,7 +8,7 @@ aliases:
   - Billing
   - Billing Engine
   - Tariffs
-status: phase-2-v1.6.1
+status: phase-2-v1.7.2-beta
 updated: 2026-12-24
 ---
 
@@ -73,6 +73,14 @@ Extends single-use vouchers with reusable **Custom Promo / Event Codes** (e.g., 
   $$\text{MaxSharePesos} = \left\lfloor \frac{S_{\text{rem}}}{s_{\text{peso}}} \right\rfloor, \quad \text{ShareSeconds}(k) = k \times s_{\text{peso}} \quad (1 \le k \le \text{MaxSharePesos})$$
   - Example: `PC-01` has **`17 min`** remaining at `₱1 = 6 min` → `MaxSharePesos = floor(17 / 6) = ₱2` → allowed share amounts are **`₱1 (6 min)`** or **`₱2 (12 min)`** (never odd fractional minutes).
   - Source PC keeps its leftover minutes by default (or locks immediately if `"Lock source PC after sharing"` is checked). Zero new cash is created in `ledger_transactions` (preserving exact Shift Z-Reading totals) and `TIME_SHARED` is recorded in `audit_logs`.
+
+## v1.7.2-beta Atomic 2-PC Seat Swap & Server-Side Member Login
+
+- **Atomic 2-PC Seat Swap (`LanServer::swap_sessions` + `Database::swap_sessions_terminals`):**
+  - Swaps two occupied stations' `sessions.terminal_id` assignments inside a single SQLite transaction, logs `SESSIONS_SWAPPED` in `audit_logs`, swaps in-memory `StationRuntime.session`, and sends `WireMessage::SessionSync` to both Clients (no `SessionStop`, so open games and apps stay running seamlessly).
+  - Works across **all session modes** (`prepaid`, `open_time`, `member`) with **zero seconds reduced or altered** on either PC; only rate-synced **Give Time** reduces the source PC's time when transferring whole-peso increments to another Guest Prepaid station.
+- **Server-Side Member Login (`LanServer::start_member_session_by_id`):**
+  - Allows the cashier to start a registered active Member directly on an Idle PC using their wallet balance (`member_max_playable_seconds`, minimum `₱1`) while enforcing single-PC exclusivity so the same Member cannot be logged in on two PCs simultaneously.
 
 ## Related Notes
 

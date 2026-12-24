@@ -261,7 +261,61 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, p: Palette) -> egui::Resp
     resp
 }
 
-pub fn apply_font_scale(ctx: &Context, scale_pct: u32) {
-    let clamped = scale_pct.clamp(85, 175);
-    ctx.set_zoom_factor(clamped as f32 / 100.0);
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTextSize {
+    Compact,
+    Normal,
+    Large,
+}
+
+#[cfg(feature = "server")]
+impl UiTextSize {
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "compact" => Self::Compact,
+            "large" => Self::Large,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Normal => "normal",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Normal",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn delta_pt(self) -> f32 {
+        match self {
+            Self::Compact => -0.75,
+            Self::Normal => 0.0,
+            Self::Large => 1.5,
+        }
+    }
+}
+
+/// Applies clean font-size scaling (`Compact` / `Normal` / `Large`) while keeping `zoom_factor = 1.0`
+/// so native Windows DPI scaling + responsive layouts never shrink or break.
+#[cfg(feature = "server")]
+pub fn apply_text_size(ctx: &Context, size: UiTextSize) {
+    use egui::{FontFamily, FontId, TextStyle};
+    ctx.set_zoom_factor(1.0);
+    let d = size.delta_pt();
+    ctx.style_mut(|s| {
+        s.text_styles.insert(TextStyle::Small, FontId::new((10.5 + d).max(9.0), FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Body, FontId::new((13.0 + d).max(11.0), FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Button, FontId::new((13.0 + d).max(11.0), FontFamily::Proportional));
+        s.text_styles.insert(TextStyle::Monospace, FontId::new((12.5 + d).max(10.5), FontFamily::Monospace));
+        s.text_styles.insert(TextStyle::Heading, FontId::new((18.0 + d).max(15.0), FontFamily::Proportional));
+    });
 }

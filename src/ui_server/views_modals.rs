@@ -1493,6 +1493,42 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
                                     .on_hover_text("Comma-separated executable names spared during watchdog & session-end cleanup");
                                 ui.add(egui::TextEdit::singleline(&mut pol.app_allowlist_csv).desired_width((body_w - 220.0).clamp(180.0, 420.0)));
                                 ui.end_row();
+
+                                ui.label(RichText::new("Interface Text Size").strong())
+                                    .on_hover_text("Cleanly adjusts Server UI font sizes while preserving native Windows DPI scaling and panel layouts");
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                        for ts in [
+                                            crate::ui_server::theme::UiTextSize::Compact,
+                                            crate::ui_server::theme::UiTextSize::Normal,
+                                            crate::ui_server::theme::UiTextSize::Large,
+                                        ] {
+                                            let active = app.text_size == ts;
+                                            let btn = egui::Button::new(
+                                                RichText::new(ts.label())
+                                                    .strong()
+                                                    .color(if active { Color32::WHITE } else { p.text_primary }),
+                                            )
+                                            .fill(if active { p.accent } else { p.bg_panel })
+                                            .min_size(egui::vec2(76.0, 28.0));
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_text(format!("Set Server UI text size to {}", ts.label()))
+                                                .clicked()
+                                            {
+                                                app.set_text_size(ui.ctx(), ts);
+                                                app.toast_info = Some(format!("Interface text size set to {}.", ts.label()));
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new("Uses native Windows DPI scaling — adjusts text legibility without shrinking panels.")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                                ui.end_row();
                             });
 
                         ui.add_space(12.0);
@@ -1772,6 +1808,202 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
     render_live_focus_modal(app, ctx);
+
+    // Drag-and-Drop Action Choice Modal (Move / Atomic 2-PC Swap / Rate-Synced Give Time)
+    if let Some((src_id, dst_id)) = app.drop_action_popup.clone() {
+        let p = app.theme.palette();
+        let all_stations = app.server.list_stations_snapshot();
+        let src_opt = all_stations.iter().find(|s| s.id == src_id).cloned();
+        let dst_opt = all_stations.iter().find(|s| s.id == dst_id).cloned();
+
+        let title = match (&src_opt, &dst_opt) {
+            (Some(s), Some(d)) => format!("{}  →  {}", s.display_name, d.display_name),
+            _ => "PC Action".into(),
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                let (Some(src), Some(dst)) = (src_opt, dst_opt) else {
+                    ui.label("One of the selected stations is no longer available.");
+                    if ui.button("Close").clicked() {
+                        app.drop_action_popup = None;
+                    }
+                    return;
+                };
+                let Some(ref src_sess) = src.session else {
+                    ui.label(format!("{} no longer has an active session.", src.display_name));
+                    if ui.button("Close").clicked() {
+                        app.drop_action_popup = None;
+                    }
+                    return;
+                };
+
+                let fmt_sess = |s: &crate::billing::session_sm::ActiveSessionView| -> String {
+                    let t = if s.mode == "open_time" {
+                        format_duration_hms(s.elapsed_seconds)
+                    } else {
+                        format_duration_hms(s.remaining_seconds())
+                    };
+                    format!("{} • {} ({t})", s.mode.to_uppercase().replace('_', " "), s.display_label)
+                };
+
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("From {}:  {}", src.display_name, fmt_sess(src_sess)))
+                                .strong()
+                                .size(12.5),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(ref dst_sess) = dst.session {
+                            ui.label(
+                                RichText::new(format!("Target {}:  {}", dst.display_name, fmt_sess(dst_sess)))
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Target {}:  IDLE (Ready)", dst.display_name))
+                                    .size(12.5)
+                                    .color(p.prepaid),
+                            );
+                        }
+                    });
+
+                ui.add_space(12.0);
+                let both_prepaid = src_sess.mode == "prepaid"
+                    && dst
+                        .session
+                        .as_ref()
+                        .map(|d| d.mode == "prepaid")
+                        .unwrap_or(true);
+                let src_max_give_p = if src_sess.mode == "prepaid" {
+                    src_sess.remaining_seconds() / src_sess.rate_seconds_per_peso.max(1)
+                } else {
+                    0
+                };
+
+                if dst.session.is_none() {
+                    // Target is Idle → Full Move (exact time) OR Rate-Synced Give Time
+                    if ui
+                        .add_sized(
+                            egui::vec2(384.0, 36.0),
+                            egui::Button::new(
+                                RichText::new(format!("⇄ Move / Change PC → {}", dst.display_name))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.accent),
+                        )
+                        .on_hover_text("Moves the entire remaining session to the new PC and locks the old PC. Zero seconds lost.")
+                        .clicked()
+                    {
+                        match app.server.transfer_session(&src.id, &dst.id) {
+                            Ok(_) => {
+                                app.selected_terminal_id = Some(dst.id.clone());
+                                app.selected_terminal_ids.clear();
+                                app.selected_terminal_ids.insert(dst.id.clone());
+                                app.toast_info = Some(format!(
+                                    "Moved {} → {} (exact time preserved).",
+                                    src.display_name, dst.display_name
+                                ));
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                        app.drop_action_popup = None;
+                    }
+                    ui.label(
+                        RichText::new(format!("Exact time moves to {} and {} locks cleanly.", dst.display_name, src.display_name))
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    // Target is Occupied → Atomic 2-PC Seat Swap (exact time preserved on BOTH PCs!)
+                    if ui
+                        .add_sized(
+                            egui::vec2(384.0, 36.0),
+                            egui::Button::new(
+                                RichText::new(format!("⇄ Swap PCs ({} ⇄ {})", src.display_name, dst.display_name))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.accent),
+                        )
+                        .on_hover_text("Atomically swaps both customers' timers/modes. Zero seconds reduced; open games stay running.")
+                        .clicked()
+                    {
+                        match app.server.swap_sessions(&src.id, &dst.id) {
+                            Ok(_) => {
+                                app.selected_terminal_id = Some(dst.id.clone());
+                                app.toast_info = Some(format!(
+                                    "Swapped seats: {} ⇄ {} (exact times preserved).",
+                                    src.display_name, dst.display_name
+                                ));
+                            }
+                            Err(e) => app.toast_error = Some(e.to_string()),
+                        }
+                        app.drop_action_popup = None;
+                    }
+                    ui.label(
+                        RichText::new("Exact times preserved on both PCs • Open games stay running.")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                }
+
+                if both_prepaid {
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(src_max_give_p >= 1, |ui| {
+                        if ui
+                            .add_sized(
+                                egui::vec2(384.0, 34.0),
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "⇄ Give Time ({} → {}, Rate-Synced)",
+                                        src.display_name, dst.display_name
+                                    ))
+                                    .strong(),
+                                )
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.prepaid.linear_multiply(0.85))),
+                            )
+                            .on_hover_text("Share whole-peso increments from source PC to target PC (source time reduces by the shared peso amount)")
+                            .clicked()
+                        {
+                            app.share_source_id = Some(src.id.clone());
+                            app.share_target_id = Some(dst.id.clone());
+                            app.share_pesos = 1;
+                            app.share_lock_source = false;
+                            app.drop_action_popup = None;
+                            app.show_share_time_modal = true;
+                        }
+                    });
+                    if src_max_give_p < 1 {
+                        ui.label(
+                            RichText::new("Source PC has less than ₱1 remaining — Give Time unavailable.")
+                                .size(11.0)
+                                .color(p.open_time),
+                        );
+                    }
+                }
+
+                ui.add_space(10.0);
+                if ui
+                    .add_sized(egui::vec2(100.0, 30.0), egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    app.drop_action_popup = None;
+                }
+            });
+    }
 
     // 1-Click Confirmation Modal when Double-Clicking an Active Prepaid/Member PC
     if let Some((tid, name, mode)) = app.confirm_end_station.clone() {
@@ -2147,7 +2379,6 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                     .on_hover_text("Unchecked (default): source PC keeps any leftover loose minutes. Checked: source PC locks immediately.");
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Select Target PC (Idle or Active Prepaid):").strong());
                     let targets: Vec<_> = all_stations
                         .iter()
                         .filter(|t| {
@@ -2159,6 +2390,51 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                                     .unwrap_or(true)
                         })
                         .collect();
+
+                    // If pre-targeted via Drag-and-Drop, show a 1-click direct primary button first!
+                    if let Some(ref pre_tid) = app.share_target_id.clone() {
+                        if let Some(pre_t) = targets.iter().find(|t| &t.id == pre_tid) {
+                            let tag = if pre_t.session.is_some() { "[Active Prepaid]" } else { "[Idle]" };
+                            let direct_lbl = format!(
+                                "Give ₱{} ({}m) → {} Now {tag}",
+                                app.share_pesos,
+                                (app.share_pesos * rate_s) / 60,
+                                pre_t.display_name
+                            );
+                            if ui
+                                .add_sized(
+                                    egui::vec2(360.0, 34.0),
+                                    egui::Button::new(RichText::new(direct_lbl).strong().color(Color32::BLACK))
+                                        .fill(p.prepaid),
+                                )
+                                .clicked()
+                            {
+                                match app.server.share_prepaid_time(
+                                    &src.id,
+                                    &pre_t.id,
+                                    app.share_pesos,
+                                    app.share_lock_source,
+                                ) {
+                                    Ok((shared_s, left_s)) => {
+                                        app.toast_info = Some(format!(
+                                            "Gave {}m (₱{}) from {} → {} ({} left: {}m).",
+                                            shared_s / 60,
+                                            app.share_pesos,
+                                            src.display_name,
+                                            pre_t.display_name,
+                                            src.display_name,
+                                            left_s / 60
+                                        ));
+                                        app.show_share_time_modal = false;
+                                    }
+                                    Err(e) => app.toast_error = Some(e.to_string()),
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+
+                    ui.label(RichText::new("Select Target PC (Idle or Active Prepaid):").strong());
 
                     if targets.is_empty() {
                         ui.colored_label(p.text_muted, "No connected Idle or Prepaid target PCs available.");

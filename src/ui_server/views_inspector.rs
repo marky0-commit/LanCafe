@@ -1,9 +1,10 @@
 use crate::billing::session_sm::StationState;
 use crate::billing::{
-    format_rate_summary, open_time_included_minutes, pesos_for_minutes, prepaid_seconds_for_pesos,
+    format_rate_summary, member_max_playable_seconds, open_time_included_minutes,
+    pesos_for_minutes, prepaid_seconds_for_pesos,
 };
 use crate::config::{format_duration_hms, format_pesos, APP_VERSION};
-use crate::ui_server::ServerConsoleApp;
+use crate::ui_server::{ServerConsoleApp, ServerTab};
 use egui::{Color32, RichText, Stroke, TextWrapMode, Ui, Vec2};
 
 /// Dynamic vertical/typography metrics computed directly from `ui.available_height()`
@@ -364,34 +365,48 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         if st.session.is_none() {
             ui.add_space(m.row_gap);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                 let pre_btn = egui::Button::new(
                     RichText::new("Prepaid")
                         .strong()
                         .size(m.font_btn)
-                        .color(if app.inspector_prepaid { Color32::WHITE } else { p.text_primary }),
+                        .color(if app.inspector_mode == 0 { Color32::WHITE } else { p.text_primary }),
                 )
-                .fill(if app.inspector_prepaid { p.accent } else { p.bg_panel });
+                .fill(if app.inspector_mode == 0 { p.accent } else { p.bg_panel });
                 if ui
-                    .add_sized(Vec2::new(col2_w, m.btn_h), pre_btn)
+                    .add_sized(Vec2::new(col3_w, m.btn_h), pre_btn)
                     .on_hover_text("Pay upfront; PC locks automatically when time reaches 00:00")
                     .clicked()
                 {
-                    app.inspector_prepaid = true;
+                    app.inspector_mode = 0;
                 }
                 let open_btn = egui::Button::new(
                     RichText::new("Open Time")
                         .strong()
                         .size(m.font_btn)
-                        .color(if !app.inspector_prepaid { Color32::BLACK } else { p.text_primary }),
+                        .color(if app.inspector_mode == 1 { Color32::BLACK } else { p.text_primary }),
                 )
-                .fill(if !app.inspector_prepaid { p.open_time } else { p.bg_panel });
+                .fill(if app.inspector_mode == 1 { p.open_time } else { p.bg_panel });
                 if ui
-                    .add_sized(Vec2::new(col2_w, m.btn_h), open_btn)
+                    .add_sized(Vec2::new(col3_w, m.btn_h), open_btn)
                     .on_hover_text("Play first, pay after; starts at configured Open Time minimum")
                     .clicked()
                 {
-                    app.inspector_prepaid = false;
+                    app.inspector_mode = 1;
+                }
+                let mem_btn = egui::Button::new(
+                    RichText::new("Member")
+                        .strong()
+                        .size(m.font_btn)
+                        .color(if app.inspector_mode == 2 { Color32::BLACK } else { p.text_primary }),
+                )
+                .fill(if app.inspector_mode == 2 { p.member } else { p.bg_panel });
+                if ui
+                    .add_sized(Vec2::new(col3_w, m.btn_h), mem_btn)
+                    .on_hover_text("Log in a registered Member directly from the Server using their wallet balance")
+                    .clicked()
+                {
+                    app.inspector_mode = 2;
                 }
             });
         }
@@ -402,7 +417,7 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         .session
         .as_ref()
         .map(|s| s.mode == "prepaid" || s.mode == "member" || s.mode == "open_time")
-        .unwrap_or(app.inspector_prepaid);
+        .unwrap_or(app.inspector_mode == 0);
 
     // 3. Direct Spacious 2×3 Quick Time Card (Dynamically scales with viewport height & DPI!)
     if show_quick_grid {
@@ -636,8 +651,8 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
         });
     }
 
-    // 4. Session Actions Card
-    if st.session.is_some() || state == StationState::PendingApproval || !app.inspector_prepaid {
+    // 4. Session Actions Card (Active Actions / Pending Approval / Open Time Start / Feature C Member Login)
+    if st.session.is_some() || state == StationState::PendingApproval || app.inspector_mode != 0 {
         ui.add_space(m.section_gap);
         section_card(p, m.card_pad).show(ui, |ui| {
             ui.set_min_width(inner_w);
@@ -729,7 +744,7 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         rt.approved = true;
                     }
                 }
-            } else if !app.inspector_prepaid {
+            } else if app.inspector_mode == 1 {
                 let inc_m = open_time_included_minutes(rate_s, min_open);
                 let start_open_lbl = if min_open > 0 {
                     format!("Start Open Time (Min ₱{min_open})")
@@ -758,6 +773,155 @@ pub fn render_left_inspector(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         "Guest",
                     ) {
                         app.toast_error = Some(e.to_string());
+                    }
+                }
+            } else if app.inspector_mode == 2 {
+                // Feature C: Server-Side Member Login (no member password needed by cashier)
+                let members: Vec<_> = app
+                    .server
+                    .state
+                    .lock()
+                    .db
+                    .list_users(Some("member"))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|u| u.is_active)
+                    .collect();
+
+                ui.label(
+                    RichText::new("Member Login (Cashier Start)")
+                        .size(m.font_sub)
+                        .strong()
+                        .color(p.text_muted),
+                );
+                ui.add_space(m.row_gap);
+
+                if members.is_empty() {
+                    ui.label(
+                        RichText::new("No active Member accounts yet.")
+                            .size(m.font_sub)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(m.row_gap);
+                    if ui
+                        .add_sized(
+                            Vec2::new(inner_w, m.btn_h),
+                            egui::Button::new(RichText::new("Open Members Tab →").strong().size(m.font_btn)),
+                        )
+                        .clicked()
+                    {
+                        app.active_tab = ServerTab::Members;
+                    }
+                } else {
+                    if app.selected_member_id.is_none()
+                        || !members.iter().any(|u| Some(u.id) == app.selected_member_id)
+                    {
+                        app.selected_member_id = members.first().map(|u| u.id);
+                    }
+                    let sel_member = members
+                        .iter()
+                        .find(|u| Some(u.id) == app.selected_member_id)
+                        .cloned();
+                    let combo_lbl = sel_member
+                        .as_ref()
+                        .map(|u| format!("{}  —  {}", u.username, format_pesos(u.balance_centavos)))
+                        .unwrap_or_else(|| "Select Member...".into());
+
+                    egui::ComboBox::from_id_salt("inspector_member_picker")
+                        .selected_text(RichText::new(combo_lbl).size(m.font_btn))
+                        .width(inner_w)
+                        .height(220.0)
+                        .show_ui(ui, |ui| {
+                            for u in &members {
+                                let in_use_pc = stations
+                                    .iter()
+                                    .find(|s| s.session.as_ref().and_then(|x| x.user_id) == Some(u.id))
+                                    .map(|s| format!(" [On {}]", s.display_name))
+                                    .unwrap_or_default();
+                                let play_m = member_max_playable_seconds(u.balance_centavos, rate_s) / 60;
+                                let row_lbl = format!(
+                                    "{} — {} ({play_m}m){in_use_pc}",
+                                    u.username,
+                                    format_pesos(u.balance_centavos)
+                                );
+                                if ui
+                                    .selectable_label(Some(u.id) == app.selected_member_id, row_lbl)
+                                    .clicked()
+                                {
+                                    app.selected_member_id = Some(u.id);
+                                }
+                            }
+                        });
+
+                    if let Some(u) = sel_member {
+                        let play_s = member_max_playable_seconds(u.balance_centavos, rate_s);
+                        let already_on = stations
+                            .iter()
+                            .find(|s| s.session.as_ref().and_then(|x| x.user_id) == Some(u.id))
+                            .map(|s| s.display_name.clone());
+                        ui.add_space(m.row_gap);
+                        if let Some(ref pc_name) = already_on {
+                            ui.label(
+                                RichText::new(format!("Already active on {pc_name}"))
+                                    .size(m.font_sub)
+                                    .color(p.open_time),
+                            );
+                        } else if play_s < rate_s {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Wallet {} — top up at least ₱1 in Members tab",
+                                    format_pesos(u.balance_centavos)
+                                ))
+                                .size(m.font_sub)
+                                .color(p.offline),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Wallet: {}  •  Up to {} playable",
+                                    format_pesos(u.balance_centavos),
+                                    format_duration_hms(play_s)
+                                ))
+                                .size(m.font_sub)
+                                .color(p.member),
+                            );
+                        }
+                        ui.add_space(m.row_gap);
+                        let can_start = already_on.is_none() && play_s >= rate_s;
+                        ui.add_enabled_ui(can_start, |ui| {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(inner_w, m.cta_h),
+                                    egui::Button::new(
+                                        RichText::new(format!("▶ Start Member '{}'", u.username))
+                                            .strong()
+                                            .size(m.font_btn)
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(p.member),
+                                )
+                                .on_hover_text("Unlock this PC directly into the Member's session using their wallet balance")
+                                .clicked()
+                            {
+                                match app.server.start_member_session_by_id(
+                                    &st.id,
+                                    u.id,
+                                    active_tariff.as_ref().map(|t| t.id),
+                                    rate_s,
+                                    min_open,
+                                ) {
+                                    Ok(_) => {
+                                        app.toast_info = Some(format!(
+                                            "{}: Started Member '{}' ({}).",
+                                            st.display_name,
+                                            u.username,
+                                            format_pesos(u.balance_centavos)
+                                        ));
+                                    }
+                                    Err(e) => app.toast_error = Some(e.to_string()),
+                                }
+                            }
+                        });
                     }
                 }
             }

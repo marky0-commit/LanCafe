@@ -1111,3 +1111,140 @@ fn daily_reports_station_revenue_comp_time_and_rolling_backup() {
     drop(server);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn atomic_session_swap_and_server_side_member_login() {
+    let scratch = test_scratch_dir("v172_swap_member");
+    let srv_paths = DataPaths::from_root(scratch.join("srv").join("data"));
+    let cli1_paths = DataPaths::from_root(scratch.join("cli1").join("data"));
+    let cli2_paths = DataPaths::from_root(scratch.join("cli2").join("data"));
+    let cli3_paths = DataPaths::from_root(scratch.join("cli3").join("data"));
+    srv_paths.ensure_dirs().unwrap();
+    cli1_paths.ensure_dirs().unwrap();
+    cli2_paths.ensure_dirs().unwrap();
+    cli3_paths.ensure_dirs().unwrap();
+
+    let db = Database::open(&srv_paths.db_file).unwrap();
+    let rich_uid = db.create_user("marky_vip", "pass1234", "member", "Marky", 2500).unwrap();
+    let broke_uid = db.create_user("empty_user", "pass1234", "member", "Broke", 50).unwrap();
+    let server = LanServer::start(db.clone(), srv_paths, "127.0.0.1", 0, 0, "CafeV172".into()).unwrap();
+
+    let mk_client = |name: &str, paths: DataPaths, salt: &str| {
+        LanClient::start_with_hw_salt(
+            AppConfig {
+                role: AppRole::Client,
+                station_name: name.into(),
+                manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+                ..AppConfig::default()
+            },
+            paths,
+            LockExecutionMode::SimulatedHeadless,
+            Some(Ipv4Addr::LOCALHOST),
+            SecurityJournal::new(),
+            Some(salt.into()),
+        )
+        .unwrap()
+    };
+
+    let c1 = mk_client("PC-01", cli1_paths, "v172-pc01");
+    let c2 = mk_client("PC-02", cli2_paths, "v172-pc02");
+    let c3 = mk_client("PC-03", cli3_paths, "v172-pc03");
+
+    let mut all_up = false;
+    for _ in 0..100 {
+        let snaps = server.list_stations_snapshot();
+        if snaps.len() == 3 && snaps.iter().all(|s| s.connected) {
+            all_up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(all_up, "All 3 clients must connect");
+
+    let snaps = server.list_stations_snapshot();
+    let pc1 = snaps.iter().find(|s| s.display_name == "PC-01").unwrap().id.clone();
+    let pc2 = snaps.iter().find(|s| s.display_name == "PC-02").unwrap().id.clone();
+    let pc3 = snaps.iter().find(|s| s.display_name == "PC-03").unwrap().id.clone();
+
+    // 1. Start Prepaid on PC-01 (allocated=3600s) and Open Time on PC-02
+    let rec1 = server.start_prepaid(&pc1, 1000, 3600, Some(1), None, 360, "Guest").unwrap();
+    let rec2 = server.start_open_time(&pc2, Some(1), 360, 5, "Guest").unwrap();
+
+    // Pause both so exact timers stay frozen during swap assertion
+    let _ = server.toggle_pause(&pc1).unwrap();
+    let _ = server.toggle_pause(&pc2).unwrap();
+    {
+        let mut st = server.state.lock();
+        st.stations.get_mut(&pc1).unwrap().session.as_mut().unwrap().elapsed_seconds = 1234;
+        st.stations.get_mut(&pc2).unwrap().session.as_mut().unwrap().elapsed_seconds = 987;
+    }
+
+    // Swapping an active PC with an Idle PC MUST error (use transfer_session instead)
+    assert!(server.swap_sessions(&pc1, &pc3).is_err());
+    assert!(server.swap_sessions(&pc1, &pc1).is_err());
+
+    // 2. Atomic 2-PC Seat Swap: PC-01 (Prepaid, 2366s left) <-> PC-02 (Open Time, 987s elapsed)
+    server.swap_sessions(&pc1, &pc2).unwrap();
+
+    let after = server.list_stations_snapshot();
+    let s1 = after.iter().find(|s| s.id == pc1).unwrap().session.as_ref().unwrap();
+    let s2 = after.iter().find(|s| s.id == pc2).unwrap().session.as_ref().unwrap();
+
+    assert_eq!(s1.id, rec2.id);
+    assert_eq!(s1.mode, "open_time");
+    assert_eq!(s1.elapsed_seconds, 987, "Zero seconds altered on swapped Open Time session");
+
+    assert_eq!(s2.id, rec1.id);
+    assert_eq!(s2.mode, "prepaid");
+    assert_eq!(s2.allocated_seconds, 3600);
+    assert_eq!(s2.remaining_seconds(), 3600 - 1234, "Zero seconds reduced on swapped Prepaid session");
+
+    // Verify SQLite persisted both swapped terminal assignments cleanly
+    let unfinished = db.list_unfinished_sessions().unwrap();
+    let db_s1 = unfinished.iter().find(|s| s.id == rec1.id).unwrap();
+    let db_s2 = unfinished.iter().find(|s| s.id == rec2.id).unwrap();
+    assert_eq!(db_s1.terminal_id, pc2);
+    assert_eq!(db_s2.terminal_id, pc1);
+
+    // Verify both Clients received the swapped SessionSync live without being locked out
+    let mut synced = false;
+    for _ in 0..60 {
+        let cs1 = c1.state.lock().clone();
+        let cs2 = c2.state.lock().clone();
+        if cs1.session_id.as_deref() == Some(rec2.id.as_str())
+            && cs2.session_id.as_deref() == Some(rec1.id.as_str())
+        {
+            synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(synced, "Both Clients must receive swapped SessionSync seamlessly");
+
+    // 3. Server-Side Member Login (Feature C)
+    // Member with < ₱1 balance must be rejected
+    assert!(server.start_member_session_by_id(&pc3, broke_uid, Some(1), 360, 5).is_err());
+
+    // Active Member with ₱25 balance starts cleanly on Idle PC-03 (25 * 360 = 9000s)
+    let mem_rec = server.start_member_session_by_id(&pc3, rich_uid, Some(1), 360, 5).unwrap();
+    assert_eq!(mem_rec.mode, "member");
+    assert_eq!(mem_rec.allocated_seconds, 9000);
+    assert_eq!(mem_rec.display_label, "marky_vip");
+
+    // Duplicate login of the same Member on another PC must be blocked while active on PC-03
+    let _ = server.stop_session(&pc2, StopReason::CashierStop).unwrap();
+    assert!(
+        server.start_member_session_by_id(&pc2, rich_uid, Some(1), 360, 5).is_err(),
+        "Same member cannot be logged in on two PCs at once"
+    );
+
+    c1.stop();
+    c2.stop();
+    c3.stop();
+    server.stop();
+    drop(c1);
+    drop(c2);
+    drop(c3);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

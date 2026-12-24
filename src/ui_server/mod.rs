@@ -27,7 +27,7 @@ use crate::security::LockExecutionMode;
 use crate::ui_server::setup_wizard::{SetupWizardApp, UninstallDialogApp, WizardOutcome};
 use crate::ui_server::theme::install_windows_system_fonts;
 #[cfg(feature = "server")]
-use crate::ui_server::theme::{apply_font_scale, apply_theme, Palette, UiTheme};
+use crate::ui_server::theme::{apply_text_size, apply_theme, Palette, UiTextSize, UiTheme};
 use egui::Context;
 #[cfg(feature = "server")]
 use egui::{Align, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
@@ -61,13 +61,16 @@ pub enum StationViewMode {
 pub struct ServerConsoleApp {
     pub server: LanServer,
     pub theme: UiTheme,
-    pub font_scale_pct: u32,
+    pub text_size: UiTextSize,
     pub active_tab: ServerTab,
     pub selected_terminal_id: Option<String>,
     pub selected_terminal_ids: HashSet<String>,
     pub multi_select_mode: bool,
     pub selected_tariff_id: Option<i64>,
-    pub inspector_prepaid: bool,
+    pub inspector_mode: u8, // 0 = Prepaid, 1 = Open Time, 2 = Member
+    pub selected_member_id: Option<i64>,
+    pub drag_source_terminal_id: Option<String>,
+    pub drop_action_popup: Option<(String, String)>, // (from_tid, to_tid)
     pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
     pub free_comp_mode: bool, // Feature C: Free bonus/comp time (₱0 cash, preserves Shift Z-Reading)
     pub quick_minutes: i64,
@@ -147,11 +150,11 @@ pub struct ServerConsoleApp {
 #[cfg(feature = "server")]
 impl ServerConsoleApp {
     pub fn new(server: LanServer) -> Self {
-        let (theme_key, scale_pct, pol, def_tariff_id) = {
+        let (theme_key, text_size_key, pol, def_tariff_id) = {
             let st = server.state.lock();
             (
                 st.db.get_setting("ui_theme", "slate_dark"),
-                st.db.get_setting("ui_font_scale_pct", "100").parse().unwrap_or(100),
+                st.db.get_setting("ui_text_size", "normal"),
                 st.db.load_global_policies(),
                 st.db.default_tariff().ok().map(|t| t.id),
             )
@@ -159,13 +162,16 @@ impl ServerConsoleApp {
         Self {
             server,
             theme: UiTheme::from_key(&theme_key),
-            font_scale_pct: scale_pct,
+            text_size: UiTextSize::from_key(&text_size_key),
             active_tab: ServerTab::Stations,
             selected_terminal_id: None,
             selected_terminal_ids: HashSet::new(),
             multi_select_mode: false,
             selected_tariff_id: def_tariff_id,
-            inspector_prepaid: true,
+            inspector_mode: 0,
+            selected_member_id: None,
+            drag_source_terminal_id: None,
+            drop_action_popup: None,
             time_add_mode: true,
             free_comp_mode: false,
             quick_minutes: 60,
@@ -242,15 +248,15 @@ impl ServerConsoleApp {
         }
     }
 
-    fn set_scale(&mut self, ctx: &Context, new_pct: u32) {
-        self.font_scale_pct = new_pct.clamp(85, 175);
-        apply_font_scale(ctx, self.font_scale_pct);
+    pub fn set_text_size(&mut self, ctx: &Context, size: UiTextSize) {
+        self.text_size = size;
+        apply_text_size(ctx, size);
         let _ = self
             .server
             .state
             .lock()
             .db
-            .set_setting("ui_font_scale_pct", &self.font_scale_pct.to_string());
+            .set_setting("ui_text_size", size.key());
     }
 
     pub fn sync_live_stream_subscriptions(&mut self, ctx: &Context) {
@@ -351,7 +357,7 @@ impl ServerConsoleApp {
         Some((handle.id(), entry.width, entry.height, entry.captured_utc_ms))
     }
 
-    fn render_right_controls(&mut self, ctx: &Context, right_ui: &mut egui::Ui, p: Palette) {
+    fn render_right_controls(&mut self, right_ui: &mut egui::Ui, p: Palette) {
         right_ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
         right_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
 
@@ -382,7 +388,7 @@ impl ServerConsoleApp {
         let prev_theme = self.theme;
         let combo = egui::ComboBox::from_id_salt("header_theme_selector")
             .selected_text(self.theme.label())
-            .width(118.0)
+            .width(124.0)
             .show_ui(right_ui, |ui| {
                 for t in [UiTheme::SlateDark, UiTheme::CleanLight, UiTheme::HighContrast] {
                     ui.selectable_value(&mut self.theme, t, t.label());
@@ -390,7 +396,7 @@ impl ServerConsoleApp {
             });
         combo
             .response
-            .on_hover_text("Select color theme: Slate Dark, Clean Light, or High-Contrast");
+            .on_hover_text("Select color theme: Slate Dark, Clean Light, or High-Contrast (Text Size is in Settings)");
         if self.theme != prev_theme {
             let _ = self
                 .server
@@ -399,51 +405,13 @@ impl ServerConsoleApp {
                 .db
                 .set_setting("ui_theme", self.theme.key());
         }
-
-        right_ui.separator();
-
-        // 3. Compact Font Scale Controls (A- / 100% / A+)
-        if right_ui
-            .add(egui::Button::new("A+").min_size(egui::vec2(28.0, 26.0)))
-            .on_hover_text("Increase interface zoom (Ctrl+=)")
-            .clicked()
-        {
-            self.set_scale(ctx, self.font_scale_pct + 10);
-        }
-        if right_ui
-            .add(
-                egui::Button::new(format!("{}%", self.font_scale_pct))
-                    .frame(false)
-                    .min_size(egui::vec2(42.0, 26.0)),
-            )
-            .on_hover_text("Current zoom scale — click or press Ctrl+0 to reset to 100%")
-            .clicked()
-        {
-            self.set_scale(ctx, 100);
-        }
-        if right_ui
-            .add(egui::Button::new("A-").min_size(egui::vec2(28.0, 26.0)))
-            .on_hover_text("Decrease interface zoom (Ctrl+-)")
-            .clicked()
-        {
-            self.set_scale(ctx, self.font_scale_pct.saturating_sub(10));
-        }
     }
 
     pub fn render_ui(&mut self, ctx: &Context) {
         ctx.style_mut(|s| s.interaction.tooltip_delay = 0.12);
 
-        // Keyboard font scaling shortcuts (Ctrl+=, Ctrl+-, Ctrl+0)
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Equals)) {
-            self.set_scale(ctx, self.font_scale_pct + 10);
-        } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Minus)) {
-            self.set_scale(ctx, self.font_scale_pct.saturating_sub(10));
-        } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Num0)) {
-            self.set_scale(ctx, 100);
-        }
-
         apply_theme(ctx, self.theme);
-        apply_font_scale(ctx, self.font_scale_pct);
+        apply_text_size(ctx, self.text_size);
         self.sync_live_stream_subscriptions(ctx);
         let p = self.theme.palette();
 
@@ -464,11 +432,11 @@ impl ServerConsoleApp {
                     (ServerTab::AppsCatalog, "Apps", "Manage games & apps pushed to the Client launcher"),
                     (ServerTab::Shift, "Shift", "Open/close cashier shifts and view live Z-Reading breakdown"),
                     (ServerTab::Reports, "Reports", "View ledger transactions and export CSV reports"),
-                    (ServerTab::Settings, "Settings", "Live toggleable Client OS restrictions and cafe defaults"),
+                    (ServerTab::Settings, "Settings", "Live toggleable Client OS restrictions, Text Size, and cafe defaults"),
                 ];
 
                 let total_w = ui.available_width().max(320.0);
-                let single_row = total_w >= 1160.0;
+                let single_row = total_w >= 1020.0;
 
                 if single_row {
                     let (row_rect, _) =
@@ -479,7 +447,7 @@ impl ServerConsoleApp {
                             .max_rect(row_rect)
                             .layout(Layout::right_to_left(Align::Center)),
                     );
-                    self.render_right_controls(ctx, &mut right_ui, p);
+                    self.render_right_controls(&mut right_ui, p);
                     let right_used = right_ui.min_rect();
 
                     let left_max_x = (right_used.min.x - 16.0).max(row_rect.min.x + 120.0);
@@ -523,7 +491,7 @@ impl ServerConsoleApp {
                     self.last_header_left_rect = left_ui.min_rect().intersect(left_rect);
                     self.last_header_right_rect = right_used;
                 } else {
-                    // Two-row responsive header for narrow windows or high zoom (125%-175%)
+                    // Two-row responsive header for narrow windows
                     let (row_rect, _) =
                         ui.allocate_exact_size(egui::vec2(total_w, 32.0), egui::Sense::hover());
 
@@ -532,7 +500,7 @@ impl ServerConsoleApp {
                             .max_rect(row_rect)
                             .layout(Layout::right_to_left(Align::Center)),
                     );
-                    self.render_right_controls(ctx, &mut right_ui, p);
+                    self.render_right_controls(&mut right_ui, p);
                     let right_used = right_ui.min_rect();
 
                     let left_max_x = (right_used.min.x - 12.0).max(row_rect.min.x + 80.0);
@@ -710,7 +678,11 @@ impl ServerConsoleApp {
         // Quick Server Hotkeys (only when no text input is focused)
         if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if self.confirm_end_station.is_some() {
+                if self.drag_source_terminal_id.is_some() {
+                    self.drag_source_terminal_id = None;
+                } else if self.drop_action_popup.is_some() {
+                    self.drop_action_popup = None;
+                } else if self.confirm_end_station.is_some() {
                     self.confirm_end_station = None;
                 } else if self.show_rename_modal {
                     self.show_rename_modal = false;
@@ -734,6 +706,7 @@ impl ServerConsoleApp {
             } else if self.active_tab == ServerTab::Stations
                 && self.active_checkout.is_none()
                 && self.confirm_end_station.is_none()
+                && self.drop_action_popup.is_none()
                 && !self.show_rename_modal
                 && !self.show_transfer_modal
                 && !self.show_share_time_modal
@@ -1012,7 +985,7 @@ mod tests {
             (1920.0_f32, 1080.0_f32),
             (960.0_f32, 640.0_f32),
         ];
-        let scales = [100u32, 135u32];
+        let text_sizes = [UiTextSize::Compact, UiTextSize::Normal, UiTextSize::Large];
         let all_tabs = [
             ServerTab::Stations,
             ServerTab::Members,
@@ -1025,8 +998,8 @@ mod tests {
         ];
 
         for (w, h) in viewports {
-            for scale in scales {
-                app.font_scale_pct = scale;
+            for ts in text_sizes {
+                app.text_size = ts;
                 for tab in all_tabs {
                     app.active_tab = tab;
                     let raw = egui::RawInput {
@@ -1040,11 +1013,11 @@ mod tests {
                     let right = app.last_header_right_rect;
                     assert!(
                         left != Rect::NOTHING && right != Rect::NOTHING,
-                        "Header rects missing at {w}x{h} scale={scale}% tab={tab:?}"
+                        "Header rects missing at {w}x{h} text_size={ts:?} tab={tab:?}"
                     );
                     assert!(
                         !left.intersects(right) && left.max.x <= right.min.x + 0.01,
-                        "Header overlap at {w}x{h} scale={scale}% tab={tab:?}: left={left:?}, right={right:?}"
+                        "Header overlap at {w}x{h} text_size={ts:?} tab={tab:?}: left={left:?}, right={right:?}"
                     );
                 }
             }
@@ -1090,7 +1063,7 @@ mod tests {
             app.focus_live_station_id = Some(tid_live);
             app.active_checkout = None;
             app.show_transfer_modal = false;
-            app.font_scale_pct = 100;
+            app.text_size = UiTextSize::Normal;
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1366.0, 768.0))),
                 ..Default::default()
@@ -1257,6 +1230,8 @@ mod tests {
 
         let pc1 = "hw-pc-01".to_string();
         let pc2 = "hw-pc-02".to_string();
+        let pc3 = "hw-pc-03".to_string();
+        let pc4 = "hw-pc-04".to_string();
         {
             let mut st = server.state.lock();
             st.stations.insert(
@@ -1329,6 +1304,92 @@ mod tests {
                     }),
                 },
             );
+            st.stations.insert(
+                pc3.clone(),
+                StationRuntime {
+                    id: pc3.clone(),
+                    display_name: "PC-03".into(),
+                    mac_address: "AA:BB:CC:DD:EE:03".into(),
+                    last_ip: "192.168.1.103".into(),
+                    os_build: 22631,
+                    approved: true,
+                    connected: true,
+                    in_maintenance: false,
+                    last_seen_utc_ms: now_utc_ms(),
+                    idle_since_utc_ms: now_utc_ms(),
+                    ram_mb: 10,
+                    unread_chat: 0,
+                    client_version: APP_VERSION.to_string(),
+                    client_build_id: String::new(),
+                    update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
+                    idle_shutdown_sent: false,
+                    net_config: None,
+                    session: Some(ActiveSessionView {
+                        id: "sess-pc3".into(),
+                        mode: "prepaid".into(),
+                        user_id: None,
+                        tariff_id: Some(1),
+                        rate_seconds_per_peso: 360,
+                        min_open_pesos: 5,
+                        allocated_seconds: 3600,
+                        elapsed_seconds: 3360, // 4m left -> Amber LOW highlight
+                        billed_centavos: 1000,
+                        display_label: "Guest".into(),
+                        started_utc_ms: now_utc_ms() - 3_360_000,
+                        paused: false,
+                        warned_5m: true,
+                        warned_1m: false,
+                        recovered_from_crash: false,
+                    }),
+                },
+            );
+            st.stations.insert(
+                pc4.clone(),
+                StationRuntime {
+                    id: pc4.clone(),
+                    display_name: "PC-04".into(),
+                    mac_address: "AA:BB:CC:DD:EE:04".into(),
+                    last_ip: "192.168.1.104".into(),
+                    os_build: 22631,
+                    approved: true,
+                    connected: true,
+                    in_maintenance: false,
+                    last_seen_utc_ms: now_utc_ms(),
+                    idle_since_utc_ms: now_utc_ms(),
+                    ram_mb: 10,
+                    unread_chat: 0,
+                    client_version: APP_VERSION.to_string(),
+                    client_build_id: String::new(),
+                    update_status: None,
+                    update_target_version: None,
+                    update_target_build_id: None,
+                    update_started_mono_ms: None,
+                    update_failed: false,
+                    idle_shutdown_sent: false,
+                    net_config: None,
+                    session: Some(ActiveSessionView {
+                        id: "sess-pc4".into(),
+                        mode: "prepaid".into(),
+                        user_id: None,
+                        tariff_id: Some(1),
+                        rate_seconds_per_peso: 360,
+                        min_open_pesos: 5,
+                        allocated_seconds: 1800,
+                        elapsed_seconds: 1755, // 45s left -> Red < 1m highlight
+                        billed_centavos: 500,
+                        display_label: "Guest".into(),
+                        started_utc_ms: now_utc_ms() - 1_755_000,
+                        paused: false,
+                        warned_5m: true,
+                        warned_1m: true,
+                        recovered_from_crash: false,
+                    }),
+                },
+            );
         }
         // Record sample ledger sale so Reports daily bar chart + station revenue show real data
         let _ = db.create_session_with_ledger(
@@ -1356,23 +1417,27 @@ mod tests {
         }
         let mut tex_store: HashMap<egui::TextureId, (usize, usize, Vec<[u8; 4]>)> = HashMap::new();
 
-        let scenarios: Vec<(&str, ServerTab, u8, Option<String>, f32, f32)> = vec![
-            ("01_stations_idle_1366x768", ServerTab::Stations, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("02_stations_active_1366x768", ServerTab::Stations, 0, Some(pc2.clone()), 1366.0, 768.0),
-            ("03_stations_active_1920x1080", ServerTab::Stations, 0, Some(pc2.clone()), 1920.0, 1080.0),
-            ("04_settings_general_1366x768", ServerTab::Settings, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, Some(pc1.clone()), 1366.0, 768.0),
-            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, Some(pc1.clone()), 1366.0, 768.0),
-            ("07_reports_daily_1366x768", ServerTab::Reports, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("08_shift_1366x768", ServerTab::Shift, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("09_rates_1366x768", ServerTab::Rates, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("10_members_1366x768", ServerTab::Members, 0, Some(pc1.clone()), 1366.0, 768.0),
-            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, Some(pc1.clone()), 1366.0, 768.0),
+        let scenarios: Vec<(&str, ServerTab, u8, u8, Option<String>, Option<(String, String)>, f32, f32)> = vec![
+            ("01_stations_idle_1366x768", ServerTab::Stations, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("01b_stations_member_tab_1366x768", ServerTab::Stations, 0, 2, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("02_stations_active_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, 1366.0, 768.0),
+            ("02b_drop_swap_modal_1366x768", ServerTab::Stations, 0, 0, Some(pc2.clone()), Some((pc2.clone(), pc3.clone())), 1366.0, 768.0),
+            ("03_stations_active_1920x1080", ServerTab::Stations, 0, 0, Some(pc2.clone()), None, 1920.0, 1080.0),
+            ("04_settings_general_1366x768", ServerTab::Settings, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("05_settings_restrictions_1366x768", ServerTab::Settings, 1, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("06_settings_hubtimer_1366x768", ServerTab::Settings, 2, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("07_reports_daily_1366x768", ServerTab::Reports, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("08_shift_1366x768", ServerTab::Shift, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("09_rates_1366x768", ServerTab::Rates, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("10_members_1366x768", ServerTab::Members, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
+            ("11_vouchers_1366x768", ServerTab::Vouchers, 0, 0, Some(pc1.clone()), None, 1366.0, 768.0),
         ];
 
-        for (name, tab, sub, sel_id, w, h) in scenarios {
+        for (name, tab, sub, insp_mode, sel_id, drop_popup, w, h) in scenarios {
             app.active_tab = tab;
             app.settings_section = sub;
+            app.inspector_mode = insp_mode;
+            app.drop_action_popup = drop_popup;
             app.selected_terminal_id = sel_id;
             app.selected_terminal_ids.clear();
             if let Some(ref s) = app.selected_terminal_id {

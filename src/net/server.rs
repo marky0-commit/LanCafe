@@ -500,6 +500,113 @@ impl LanServer {
         Ok(rec)
     }
 
+    /// Server-side Member Login (Feature C, v1.7.2): starts a registered Member's session directly
+    /// on an Idle PC using their existing wallet balance without requiring their password.
+    pub fn start_member_session_by_id(
+        &self,
+        terminal_id: &str,
+        user_id: i64,
+        tariff_id: Option<i64>,
+        rate_s: i64,
+        min_open_pesos: i64,
+    ) -> AppResult<SessionRecord> {
+        let (db, cashier_id) = {
+            let st = self.state.lock();
+            if let Some(s) = st.stations.get(terminal_id) {
+                if s.session.is_some() {
+                    return Err(AppError::Billing("Station already has an active session".into()));
+                }
+            } else {
+                return Err(AppError::Billing("Station not found".into()));
+            }
+            if let Some(other) = st
+                .stations
+                .values()
+                .find(|s| s.session.as_ref().and_then(|x| x.user_id) == Some(user_id))
+            {
+                return Err(AppError::Billing(format!(
+                    "Member is already logged in on {}",
+                    other.display_name
+                )));
+            }
+            (st.db.clone(), st.active_cashier_id)
+        };
+
+        let user = db
+            .get_user_by_id(user_id)?
+            .ok_or_else(|| AppError::Billing("Member account not found".into()))?;
+        if user.role != "member" || !user.is_active {
+            return Err(AppError::Billing("Member account is inactive or not a member".into()));
+        }
+        let max_sec = member_max_playable_seconds(user.balance_centavos, rate_s);
+        if max_sec < rate_s {
+            return Err(AppError::Billing(format!(
+                "Member '{}' has insufficient balance (₱{}, min ₱1 required)",
+                user.username,
+                user.balance_centavos / 100
+            )));
+        }
+
+        let rec = db.create_session_with_ledger(
+            terminal_id,
+            Some(user.id),
+            tariff_id,
+            None,
+            "member",
+            rate_s,
+            max_sec,
+            0,
+            &user.username,
+            None,
+            cashier_id,
+            "Member started by cashier",
+        )?;
+
+        let mut st = self.state.lock();
+        if let Some(rt) = st.stations.get_mut(terminal_id) {
+            let name = rt.display_name.clone();
+            rt.in_maintenance = false;
+            rt.session = Some(ActiveSessionView {
+                id: rec.id.clone(),
+                mode: "member".to_string(),
+                user_id: Some(user.id),
+                tariff_id,
+                rate_seconds_per_peso: rate_s,
+                min_open_pesos,
+                allocated_seconds: max_sec,
+                elapsed_seconds: 0,
+                billed_centavos: 0,
+                display_label: user.username.clone(),
+                started_utc_ms: rec.started_utc_ms,
+                paused: false,
+                warned_5m: false,
+                warned_1m: false,
+                recovered_from_crash: false,
+            });
+            st.send_to(
+                terminal_id,
+                WireMessage::SessionStart {
+                    session_id: rec.id.clone(),
+                    mode: "member".to_string(),
+                    display_user: user.username.clone(),
+                    allocated_seconds: max_sec,
+                    rate_seconds_per_peso: rate_s,
+                    min_open_pesos,
+                    server_utc_ms: now_utc_ms(),
+                },
+            );
+            st.log(
+                format!(
+                    "{name}: Member '{}' started by cashier (₱{})",
+                    user.username,
+                    user.balance_centavos / 100
+                ),
+                false,
+            );
+        }
+        Ok(rec)
+    }
+
     pub fn start_open_time(&self, terminal_id: &str, tariff_id: Option<i64>, rate_s: i64, min_open_pesos: i64, label: &str) -> AppResult<SessionRecord> {
         let (db, cashier_id) = {
             let st = self.state.lock();
@@ -785,6 +892,57 @@ impl LanServer {
             st.send_to(to_terminal_id, sync);
         }
         st.log(format!("Transferred session from {from_name} → {to_name}"), false);
+        Ok(())
+    }
+
+    /// Atomic 2-PC Seat Swap (v1.7.2): swaps active/paused sessions between two occupied PCs.
+    /// Exact elapsed/remaining time is 100% preserved on both PCs across all modes (Prepaid, Open Time, Member),
+    /// and neither PC is locked or has open games/apps force-closed.
+    pub fn swap_sessions(&self, tid_a: &str, tid_b: &str) -> AppResult<()> {
+        if tid_a == tid_b {
+            return Err(AppError::Billing("Source and target PC must be different".into()));
+        }
+        let (db, name_a, name_b, sess_a, sess_b) = {
+            let st = self.state.lock();
+            let a = st
+                .stations
+                .get(tid_a)
+                .ok_or_else(|| AppError::Billing("Source station not found".into()))?;
+            let b = st
+                .stations
+                .get(tid_b)
+                .ok_or_else(|| AppError::Billing("Target station not found".into()))?;
+            let sa = a
+                .session
+                .clone()
+                .ok_or_else(|| AppError::Billing(format!("{} has no active session to swap", a.display_name)))?;
+            let sb = b
+                .session
+                .clone()
+                .ok_or_else(|| AppError::Billing(format!("{} has no active session to swap", b.display_name)))?;
+            (st.db.clone(), a.display_name.clone(), b.display_name.clone(), sa, sb)
+        };
+
+        db.swap_sessions_terminals(&sess_a.id, tid_a, &sess_b.id, tid_b)?;
+
+        let mut st = self.state.lock();
+        if let Some(a) = st.stations.get_mut(tid_a) {
+            a.in_maintenance = false;
+            a.session = Some(sess_b);
+        }
+        if let Some(b) = st.stations.get_mut(tid_b) {
+            b.in_maintenance = false;
+            b.session = Some(sess_a);
+        }
+        let sync_a = st.stations.get(tid_a).map(|r| st.build_session_sync(r));
+        let sync_b = st.stations.get(tid_b).map(|r| st.build_session_sync(r));
+        if let Some(msg) = sync_a {
+            st.send_to(tid_a, msg);
+        }
+        if let Some(msg) = sync_b {
+            st.send_to(tid_b, msg);
+        }
+        st.log(format!("Swapped seats: {name_a} ⇄ {name_b} (exact timers preserved)"), false);
         Ok(())
     }
 

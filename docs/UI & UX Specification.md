@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.7.1-beta
+status: phase-2-v1.7.2-beta
 updated: 2026-12-24
 ---
 
@@ -29,7 +29,7 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 
 - **Partitioned Zero-Overlap Flex Header (8 Tabs):**
   - Left group: `LanCafe` brand mark + **`Stations`**, **`Members`**, **`Vouchers`**, **`Rates & Promos`**, **`Apps`**, **`Shift`**, **`Reports`**, and **`Settings`** inside a horizontally scrollable flex partition (`ScrollBarVisibility::VisibleWhenNeeded`, `TextWrapMode::Extend`, `8px` spacing).
-  - Right group: compact **`A- / 100% / A+`** font-scale controls (clicking `100%` resets zoom), **Theme selector dropdown** (`Slate Dark` / `Clean Light` / `High-Contrast`), and an atomic painted **Digital Clock** synced across Clients.
+  - Right group: **Theme selector dropdown** (`Slate Dark` / `Clean Light` / `High-Contrast`), and an atomic painted **Digital Clock** synced across Clients (replaced fragile `A- / 100% / A+` viewport zoom with a clean **`Interface Text Size`** selector in **Settings → General & Billing**).
   - On wide viewports (`≥ 1160px` effective width), both groups sit in strictly disjoint non-overlapping child rects; on narrowed windows or high zoom (`125%–175%`), the 8 navigation tabs wrap cleanly onto a second row below the brand and controls.
 - **Native Windows Typography & High-Contrast Selection:** Loads `Segoe UI`, `Segoe UI Symbol`, and `Consolas` from `%WINDIR%\Fonts` so `₱` (`U+20B1`) and standard symbols render cleanly with zero missing-glyph boxes, and uses crisp white-on-blue (or black-on-cyan in High-Contrast) selected tab text.
 - **Hover Tooltips Everywhere:** Snappy `0.12s` tooltips on every button, tab, toggle, preset, card, theme switch, font scaler, and setting across both **Server** (`egui .on_hover_text(...)`) and **Client** (native Win32 `TOOLTIPS_CLASSW`).
@@ -113,6 +113,17 @@ Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps
 - **Executive Reports & Daily Tracking (`src/ui_server/views_modals.rs` + `src/db/repo.rs`):** Date range selector (`Today` | `Yesterday` | `7 Days` | `30 Days` | `This Month` | `All Time`), 4 KPI summary cards, pure-`egui` daily revenue bar chart, clickable **Daily Summary** day-by-day table (click any date to drill into its transactions), searchable/filterable **Transactions** with formatted local timestamps, **By Station** revenue & usage hours ranking, **Shift History** with Over/Short cash variance, and Daily / Ledger / Promo CSV exports.
 - **Organized 2-Pane Zero-Scroll Settings:** Left category rail (`General & Billing`, `Client Restrictions`, `Client Hub & Timer`, `Power Saver`, `LAN Auto-Updater`) paired with a direct right settings pane using modern pill toggle switches and live Client sync.
 - **Client UI Redesign & DPI Adaptation (Pure Win32 GDI, `0.00% GPU`, `< 15 MB` RAM):** Shared `BS_OWNERDRAW` flat modern button renderer (`draw_modern_button`) + custom flat dark rounded input containers (`draw_dark_input_frame`, eliminating legacy 3D `WS_EX_CLIENTEDGE` gray bevels) + automatic `GetDpiForSystem()` scaling across the **Lock Screen**, **Client Hub** (clamped cleanly to `92%` of work area), **Desktop Widget**, and **Timer Pill**.
+
+## v1.7.2-beta Drag-and-Drop PC Controls, Clean Text Size & Cashier Accelerators
+
+- **Drag-and-Drop Station Cards (Move / Atomic 2-PC Swap / Give Time):**
+  - Drag any active or paused PC card onto another connected PC card (displays a floating cursor pill and highlights valid drop targets without affecting click, `Ctrl+Click` multi-select, or double-click).
+  - **Drop onto Idle PC:** Open Time & Member sessions move immediately with exact time preserved; Guest Prepaid opens a 2-button choice (**`⇄ Move / Change PC`** with exact time preserved vs **`⇄ Give Time (Rate-Synced)`** pre-targeted to the destination PC).
+  - **Drop onto Active/Paused PC:** Opens a clear choice modal (**`⇄ Swap PCs`** atomically swaps both sessions in SQLite + sends `SessionSync` to both Clients with **zero seconds reduced** and **open games left running**; plus **`⇄ Give Time (Rate-Synced)`** when both PCs are Guest Prepaid).
+- **Clean `Interface Text Size` Replacing Top-Bar Zoom:** Removed `A- / 100% / A+` viewport zoom (which shrank logical coordinates and broke narrow layouts), keeping `zoom_factor = 1.0` for native Windows DPI scaling and adding **`Interface Text Size`** (`Compact` \| `Normal` \| `Large`, persisted in SQLite `ui_text_size`) inside **Settings → General & Billing**.
+- **Low-Time Visual Card Highlights:** Active Prepaid/Member cards automatically highlight in **amber (`LOW`)** at `≤ 5 min` remaining and **bright red (`< 1m`)** at `≤ 1 min` remaining (card tint, border, timer readout, and progress bar).
+- **Upgraded Right-Click Quick Top-Up Menu:** Station cards and table rows expose instant **`+₱5 (30m)`**, **`+₱10 (60m)`**, and **`+₱20 (120m)`** actions directly in the context menu (starts Prepaid if Idle, adds time if Active), alongside `Start Open Time`, `Pause / Resume`, `Move / Change PC`, `Give Time`, `End Session`, and remote tools.
+- **Server-Side Member Login:** Idle Left Station Inspector includes a 3-way **`Prepaid` \| `Open Time` \| `Member`** mode bar so cashiers can pick any active Member and start their wallet session directly from the Server without needing the customer's password (duplicate logins across PCs are automatically blocked).
 
 ## Related Notes
 

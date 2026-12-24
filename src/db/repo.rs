@@ -450,6 +450,24 @@ impl Database {
         })
     }
 
+    pub fn get_user_by_id(&self, user_id: i64) -> AppResult<Option<UserRecord>> {
+        let conn = self.inner.lock();
+        conn.query_opt(
+            "SELECT id, username, role, balance_centavos, display_name, is_active, created_utc_ms \
+             FROM users WHERE id = ?1",
+            &[SqlParam::Int(user_id)],
+            |r| UserRecord {
+                id: r.get_i64(0),
+                username: r.get_string(1),
+                role: r.get_string(2),
+                balance_centavos: r.get_i64(3),
+                display_name: r.get_string(4),
+                is_active: r.get_bool(5),
+                created_utc_ms: r.get_i64(6),
+            },
+        )
+    }
+
     pub fn create_user(&self, username: &str, password: &str, role: &str, display_name: &str, initial_centavos: i64) -> AppResult<i64> {
         let u = username.trim();
         if u.is_empty() || password.len() < 4 {
@@ -1077,6 +1095,57 @@ impl Database {
         let _ = self.log_audit(None, Some(to_terminal), "SESSION_TRANSFER", &serde_json::json!({
             "session_id": session_id, "from": from_terminal, "to": to_terminal
         }).to_string());
+        Ok(())
+    }
+
+    /// Atomically swaps the terminal assignments of two active/paused sessions in a single SQLite transaction.
+    /// Zero seconds or centavos are reduced on either session.
+    pub fn swap_sessions_terminals(
+        &self,
+        sid_a: &str,
+        tid_a: &str,
+        sid_b: &str,
+        tid_b: &str,
+    ) -> AppResult<()> {
+        let now = now_utc_ms();
+        let conn = self.inner.lock();
+        conn.with_tx(|c| {
+            let na = c.execute(
+                "UPDATE sessions SET terminal_id = ?1, last_tick_utc_ms = ?2 WHERE id = ?3 AND terminal_id = ?4",
+                &[
+                    SqlParam::from(tid_b),
+                    SqlParam::Int(now),
+                    SqlParam::from(sid_a),
+                    SqlParam::from(tid_a),
+                ],
+            )?;
+            let nb = c.execute(
+                "UPDATE sessions SET terminal_id = ?1, last_tick_utc_ms = ?2 WHERE id = ?3 AND terminal_id = ?4",
+                &[
+                    SqlParam::from(tid_a),
+                    SqlParam::Int(now),
+                    SqlParam::from(sid_b),
+                    SqlParam::from(tid_b),
+                ],
+            )?;
+            if na != 1 || nb != 1 {
+                return Err(AppError::Billing("Atomic seat swap failed: one or both sessions changed state".into()));
+            }
+            Ok(())
+        })?;
+        drop(conn);
+        let _ = self.log_audit(
+            None,
+            None,
+            "SESSIONS_SWAPPED",
+            &serde_json::json!({
+                "session_a": sid_a,
+                "terminal_a": tid_a,
+                "session_b": sid_b,
+                "terminal_b": tid_b,
+            })
+            .to_string(),
+        );
         Ok(())
     }
 

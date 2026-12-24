@@ -1,3 +1,4 @@
+use crate::billing::prepaid_seconds_for_pesos;
 use crate::billing::session_sm::StationState;
 use crate::config::{format_duration_hms, format_pesos, APP_VERSION};
 use crate::net::protocol::PowerAction;
@@ -442,6 +443,9 @@ fn render_table_view(
                                 let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                                 handle_station_select_click(app, &st.id, ctrl);
                             }
+                            row_resp.context_menu(|ui| {
+                                render_station_context_menu(app, ui, st);
+                            });
                             ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
                             if let Some(ref upd) = st.update_status {
                                 if st.update_failed {
@@ -535,6 +539,10 @@ fn render_cards_view(
     stations: &[crate::billing::session_sm::StationRuntime],
 ) {
     let p = app.theme.palette();
+    let pointer_pos = ui.ctx().pointer_hover_pos();
+    let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
+    let mut drop_pair: Option<(String, String)> = None;
+
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let gap = 12.0;
         let avail = ui.available_width().max(220.0);
@@ -549,7 +557,24 @@ fn render_cards_view(
                 let is_multi_sel = app.selected_terminal_ids.contains(&st.id);
                 let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str()) || is_multi_sel;
 
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                // Feature A: Low-Time Visual Highlight (≤ 5m amber, ≤ 1m bright red) for Prepaid/Member
+                let low_time_col: Option<(Color32, &'static str)> = st.session.as_ref().and_then(|sess| {
+                    if (sess.mode == "prepaid" || sess.mode == "member") && !sess.paused {
+                        let rem = sess.remaining_seconds();
+                        if rem <= 60 {
+                            Some((p.offline, "< 1m"))
+                        } else if rem <= 300 {
+                            Some((p.open_time, "LOW"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click_and_drag());
                 let live_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.max.x - 64.0, rect.max.y - 31.0),
                     Vec2::new(52.0, 22.0),
@@ -566,29 +591,59 @@ fn render_cards_view(
                         "Station is offline"
                     });
 
+                // Drag-and-Drop initiation: only active/paused connected stations can be dragged
+                if resp.drag_started() && st.session.is_some() && st.connected && !live_resp.hovered() {
+                    app.drag_source_terminal_id = Some(st.id.clone());
+                }
+
+                let active_drag_src = app.drag_source_terminal_id.clone();
+                let is_drag_src = active_drag_src.as_deref() == Some(st.id.as_str());
+                let is_valid_drop_target = active_drag_src.is_some()
+                    && !is_drag_src
+                    && st.connected
+                    && st.approved
+                    && !st.in_maintenance;
+                let is_drop_hovered = is_valid_drop_target
+                    && pointer_pos.map(|pos| rect.contains(pos)).unwrap_or(false);
+
+                if is_drop_hovered && pointer_released {
+                    if let Some(ref src_id) = active_drag_src {
+                        drop_pair = Some((src_id.clone(), st.id.clone()));
+                    }
+                }
+
                 let painter = ui.painter().with_clip_rect(rect);
-                let card_bg = if resp.hovered() && !is_sel {
+                let drop_accent = if st.session.is_none() { p.prepaid } else { p.accent };
+                let card_bg = if is_drop_hovered {
+                    drop_accent.linear_multiply(0.16)
+                } else if let Some((lcol, _)) = low_time_col {
+                    Color32::from_rgb(
+                        ((p.bg_card.r() as f32 * 0.88) + (lcol.r() as f32 * 0.12)) as u8,
+                        ((p.bg_card.g() as f32 * 0.88) + (lcol.g() as f32 * 0.12)) as u8,
+                        ((p.bg_card.b() as f32 * 0.88) + (lcol.b() as f32 * 0.12)) as u8,
+                    )
+                } else if resp.hovered() && !is_sel {
                     p.bg_card.linear_multiply(1.12)
                 } else {
                     p.bg_card
                 };
+                let (border_w, border_col) = if is_drop_hovered {
+                    (2.5_f32, drop_accent)
+                } else if is_drag_src {
+                    (2.0_f32, p.accent.linear_multiply(0.85))
+                } else if is_sel {
+                    (1.75_f32, p.accent)
+                } else if let Some((lcol, _)) = low_time_col {
+                    (1.75_f32, lcol)
+                } else if resp.hovered() {
+                    (p.border_width, p.border.linear_multiply(1.45))
+                } else {
+                    (p.border_width, p.border)
+                };
                 painter.rect_filled(rect, 10.0, card_bg);
-                painter.rect_stroke(
-                    rect,
-                    10.0,
-                    Stroke::new(
-                        if is_sel { 1.75_f32 } else { p.border_width },
-                        if is_sel {
-                            p.accent
-                        } else if resp.hovered() {
-                            p.border.linear_multiply(1.45)
-                        } else {
-                            p.border
-                        },
-                    ),
-                );
+                painter.rect_stroke(rect, 10.0, Stroke::new(border_w, border_col));
 
-                // Header row: Name (left) + Status Badge Pill & optional MSG pill (right)
+                // Header row: Name (left) + Status Badge Pill, optional LOW pill & MSG pill (right)
                 let badge_txt = format!("{} {}", sstate.glyph(), sstate.label());
                 let badge_w = (badge_txt.chars().count() as f32 * 6.4 + 14.0).clamp(54.0, 92.0);
                 let badge_rect = egui::Rect::from_min_size(
@@ -606,6 +661,23 @@ fn render_cards_view(
                 );
 
                 let mut name_right = badge_rect.min.x - 6.0;
+                if let Some((lcol, ltxt)) = low_time_col {
+                    let lw = 38.0;
+                    let lrect = egui::Rect::from_min_size(
+                        egui::pos2(name_right - lw, rect.min.y + 13.0),
+                        Vec2::new(lw, 20.0),
+                    );
+                    painter.rect_filled(lrect, 10.0, lcol.linear_multiply(0.24));
+                    painter.rect_stroke(lrect, 10.0, Stroke::new(1.0_f32, lcol));
+                    painter.text(
+                        lrect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        ltxt,
+                        egui::FontId::proportional(9.5),
+                        lcol,
+                    );
+                    name_right = lrect.min.x - 6.0;
+                }
                 if st.unread_chat > 0 {
                     let msg_txt = format!("MSG {}", st.unread_chat);
                     let msg_w = (msg_txt.len() as f32 * 6.0 + 10.0).clamp(38.0, 58.0);
@@ -675,12 +747,13 @@ fn render_cards_view(
                     } else {
                         format_duration_hms(sess.remaining_seconds())
                     };
+                    let timer_col = low_time_col.map(|(c, _)| c).unwrap_or(p.text_primary);
                     painter.text(
                         egui::pos2(rect.center().x, rect.min.y + 62.0),
                         egui::Align2::CENTER_CENTER,
                         t_txt,
                         egui::FontId::monospace(22.0),
-                        p.text_primary,
+                        timer_col,
                     );
 
                     // Sleek 4px progress bar for Prepaid / Member
@@ -691,8 +764,9 @@ fn render_cards_view(
                             egui::pos2(rect.max.x - 14.0, rect.min.y + 92.0),
                         );
                         painter.rect_filled(track, 2.0, p.border);
+                        let bar_col = low_time_col.map(|(c, _)| c).unwrap_or(sc);
                         let fill = egui::Rect::from_min_size(track.min, Vec2::new(track.width() * frac, track.height()));
-                        painter.rect_filled(fill, 2.0, sc);
+                        painter.rect_filled(fill, 2.0, bar_col);
                     } else {
                         painter.text(
                             egui::pos2(rect.center().x, rect.min.y + 88.0),
@@ -776,14 +850,34 @@ fn render_cards_view(
                     live_fg,
                 );
 
+                if is_drop_hovered {
+                    let banner_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 10.0, rect.max.y - 36.0),
+                        egui::pos2(rect.max.x - 10.0, rect.max.y - 10.0),
+                    );
+                    painter.rect_filled(banner_rect, 6.0, drop_accent);
+                    let drop_lbl = if st.session.is_none() {
+                        "⬇ Drop: Move PC / Give Time"
+                    } else {
+                        "⇄ Drop: Swap PCs / Give Time"
+                    };
+                    painter.text(
+                        banner_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        drop_lbl,
+                        egui::FontId::proportional(11.5),
+                        Color32::WHITE,
+                    );
+                }
+
                 if live_resp.clicked() && st.connected {
                     app.selected_terminal_id = Some(st.id.clone());
                     app.focus_live_station_id = Some(st.id.clone());
                 } else {
                     let hint = if sstate == StationState::Idle {
-                        "Click to select • Ctrl+Click multi-select • Double-click to start Open Time • Right-click menu"
+                        "Click to select • Ctrl+Click multi-select • Double-click to start Open Time • Right-click quick top-up"
                     } else if st.session.is_some() {
-                        "Click to select • Ctrl+Click multi-select • Double-click to End Session / Checkout • Right-click menu"
+                        "Drag onto another PC to Move, Swap, or Give Time • Double-click to End • Right-click quick top-up"
                     } else {
                         "Click to select • Ctrl+Click multi-select • Right-click for quick actions"
                     };
@@ -795,7 +889,11 @@ fn render_cards_view(
                         st.last_ip,
                         st.ram_mb
                     );
-                    let resp = resp.on_hover_text(tip);
+                    let resp = if app.drag_source_terminal_id.is_none() {
+                        resp.on_hover_text(tip)
+                    } else {
+                        resp
+                    };
                     if resp.double_clicked() {
                         handle_station_double_click(app, st);
                     } else if resp.clicked() {
@@ -803,72 +901,7 @@ fn render_cards_view(
                         handle_station_select_click(app, &st.id, ctrl);
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Select Station").clicked() {
-                            handle_station_select_click(app, &st.id, false);
-                            ui.close_menu();
-                        }
-                        if sstate == StationState::Idle && ui.button("Start Open Time Now").clicked() {
-                            quick_start_open_time_for_idle(app, &st.id, &st.display_name);
-                            ui.close_menu();
-                        }
-                        if st.connected && ui.button("Live Screen View").clicked() {
-                            app.selected_terminal_id = Some(st.id.clone());
-                            app.focus_live_station_id = Some(st.id.clone());
-                            ui.close_menu();
-                        }
-                        if let Some(ref sess) = st.session {
-                            if ui.button("Pause / Resume").clicked() {
-                                let _ = app.server.toggle_pause(&st.id);
-                                ui.close_menu();
-                            }
-                            if sess.mode == "prepaid" && ui.button("Give Time (Rate-Synced)...").clicked() {
-                                app.share_source_id = Some(st.id.clone());
-                                app.share_target_id = None;
-                                app.share_pesos = 1;
-                                app.share_lock_source = false;
-                                app.show_share_time_modal = true;
-                                ui.close_menu();
-                            }
-                            if ui.button("Transfer PC...").clicked() {
-                                app.transfer_source_id = Some(st.id.clone());
-                                app.show_transfer_modal = true;
-                                ui.close_menu();
-                            }
-                        }
-                        if st.connected && ui.button("Network IP / DNS Settings...").clicked() {
-                            app.net_cfg_terminal_id = Some(st.id.clone());
-                            app.net_cfg_loaded_from_client = false;
-                            app.server.request_network_config(&st.id);
-                            app.show_net_cfg_modal = true;
-                            ui.close_menu();
-                        }
-                        if ui.button(if st.in_maintenance { "Re-Lock PC" } else { "Maintenance Unlock" }).clicked() {
-                            app.server.set_maintenance(&st.id, !st.in_maintenance);
-                            ui.close_menu();
-                        }
-                        if st.connected && ui.button("Push Update to This PC").clicked() {
-                            if let Some(exe) = crate::config::default_client_update_exe() {
-                                match app.server.push_update_binary(&exe, Some(st.id.clone())) {
-                                    Ok(n) => app.toast_info = Some(format!("Sending LanCafeClient.exe to {n} station(s).")),
-                                    Err(e) => app.toast_error = Some(e.to_string()),
-                                }
-                            } else {
-                                app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Wake-on-LAN").clicked() {
-                            let _ = app.server.wake_station(&st.id);
-                            ui.close_menu();
-                        }
-                        if ui.button("Reboot PC").clicked() {
-                            app.server.send_power_cmd(&st.id, PowerAction::Reboot);
-                            ui.close_menu();
-                        }
-                        if ui.button("Shutdown PC").clicked() {
-                            app.server.send_power_cmd(&st.id, PowerAction::Shutdown);
-                            ui.close_menu();
-                        }
+                        render_station_context_menu(app, ui, st);
                     });
                 }
 
@@ -878,6 +911,219 @@ fn render_cards_view(
             }
         });
     });
+
+    // Floating Drag Pill following cursor while dragging an active station card
+    if let Some(ref src_id) = app.drag_source_terminal_id {
+        if !pointer_released {
+            if let (Some(pos), Some(src)) = (pointer_pos, stations.iter().find(|s| &s.id == src_id)) {
+                let timer_s = src
+                    .session
+                    .as_ref()
+                    .map(|x| {
+                        if x.mode == "open_time" {
+                            format_duration_hms(x.elapsed_seconds)
+                        } else {
+                            format_duration_hms(x.remaining_seconds())
+                        }
+                    })
+                    .unwrap_or_default();
+                let label = format!("⇄ {} ({timer_s}) — drop on target PC", src.display_name);
+                let pill_w = (label.chars().count() as f32 * 6.8 + 20.0).clamp(180.0, 320.0);
+                let pill_rect = egui::Rect::from_min_size(
+                    pos + Vec2::new(14.0, 14.0),
+                    Vec2::new(pill_w, 28.0),
+                );
+                let layer_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::new("drag_pc_floating_pill"),
+                ));
+                layer_painter.rect_filled(pill_rect, 7.0, p.bg_panel);
+                layer_painter.rect_stroke(pill_rect, 7.0, Stroke::new(1.5_f32, p.accent));
+                layer_painter.text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(12.0),
+                    p.text_primary,
+                );
+            }
+        }
+    }
+
+    // Handle Drop completion or drag release
+    if let Some((src_id, dst_id)) = drop_pair {
+        app.drag_source_terminal_id = None;
+        let src_opt = stations.iter().find(|s| s.id == src_id);
+        let dst_opt = stations.iter().find(|s| s.id == dst_id);
+        if let (Some(src), Some(dst)) = (src_opt, dst_opt) {
+            if let Some(ref src_sess) = src.session {
+                if dst.session.is_none() && src_sess.mode != "prepaid" {
+                    // Open Time or Member → Idle PC: immediate full Move / Change PC (zero time reduced)
+                    match app.server.transfer_session(&src_id, &dst_id) {
+                        Ok(_) => {
+                            app.selected_terminal_id = Some(dst_id.clone());
+                            app.selected_terminal_ids.clear();
+                            app.selected_terminal_ids.insert(dst_id);
+                            app.toast_info = Some(format!(
+                                "Moved {} → {} (exact time preserved).",
+                                src.display_name, dst.display_name
+                            ));
+                        }
+                        Err(e) => app.toast_error = Some(e.to_string()),
+                    }
+                } else {
+                    // Guest Prepaid → Idle PC (Move vs Give Time), OR Occupied → Occupied (Swap vs Give Time)
+                    app.drop_action_popup = Some((src_id, dst_id));
+                }
+            }
+        }
+    } else if pointer_released && app.drag_source_terminal_id.is_some() {
+        app.drag_source_terminal_id = None;
+    }
+}
+
+/// Feature B: Upgraded Right-Click Context Menu with 1-Click Quick Top-Up presets (+₱5, +₱10, +₱20)
+/// shared between Station Cards and Station Table rows.
+fn render_station_context_menu(
+    app: &mut ServerConsoleApp,
+    ui: &mut Ui,
+    st: &crate::billing::session_sm::StationRuntime,
+) {
+    let sstate = st.state();
+    let tariffs = app.server.state.lock().db.list_tariffs().unwrap_or_default();
+    let active_tariff = tariffs
+        .iter()
+        .find(|t| Some(t.id) == app.selected_tariff_id)
+        .or_else(|| tariffs.first())
+        .cloned();
+    let rate_s = active_tariff.as_ref().map(|t| t.seconds_per_peso).unwrap_or(360);
+
+    let can_quick_topup = sstate == StationState::Idle
+        || st
+            .session
+            .as_ref()
+            .map(|s| s.mode == "prepaid" || s.mode == "member")
+            .unwrap_or(false);
+
+    if can_quick_topup {
+        for pesos in [5i64, 10, 20] {
+            let secs = prepaid_seconds_for_pesos(pesos, rate_s);
+            let mins = secs / 60;
+            let verb = if st.session.is_some() { "Add" } else { "Start" };
+            if ui
+                .button(format!("{verb} +₱{pesos} ({mins}m)"))
+                .clicked()
+            {
+                if st.session.is_some() {
+                    match app.server.adjust_session_time(&st.id, secs, pesos * 100) {
+                        Ok(_) => {
+                            app.selected_terminal_id = Some(st.id.clone());
+                            app.toast_info = Some(format!("{}: +₱{pesos} (+{mins}m) added.", st.display_name));
+                        }
+                        Err(e) => app.toast_error = Some(e.to_string()),
+                    }
+                } else {
+                    match app.server.start_prepaid(
+                        &st.id,
+                        pesos * 100,
+                        secs,
+                        active_tariff.as_ref().map(|t| t.id),
+                        None,
+                        rate_s,
+                        "Guest",
+                    ) {
+                        Ok(_) => {
+                            app.selected_terminal_id = Some(st.id.clone());
+                            app.toast_info = Some(format!("{}: Started Prepaid ₱{pesos} ({mins}m).", st.display_name));
+                        }
+                        Err(e) => app.toast_error = Some(e.to_string()),
+                    }
+                }
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+    }
+
+    if sstate == StationState::Idle && ui.button("Start Open Time Now").clicked() {
+        quick_start_open_time_for_idle(app, &st.id, &st.display_name);
+        ui.close_menu();
+    }
+    if let Some(ref sess) = st.session {
+        if ui
+            .button(if sess.paused { "▶ Resume Session" } else { "❚❚ Pause Session" })
+            .clicked()
+        {
+            let _ = app.server.toggle_pause(&st.id);
+            ui.close_menu();
+        }
+        if ui.button("⇄ Move / Change PC...").clicked() {
+            app.transfer_source_id = Some(st.id.clone());
+            app.show_transfer_modal = true;
+            ui.close_menu();
+        }
+        if sess.mode == "prepaid" && ui.button("⇄ Give Time (Rate-Synced)...").clicked() {
+            app.share_source_id = Some(st.id.clone());
+            app.share_target_id = None;
+            app.share_pesos = 1;
+            app.share_lock_source = false;
+            app.show_share_time_modal = true;
+            ui.close_menu();
+        }
+        let end_lbl = if sess.mode == "open_time" {
+            "Stop & Checkout"
+        } else {
+            "End Session..."
+        };
+        if ui.button(end_lbl).clicked() {
+            handle_station_double_click(app, st);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+    if st.connected && ui.button("Live Screen View").clicked() {
+        app.selected_terminal_id = Some(st.id.clone());
+        app.focus_live_station_id = Some(st.id.clone());
+        ui.close_menu();
+    }
+    if st.connected && ui.button("Network IP / DNS Settings...").clicked() {
+        app.net_cfg_terminal_id = Some(st.id.clone());
+        app.net_cfg_loaded_from_client = false;
+        app.server.request_network_config(&st.id);
+        app.show_net_cfg_modal = true;
+        ui.close_menu();
+    }
+    if ui
+        .button(if st.in_maintenance { "Re-Lock PC" } else { "Maintenance Unlock" })
+        .clicked()
+    {
+        app.server.set_maintenance(&st.id, !st.in_maintenance);
+        ui.close_menu();
+    }
+    if st.connected && ui.button("Push Update to This PC").clicked() {
+        if let Some(exe) = crate::config::default_client_update_exe() {
+            match app.server.push_update_binary(&exe, Some(st.id.clone())) {
+                Ok(n) => app.toast_info = Some(format!("Sending LanCafeClient.exe to {n} station(s).")),
+                Err(e) => app.toast_error = Some(e.to_string()),
+            }
+        } else {
+            app.toast_error = Some("Bundled updates\\LanCafeClient.exe not found.".into());
+        }
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Wake-on-LAN").clicked() {
+        let _ = app.server.wake_station(&st.id);
+        ui.close_menu();
+    }
+    if ui.button("Reboot PC").clicked() {
+        app.server.send_power_cmd(&st.id, PowerAction::Reboot);
+        ui.close_menu();
+    }
+    if ui.button("Shutdown PC").clicked() {
+        app.server.send_power_cmd(&st.id, PowerAction::Shutdown);
+        ui.close_menu();
+    }
 }
 
 fn handle_station_select_click(app: &mut ServerConsoleApp, tid: &str, ctrl_held: bool) {
