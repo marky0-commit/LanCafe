@@ -47,6 +47,23 @@ pub struct PendingCheckout {
     pub can_void_grace: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveFrameEntry {
+    pub width: u16,
+    pub height: u16,
+    pub jpeg_bytes: Arc<Vec<u8>>,
+    pub captured_utc_ms: i64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTargetSpec {
+    pub max_width: u16,
+    pub max_height: u16,
+    pub fps_x10: u8,
+    pub jpeg_quality: u8,
+}
+
 #[allow(dead_code)]
 pub struct ServerState {
     pub db: Database,
@@ -54,6 +71,9 @@ pub struct ServerState {
     pub stations: HashMap<String, StationRuntime>,
     pub tx_map: HashMap<String, Sender<WireMessage>>,
     pub conn_epochs: HashMap<String, u64>,
+    pub live_frames: HashMap<String, LiveFrameEntry>,
+    pub active_streams: HashMap<String, StreamTargetSpec>,
+    pub next_frame_seq: u64,
     pub logs: Vec<ServerLogEntry>,
     pub pending_checkouts: Vec<PendingCheckout>,
     pub recovered_banner_count: usize,
@@ -248,6 +268,9 @@ impl LanServer {
             stations,
             tx_map: HashMap::new(),
             conn_epochs: HashMap::new(),
+            live_frames: HashMap::new(),
+            active_streams: HashMap::new(),
+            next_frame_seq: 0,
             logs: Vec::new(),
             pending_checkouts,
             recovered_banner_count: recovered_count,
@@ -905,6 +928,51 @@ impl LanServer {
         list.sort_by(|a, b| a.display_name.cmp(&b.display_name));
         list
     }
+
+    /// Synchronizes on-demand Client screen capture subscriptions.
+    /// Any station removed from `desired` immediately receives `enable: false` and has its cached frame dropped.
+    pub fn update_live_streams(&self, desired: &HashMap<String, StreamTargetSpec>, renew_leases: bool) {
+        let mut st = self.state.lock();
+        let to_stop: Vec<String> = st
+            .active_streams
+            .keys()
+            .filter(|id| !desired.contains_key(*id))
+            .cloned()
+            .collect();
+        for tid in to_stop {
+            st.active_streams.remove(&tid);
+            st.live_frames.remove(&tid);
+            st.send_to(
+                &tid,
+                WireMessage::ScreenStreamControl {
+                    enable: false,
+                    max_width: 0,
+                    max_height: 0,
+                    fps_x10: 0,
+                    jpeg_quality: 0,
+                    lease_ms: 0,
+                },
+            );
+        }
+
+        for (tid, spec) in desired {
+            let prev = st.active_streams.get(tid).copied();
+            if prev != Some(*spec) || renew_leases {
+                st.active_streams.insert(tid.clone(), *spec);
+                st.send_to(
+                    tid,
+                    WireMessage::ScreenStreamControl {
+                        enable: true,
+                        max_width: spec.max_width,
+                        max_height: spec.max_height,
+                        fps_x10: spec.fps_x10,
+                        jpeg_quality: spec.jpeg_quality,
+                        lease_ms: 4500,
+                    },
+                );
+            }
+        }
+    }
 }
 
 fn run_server_tick(state: &Arc<Mutex<ServerState>>, do_checkpoint: bool) {
@@ -1184,6 +1252,8 @@ fn handle_client_connection(
     // Only mark offline if no newer socket has already rebound this hardware ID
     if st.conn_epochs.get(&tid) == Some(&my_epoch) {
         st.tx_map.remove(&tid);
+        st.active_streams.remove(&tid);
+        st.live_frames.remove(&tid);
         if let Some(rt) = st.stations.get_mut(&tid) {
             rt.connected = false;
             let n = rt.display_name.clone();
@@ -1473,6 +1543,28 @@ fn process_client_message(
                 rt.unread_chat += 1;
                 let n = rt.display_name.clone();
                 st.log(format!("Chat ← {n}: {body}"), true);
+            }
+        }
+        WireMessage::ScreenFrame {
+            width,
+            height,
+            jpeg_bytes,
+            captured_utc_ms,
+        } => {
+            let mut st = state.lock();
+            if st.active_streams.contains_key(tid) && !jpeg_bytes.is_empty() && jpeg_bytes.len() <= 900_000 {
+                st.next_frame_seq = st.next_frame_seq.wrapping_add(1).max(1);
+                let seq = st.next_frame_seq;
+                st.live_frames.insert(
+                    tid.to_string(),
+                    LiveFrameEntry {
+                        width,
+                        height,
+                        jpeg_bytes: Arc::new(jpeg_bytes),
+                        captured_utc_ms,
+                        seq,
+                    },
+                );
             }
         }
         _ => {}

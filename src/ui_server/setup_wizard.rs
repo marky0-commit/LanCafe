@@ -6,7 +6,8 @@ use crate::net::discovery::{discover_server, DiscoveredServer};
 use crate::security::policies::{compute_drive_mask, format_drive_mask_label};
 use crate::security::LockExecutionMode;
 use crate::service::installer::{
-    is_elevated, perform_windows_install, spawn_elevated_install_and_wait, InstallSpec,
+    is_elevated, perform_windows_install, sanitize_windows_hostname,
+    spawn_elevated_install_and_wait, InstallSpec,
 };
 use crate::ui_server::theme::{apply_theme, UiTheme};
 use egui::{Align, Context, Layout, RichText, ScrollArea, Stroke, Vec2};
@@ -42,6 +43,7 @@ pub struct SetupWizardApp {
     hide_g: bool,
     discovered: Option<DiscoveredServer>,
     status_msg: Option<String>,
+    rename_summary: Option<(String, String)>,
     outcome: WizardOutcome,
 }
 
@@ -82,6 +84,7 @@ impl SetupWizardApp {
             hide_g: false,
             discovered: None,
             status_msg: None,
+            rename_summary: None,
             outcome: WizardOutcome::Running,
         }
     }
@@ -183,6 +186,18 @@ impl SetupWizardApp {
         let _ = self.paths.save_config(&cfg);
         let _ = PathBuf::from(&target_dir);
 
+        // If Client install renamed the Windows Device Name in Live mode, show reboot notice step
+        if self.exec_mode.is_live() && self.selected_role == AppRole::Client {
+            let current_host = detect_hostname();
+            if let Some(sanitized) = sanitize_windows_hostname(&cfg.station_name) {
+                if !current_host.eq_ignore_ascii_case(&sanitized) {
+                    self.rename_summary = Some((current_host, sanitized));
+                    self.step = 3;
+                    return;
+                }
+            }
+        }
+
         self.outcome = match self.selected_role {
             AppRole::Server => WizardOutcome::LaunchServer,
             _ => WizardOutcome::LaunchClient,
@@ -199,7 +214,7 @@ impl eframe::App for SetupWizardApp {
         egui::TopBottomPanel::bottom("wiz_footer").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if self.step > 0
+                if self.step > 0 && self.step < 3
                     && ui
                         .add_sized(Vec2::new(104.0, 34.0), egui::Button::new("← Back"))
                         .on_hover_text("Return to the previous installer step")
@@ -218,16 +233,43 @@ impl eframe::App for SetupWizardApp {
                             self.step += 1;
                             self.status_msg = None;
                         }
-                    } else if ui
-                        .add_sized(
-                            Vec2::new(172.0, 36.0),
-                            egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
-                                .fill(p.accent),
-                        )
-                        .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
-                        .clicked()
-                    {
-                        self.run_install();
+                    } else if self.step == 2 {
+                        if ui
+                            .add_sized(
+                                Vec2::new(172.0, 36.0),
+                                egui::Button::new(RichText::new("Install & Launch").strong().color(egui::Color32::WHITE))
+                                    .fill(p.accent),
+                            )
+                            .on_hover_text("Install lancafe.exe, configure Firewall rules, auto-start/service, and launch immediately")
+                            .clicked()
+                        {
+                            self.run_install();
+                        }
+                    } else {
+                        if ui
+                            .add_sized(
+                                Vec2::new(176.0, 36.0),
+                                egui::Button::new(RichText::new("Reboot Windows Now").strong().color(egui::Color32::BLACK))
+                                    .fill(p.open_time),
+                            )
+                            .on_hover_text("Restart this PC in 3 seconds so Windows displays the new Device Name")
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("shutdown")
+                                .args(["/r", "/t", "3"])
+                                .spawn();
+                            self.outcome = WizardOutcome::LaunchClient;
+                        }
+                        if ui
+                            .add_sized(
+                                Vec2::new(210.0, 36.0),
+                                egui::Button::new("Launch Client Now (Reboot Later)"),
+                            )
+                            .on_hover_text("Start LanCafe Client immediately and reboot later")
+                            .clicked()
+                        {
+                            self.outcome = WizardOutcome::LaunchClient;
+                        }
                     }
                 });
             });
@@ -379,8 +421,19 @@ impl eframe::App for SetupWizardApp {
                                     ui.end_row();
                                 } else {
                                     ui.label("PC Station Label:");
-                                    ui.add(egui::TextEdit::singleline(&mut self.station_name).desired_width(220.0))
-                                        .on_hover_text("Name displayed on the Server dashboard and Lock Screen (e.g., PC-01)");
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.station_name).desired_width(240.0))
+                                            .on_hover_text("Name displayed on the Server dashboard and Lock Screen (also synced to Windows Device Name)");
+                                        let preview = sanitize_windows_hostname(&self.station_name)
+                                            .unwrap_or_else(detect_hostname);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Windows Device Name: {preview} (max 15 chars, synced during install)"
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_muted),
+                                        );
+                                    });
                                     ui.end_row();
 
                                     ui.label("Offline Admin Password:");
@@ -428,7 +481,7 @@ impl eframe::App for SetupWizardApp {
                                 }
                             });
                     }
-                    _ => {
+                    2 => {
                         ui.label(RichText::new("Review Installation Summary").size(16.0).strong());
                         ui.add_space(10.0);
                         egui::Frame::none()
@@ -447,10 +500,52 @@ impl eframe::App for SetupWizardApp {
                                     ui.label(RichText::new("Shortcuts: Creates Desktop & Start Menu 'LanCafe Server' shortcuts").color(p.prepaid));
                                 } else {
                                     let mask = self.current_drive_mask();
-                                    ui.label(format!("Station Label: {}", self.station_name));
+                                    let cur_host = detect_hostname();
+                                    let sanitized = sanitize_windows_hostname(&self.station_name)
+                                        .unwrap_or_else(|| cur_host.clone());
+                                    ui.label(format!("Station Display Label: {}", self.station_name));
+                                    ui.label(format!("Windows Device Name: {} (current: {})", sanitized, cur_host));
                                     ui.label(format!("Hidden Drives (HKLM + HKCU): {} (mask {mask})", format_drive_mask_label(mask)));
                                     ui.label("Auto-Start: LanCafeClientSvc Windows Service + Single-Instance Mutex");
                                     ui.label(RichText::new("Shortcuts: None (stealth customer install — zero icons on Desktop/Start Menu)").color(p.member));
+                                    if !cur_host.eq_ignore_ascii_case(&sanitized) {
+                                        ui.add_space(10.0);
+                                        egui::Frame::none()
+                                            .fill(p.open_time.linear_multiply(0.14))
+                                            .stroke(Stroke::new(1.0_f32, p.open_time))
+                                            .rounding(6.0)
+                                            .inner_margin(10.0)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Reboot notice: Windows will rename this PC from '{cur_host}' to '{sanitized}'. A reboot is required for Windows Settings and LAN NetBIOS to show the new device name."
+                                                    ))
+                                                    .color(p.open_time),
+                                                );
+                                            });
+                                    }
+                                }
+                            });
+                    }
+                    _ => {
+                        ui.label(RichText::new("Installation Complete").size(18.0).strong().color(p.prepaid));
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(p.bg_card)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(8.0)
+                            .inner_margin(16.0)
+                            .show(ui, |ui| {
+                                ui.label("LanCafe Client has been installed into:");
+                                ui.label(RichText::new(&self.install_dir).strong());
+                                if let Some((old_h, new_h)) = &self.rename_summary {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(format!("Windows Device Name Updated: {old_h} → {new_h}"))
+                                            .strong()
+                                            .color(p.open_time),
+                                    );
+                                    ui.label("Please reboot Windows so Settings -> About and LAN NetBIOS display the new computer name.");
                                 }
                             });
                     }

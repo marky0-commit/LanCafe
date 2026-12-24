@@ -2,8 +2,10 @@ use crate::billing::session_sm::StationState;
 use crate::config::{format_duration_hms, format_pesos};
 use crate::net::protocol::PowerAction;
 use crate::security::os_detect::os_tier_label;
-use crate::ui_server::ServerConsoleApp;
-use egui::{RichText, ScrollArea, Stroke, Ui, Vec2};
+use crate::ui_server::{ServerConsoleApp, StationViewMode};
+use egui::{Color32, RichText, ScrollArea, Stroke, TextWrapMode, Ui, Vec2};
+
+const TOOLBAR_H: f32 = 32.0;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -13,6 +15,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn draw_toolbar_divider(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, TOOLBAR_H), egui::Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [egui::pos2(x, rect.min.y + 6.0), egui::pos2(x, rect.max.y - 6.0)],
+        Stroke::new(1.0_f32, color),
+    );
 }
 
 pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
@@ -50,7 +61,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                 });
             });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     // Pending checkout alert bar
@@ -76,90 +87,144 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                     }
                 });
             });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
-    // Responsive wrapped action & filter toolbar
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if let Some(sel_id) = app.selected_terminal_id.clone() {
-            if ui
-                .button("Maint")
-                .on_hover_text("Toggle Admin Maintenance Mode (temporarily unlocks PC and restores Explorer drives)")
-                .clicked()
-            {
-                let cur = app
-                    .server
-                    .state
-                    .lock()
-                    .stations
-                    .get(&sel_id)
-                    .map(|r| r.in_maintenance)
-                    .unwrap_or(false);
-                app.server.set_maintenance(&sel_id, !cur);
-            }
-            if ui
-                .button("Clean Apps")
-                .on_hover_text("Force-close open customer apps & games and wipe clipboard on this PC")
-                .clicked()
-            {
-                app.server.send_power_cmd(&sel_id, PowerAction::CloseAllApps);
-            }
-            if ui
-                .button("WoL")
-                .on_hover_text("Send Wake-on-LAN magic packet to power on this PC")
-                .clicked()
-            {
-                if let Err(e) = app.server.wake_station(&sel_id) {
-                    app.toast_error = Some(e.to_string());
-                }
-            }
-            if ui
-                .button("Reboot")
-                .on_hover_text("Remotely reboot the selected Client PC")
-                .clicked()
-            {
-                app.server.send_power_cmd(&sel_id, PowerAction::Reboot);
-            }
-            if ui
-                .button("Shutdown")
-                .on_hover_text("Remotely shut down the selected Client PC")
-                .clicked()
-            {
-                app.server.send_power_cmd(&sel_id, PowerAction::Shutdown);
-            }
-            ui.separator();
-        }
-        if ui
-            .button("Shutdown All Idle")
-            .on_hover_text("Shut down every currently idle PC (active customers are never interrupted)")
-            .clicked()
-        {
-            let n = app.server.bulk_shutdown_idle();
-            app.toast_info = Some(format!("Sent shutdown to {n} idle station(s)."));
-        }
-        ui.separator();
-        ui.selectable_value(&mut app.table_view, false, "Cards")
-            .on_hover_text("Display stations as a fluid card grid");
-        ui.selectable_value(&mut app.table_view, true, "Table")
-            .on_hover_text("Display stations as a compact sortable table");
-        ui.separator();
-        egui::ComboBox::from_id_salt("station_filter")
-            .selected_text(&app.station_filter)
-            .width(96.0)
-            .show_ui(ui, |ui| {
-                for f in ["All", "Idle", "Active", "Paused", "Offline"] {
-                    ui.selectable_value(&mut app.station_filter, f.to_string(), f);
-                }
-            });
-        ui.add(egui::TextEdit::singleline(&mut app.search_query).hint_text("Search PC...").desired_width(130.0))
-            .on_hover_text("Filter stations by name, IP address, or active user");
-    });
+    // Structured 32px Action Toolbar with clearly separated groups & vertical dividers
+    egui::Frame::none()
+        .fill(p.bg_panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(8.0)
+        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
 
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
+                // Group 1: Selected Station Actions (always rendered at consistent positions)
+                let sel_opt = app.selected_terminal_id.clone();
+                ui.add_enabled_ui(sel_opt.is_some(), |ui| {
+                    if ui
+                        .add(egui::Button::new("Maint").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Toggle Admin Maintenance Mode (unlocks PC & restores drives temporarily)")
+                        .clicked()
+                    {
+                        if let Some(sel_id) = &sel_opt {
+                            let cur = app
+                                .server
+                                .state
+                                .lock()
+                                .stations
+                                .get(sel_id)
+                                .map(|r| r.in_maintenance)
+                                .unwrap_or(false);
+                            app.server.set_maintenance(sel_id, !cur);
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Clean Apps").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Force-close open customer apps & games and wipe clipboard on this PC")
+                        .clicked()
+                    {
+                        if let Some(sel_id) = &sel_opt {
+                            app.server.send_power_cmd(sel_id, PowerAction::CloseAllApps);
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("WoL").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Send Wake-on-LAN magic packet to power on this PC")
+                        .clicked()
+                    {
+                        if let Some(sel_id) = &sel_opt {
+                            if let Err(e) = app.server.wake_station(sel_id) {
+                                app.toast_error = Some(e.to_string());
+                            }
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Reboot").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Remotely reboot the selected Client PC")
+                        .clicked()
+                    {
+                        if let Some(sel_id) = &sel_opt {
+                            app.server.send_power_cmd(sel_id, PowerAction::Reboot);
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new("Shutdown").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                        .on_hover_text("Remotely shut down the selected Client PC")
+                        .clicked()
+                    {
+                        if let Some(sel_id) = &sel_opt {
+                            app.server.send_power_cmd(sel_id, PowerAction::Shutdown);
+                        }
+                    }
+                });
+
+                draw_toolbar_divider(ui, p.border);
+
+                // Group 2: Bulk Idle Power Action
+                if ui
+                    .add(egui::Button::new("Shutdown All Idle").min_size(Vec2::new(0.0, TOOLBAR_H)))
+                    .on_hover_text("Shut down every currently idle PC (active customers are never interrupted)")
+                    .clicked()
+                {
+                    let n = app.server.bulk_shutdown_idle();
+                    app.toast_info = Some(format!("Sent shutdown to {n} idle station(s)."));
+                }
+
+                draw_toolbar_divider(ui, p.border);
+
+                // Group 3: Segmented View Switcher (Cards | Table | Live Screens)
+                for (mode, label, tip) in [
+                    (StationViewMode::Cards, "Cards", "Balanced station card grid"),
+                    (StationViewMode::Table, "Table", "Compact sortable data table"),
+                    (
+                        StationViewMode::LiveScreens,
+                        "Live Screens",
+                        "On-demand live thumbnail grid (~480×270 @ 1.5 FPS). Stops automatically when you leave this view.",
+                    ),
+                ] {
+                    let active = app.view_mode == mode;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .strong()
+                            .color(if active { Color32::WHITE } else { p.text_primary }),
+                    )
+                    .fill(if active { p.accent } else { p.bg_card })
+                    .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border }))
+                    .min_size(Vec2::new(0.0, TOOLBAR_H));
+                    if ui.add(btn).on_hover_text(tip).clicked() {
+                        app.view_mode = mode;
+                    }
+                }
+
+                draw_toolbar_divider(ui, p.border);
+
+                // Group 4: Status Filter & Search
+                let prev_spacing = ui.spacing().interact_size.y;
+                ui.spacing_mut().interact_size.y = TOOLBAR_H;
+                egui::ComboBox::from_id_salt("station_filter")
+                    .selected_text(&app.station_filter)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for f in ["All", "Idle", "Active", "Paused", "Offline"] {
+                            ui.selectable_value(&mut app.station_filter, f.to_string(), f);
+                        }
+                    });
+                ui.spacing_mut().interact_size.y = prev_spacing;
+
+                ui.add_sized(
+                    Vec2::new(156.0, TOOLBAR_H),
+                    egui::TextEdit::singleline(&mut app.search_query)
+                        .hint_text("Search PC...")
+                        .vertical_align(egui::Align::Center),
+                )
+                .on_hover_text("Filter stations by name, IP address, or active user");
+            });
+        });
+
+    ui.add_space(10.0);
 
     let stations: Vec<_> = app
         .server
@@ -191,7 +256,7 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
 
     if stations.is_empty() {
         ui.vertical_centered(|ui| {
-            ui.add_space(56.0);
+            ui.add_space(64.0);
             ui.label(RichText::new("Waiting for Client PCs...").size(19.0).strong().color(p.text_muted));
             ui.add_space(6.0);
             ui.label(
@@ -202,161 +267,297 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                 .color(p.text_muted),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Install LanCafe in Client mode on any PC in this LAN to auto-pair.").size(12.5).color(p.text_muted));
+            ui.label(
+                RichText::new("Install LanCafe in Client mode on any PC in this LAN to auto-pair.")
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
         });
         return;
     }
 
-    if app.table_view {
-        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("stations_tbl").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
-                for h in ["Station", "Status", "User / Label", "Timer", "Charge", "IP / OS", "RAM"] {
-                    ui.label(RichText::new(h).strong().color(p.text_muted));
-                }
-                ui.end_row();
-                for st in &stations {
-                    let sstate = st.state();
-                    let sc = p.status_color(sstate);
-                    let sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
-                    if ui
-                        .selectable_label(sel, &st.display_name)
-                        .on_hover_text("Click to select station in the left control panel")
-                        .clicked()
-                    {
-                        app.selected_terminal_id = Some(st.id.clone());
-                    }
-                    ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
-                    ui.label(st.session.as_ref().map(|x| x.display_label.as_str()).unwrap_or("-"));
-                    let t_txt = st
-                        .session
-                        .as_ref()
-                        .map(|x| {
-                            if x.mode == "open_time" {
-                                format_duration_hms(x.elapsed_seconds)
-                            } else {
-                                format_duration_hms(x.remaining_seconds())
+    match app.view_mode {
+        StationViewMode::Table => render_table_view(app, ui, &stations),
+        StationViewMode::Cards => render_cards_view(app, ui, &stations),
+        StationViewMode::LiveScreens => render_live_screens_view(app, ui, &stations),
+    }
+}
+
+fn render_table_view(
+    app: &mut ServerConsoleApp,
+    ui: &mut Ui,
+    stations: &[crate::billing::session_sm::StationRuntime],
+) {
+    let p = app.theme.palette();
+    egui::Frame::none()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(p.border_width, p.border))
+        .rounding(8.0)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("stations_tbl")
+                    .striped(true)
+                    .min_col_width(72.0)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        for h in ["Station", "Status", "User / Label", "Timer", "Charge", "IP / OS", "RAM", "Live"] {
+                            ui.label(RichText::new(h).strong().color(p.text_muted));
+                        }
+                        ui.end_row();
+                        for st in stations {
+                            let sstate = st.state();
+                            let sc = p.status_color(sstate);
+                            let sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+                            if ui
+                                .selectable_label(sel, &st.display_name)
+                                .on_hover_text("Click to select station in the left control panel")
+                                .clicked()
+                            {
+                                app.selected_terminal_id = Some(st.id.clone());
                             }
-                        })
-                        .unwrap_or_else(|| "--:--:--".into());
-                    ui.label(RichText::new(t_txt).monospace());
-                    let due = st
-                        .session
-                        .as_ref()
-                        .map(|x| format_pesos(x.current_due_centavos()))
-                        .unwrap_or_else(|| "—".into());
-                    ui.label(due);
-                    ui.label(format!("{} ({})", st.last_ip, os_tier_label(st.os_build)));
-                    ui.label(format!("{} MB", st.ram_mb));
-                    ui.end_row();
-                }
+                            ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
+                            ui.label(st.session.as_ref().map(|x| x.display_label.as_str()).unwrap_or("-"));
+                            let t_txt = st
+                                .session
+                                .as_ref()
+                                .map(|x| {
+                                    if x.mode == "open_time" {
+                                        format_duration_hms(x.elapsed_seconds)
+                                    } else {
+                                        format_duration_hms(x.remaining_seconds())
+                                    }
+                                })
+                                .unwrap_or_else(|| "--:--:--".into());
+                            ui.label(RichText::new(t_txt).monospace());
+                            let due = st
+                                .session
+                                .as_ref()
+                                .map(|x| format_pesos(x.current_due_centavos()))
+                                .unwrap_or_else(|| "—".into());
+                            ui.label(due);
+                            ui.label(format!("{} ({})", st.last_ip, os_tier_label(st.os_build)));
+                            ui.label(format!("{} MB", st.ram_mb));
+                            ui.add_enabled_ui(st.connected, |ui| {
+                                if ui
+                                    .button("Live")
+                                    .on_hover_text("Open 720p Live Screen View (4–5 FPS)")
+                                    .clicked()
+                                {
+                                    app.focus_live_station_id = Some(st.id.clone());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
             });
         });
-    } else {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // Fluid responsive card grid: cards expand to fill available width with zero overflow
-            let gap = 12.0;
-            let avail = ui.available_width().max(200.0);
-            let cols = (((avail + gap) / (196.0 + gap)).floor() as usize).max(1);
-            let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(168.0);
-            let card_h = 122.0;
-            let max_name_chars = ((card_w - 48.0) / 8.5).floor().max(10.0) as usize;
-            let max_meta_chars = ((card_w - 24.0) / 6.8).floor().max(14.0) as usize;
+}
 
-            egui::Grid::new("stations_cards").spacing([gap, gap]).show(ui, |ui| {
-                for (idx, st) in stations.iter().enumerate() {
-                    let sstate = st.state();
-                    let sc = p.status_color(sstate);
-                    let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+fn render_cards_view(
+    app: &mut ServerConsoleApp,
+    ui: &mut Ui,
+    stations: &[crate::billing::session_sm::StationRuntime],
+) {
+    let p = app.theme.palette();
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let gap = 12.0;
+        let avail = ui.available_width().max(220.0);
+        let cols = (((avail + gap) / (236.0 + gap)).floor() as usize).max(1);
+        let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(216.0);
+        let card_h = 144.0;
 
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
-                    let painter = ui.painter().with_clip_rect(rect);
-                    painter.rect_filled(rect, 8.0, p.bg_card);
-                    painter.rect_stroke(
-                        rect,
-                        8.0,
-                        Stroke::new(
-                            if is_sel { 2.5_f32 } else { p.border_width },
-                            if is_sel { p.accent } else { p.border },
-                        ),
+        egui::Grid::new("stations_cards").spacing([gap, gap]).show(ui, |ui| {
+            for (idx, st) in stations.iter().enumerate() {
+                let sstate = st.state();
+                let sc = p.status_color(sstate);
+                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                let live_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - 64.0, rect.max.y - 31.0),
+                    Vec2::new(52.0, 22.0),
+                );
+                let live_resp = ui
+                    .interact(
+                        live_rect,
+                        ui.id().with(("card_live_btn", &st.id)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text(if st.connected {
+                        "Open sharp 1280×720 Live Screen View (4–5 FPS)"
+                    } else {
+                        "Station is offline"
+                    });
+
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.rect_filled(rect, 8.0, p.bg_card);
+                painter.rect_stroke(
+                    rect,
+                    8.0,
+                    Stroke::new(
+                        if is_sel { 2.0_f32 } else { p.border_width },
+                        if is_sel { p.accent } else { p.border },
+                    ),
+                );
+
+                // Top 4px status accent bar
+                let bar = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 4.0));
+                painter.rect_filled(bar, egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 }, sc);
+
+                // Header row: Name (left) + Status Badge Pill & optional MSG pill (right)
+                let badge_txt = format!("{} {}", sstate.glyph(), sstate.label());
+                let badge_w = (badge_txt.chars().count() as f32 * 6.4 + 14.0).clamp(54.0, 92.0);
+                let badge_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - 12.0 - badge_w, rect.min.y + 13.0),
+                    Vec2::new(badge_w, 20.0),
+                );
+                painter.rect_filled(badge_rect, 10.0, sc.linear_multiply(0.18));
+                painter.rect_stroke(badge_rect, 10.0, Stroke::new(1.0_f32, sc.linear_multiply(0.7)));
+                painter.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_txt,
+                    egui::FontId::proportional(10.0),
+                    sc,
+                );
+
+                let mut name_right = badge_rect.min.x - 6.0;
+                if st.unread_chat > 0 {
+                    let msg_txt = format!("MSG {}", st.unread_chat);
+                    let msg_w = (msg_txt.len() as f32 * 6.0 + 10.0).clamp(38.0, 58.0);
+                    let msg_rect = egui::Rect::from_min_size(
+                        egui::pos2(name_right - msg_w, rect.min.y + 13.0),
+                        Vec2::new(msg_w, 20.0),
                     );
-
-                    // Top status accent strip
-                    let bar = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 5.0));
-                    painter.rect_filled(bar, egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 }, sc);
-
+                    painter.rect_filled(msg_rect, 10.0, p.open_time.linear_multiply(0.22));
+                    painter.rect_stroke(msg_rect, 10.0, Stroke::new(1.0_f32, p.open_time.linear_multiply(0.8)));
                     painter.text(
-                        rect.min + Vec2::new(12.0, 14.0),
-                        egui::Align2::LEFT_TOP,
-                        truncate_chars(&st.display_name, max_name_chars),
-                        egui::FontId::proportional(15.5),
+                        msg_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        msg_txt,
+                        egui::FontId::proportional(9.5),
+                        p.open_time,
+                    );
+                    name_right = msg_rect.min.x - 6.0;
+                }
+
+                let name_max_chars = ((name_right - (rect.min.x + 12.0)) / 8.0).floor().max(6.0) as usize;
+                painter.text(
+                    egui::pos2(rect.min.x + 12.0, rect.min.y + 14.0),
+                    egui::Align2::LEFT_TOP,
+                    truncate_chars(&st.display_name, name_max_chars),
+                    egui::FontId::proportional(14.5),
+                    p.text_primary,
+                );
+
+                // Prominent centered timer / status readout
+                if let Some(sess) = &st.session {
+                    let t_txt = if sess.mode == "open_time" {
+                        format_duration_hms(sess.elapsed_seconds)
+                    } else {
+                        format_duration_hms(sess.remaining_seconds())
+                    };
+                    painter.text(
+                        egui::pos2(rect.center().x, rect.min.y + 62.0),
+                        egui::Align2::CENTER_CENTER,
+                        t_txt,
+                        egui::FontId::monospace(22.0),
                         p.text_primary,
                     );
-                    painter.text(
-                        rect.min + Vec2::new(12.0, 36.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{} {}", sstate.glyph(), sstate.label()),
-                        egui::FontId::proportional(11.5),
-                        sc,
-                    );
 
-                    if let Some(sess) = &st.session {
-                        let t_txt = if sess.mode == "open_time" {
-                            format_duration_hms(sess.elapsed_seconds)
-                        } else {
-                            format_duration_hms(sess.remaining_seconds())
-                        };
-                        painter.text(
-                            rect.min + Vec2::new(12.0, 58.0),
-                            egui::Align2::LEFT_TOP,
-                            t_txt,
-                            egui::FontId::monospace(15.0),
-                            p.text_primary,
+                    // Sleek 4px progress bar for Prepaid / Member
+                    if (sess.mode == "prepaid" || sess.mode == "member") && sess.allocated_seconds > 0 {
+                        let frac = (sess.remaining_seconds() as f32 / sess.allocated_seconds as f32).clamp(0.0, 1.0);
+                        let track = egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x + 14.0, rect.min.y + 88.0),
+                            egui::pos2(rect.max.x - 14.0, rect.min.y + 92.0),
                         );
-                        painter.text(
-                            rect.min + Vec2::new(12.0, 82.0),
-                            egui::Align2::LEFT_TOP,
-                            truncate_chars(&format!("{}  •  {}", sess.display_label, format_pesos(sess.current_due_centavos())), max_meta_chars),
-                            egui::FontId::proportional(11.5),
-                            p.text_muted,
-                        );
-                        // Progress bar for Prepaid / Member
-                        if (sess.mode == "prepaid" || sess.mode == "member") && sess.allocated_seconds > 0 {
-                            let frac = (sess.remaining_seconds() as f32 / sess.allocated_seconds as f32).clamp(0.0, 1.0);
-                            let track = egui::Rect::from_min_max(
-                                egui::pos2(rect.min.x + 12.0, rect.max.y - 14.0),
-                                egui::pos2(rect.max.x - 12.0, rect.max.y - 8.0),
-                            );
-                            painter.rect_filled(track, 3.0, p.border);
-                            let fill = egui::Rect::from_min_size(track.min, Vec2::new(track.width() * frac, track.height()));
-                            painter.rect_filled(fill, 3.0, sc);
-                        }
+                        painter.rect_filled(track, 2.0, p.border);
+                        let fill = egui::Rect::from_min_size(track.min, Vec2::new(track.width() * frac, track.height()));
+                        painter.rect_filled(fill, 2.0, sc);
                     } else {
                         painter.text(
-                            rect.min + Vec2::new(12.0, 62.0),
-                            egui::Align2::LEFT_TOP,
-                            if st.connected { "Ready" } else { "Offline" },
-                            egui::FontId::proportional(13.0),
-                            p.text_muted,
-                        );
-                        painter.text(
-                            rect.min + Vec2::new(12.0, 86.0),
-                            egui::Align2::LEFT_TOP,
-                            truncate_chars(&format!("{}  •  {}", os_tier_label(st.os_build), st.last_ip), max_meta_chars),
+                            egui::pos2(rect.center().x, rect.min.y + 88.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("Running  •  {}", format_pesos(sess.current_due_centavos())),
                             egui::FontId::proportional(11.0),
                             p.text_muted,
                         );
                     }
+                } else {
+                    painter.text(
+                        egui::pos2(rect.center().x, rect.min.y + 62.0),
+                        egui::Align2::CENTER_CENTER,
+                        if st.connected { "READY" } else { "OFFLINE" },
+                        egui::FontId::proportional(18.0),
+                        if st.connected { p.text_muted } else { p.offline },
+                    );
+                    painter.text(
+                        egui::pos2(rect.center().x, rect.min.y + 86.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}  •  {}", os_tier_label(st.os_build), st.last_ip),
+                        egui::FontId::proportional(11.0),
+                        p.text_muted,
+                    );
+                }
 
-                    if st.unread_chat > 0 {
-                        painter.text(
-                            egui::pos2(rect.max.x - 12.0, rect.min.y + 14.0),
-                            egui::Align2::RIGHT_TOP,
-                            format!("MSG {}", st.unread_chat),
-                            egui::FontId::proportional(11.0),
-                            p.open_time,
-                        );
-                    }
+                // Subtle 1px footer divider
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.min.x + 12.0, rect.max.y - 40.0),
+                        egui::pos2(rect.max.x - 12.0, rect.max.y - 40.0),
+                    ],
+                    Stroke::new(1.0_f32, p.border.linear_multiply(0.7)),
+                );
 
+                // Footer row: User/Amount (left) + [Live] button (right)
+                let footer_left = if let Some(sess) = &st.session {
+                    format!("{}  •  {}", sess.display_label, format_pesos(sess.current_due_centavos()))
+                } else {
+                    format!("Idle  •  {} MB RAM", st.ram_mb)
+                };
+                let footer_max_chars = ((live_rect.min.x - rect.min.x - 20.0) / 6.6).floor().max(8.0) as usize;
+                painter.text(
+                    egui::pos2(rect.min.x + 12.0, rect.max.y - 20.0),
+                    egui::Align2::LEFT_CENTER,
+                    truncate_chars(&footer_left, footer_max_chars),
+                    egui::FontId::proportional(11.5),
+                    p.text_muted,
+                );
+
+                let live_fill = if st.connected && live_resp.hovered() {
+                    p.accent
+                } else if st.connected {
+                    p.bg_panel
+                } else {
+                    p.bg_canvas
+                };
+                let live_fg = if st.connected && live_resp.hovered() {
+                    Color32::WHITE
+                } else if st.connected {
+                    p.text_primary
+                } else {
+                    p.text_muted.linear_multiply(0.55)
+                };
+                painter.rect_filled(live_rect, 5.0, live_fill);
+                painter.rect_stroke(
+                    live_rect,
+                    5.0,
+                    Stroke::new(1.0_f32, if st.connected { p.accent.linear_multiply(0.8) } else { p.border }),
+                );
+                painter.text(
+                    live_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Live",
+                    egui::FontId::proportional(11.0),
+                    live_fg,
+                );
+
+                if live_resp.clicked() && st.connected {
+                    app.selected_terminal_id = Some(st.id.clone());
+                    app.focus_live_station_id = Some(st.id.clone());
+                } else {
                     let tip = format!(
                         "{} ({}) — {} | IP: {} | RAM: {} MB\nClick to select • Right-click for quick actions",
                         st.display_name,
@@ -366,13 +567,17 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                         st.ram_mb
                     );
                     let resp = resp.on_hover_text(tip);
-
                     if resp.clicked() {
                         app.selected_terminal_id = Some(st.id.clone());
                     }
                     resp.context_menu(|ui| {
                         if ui.button("Select Station").clicked() {
                             app.selected_terminal_id = Some(st.id.clone());
+                            ui.close_menu();
+                        }
+                        if st.connected && ui.button("Live Screen View").clicked() {
+                            app.selected_terminal_id = Some(st.id.clone());
+                            app.focus_live_station_id = Some(st.id.clone());
                             ui.close_menu();
                         }
                         if st.session.is_some() {
@@ -403,12 +608,130 @@ pub fn render_stations_workspace(app: &mut ServerConsoleApp, ui: &mut Ui) {
                             ui.close_menu();
                         }
                     });
-
-                    if (idx + 1) % cols == 0 {
-                        ui.end_row();
-                    }
                 }
-            });
+
+                if (idx + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
         });
-    }
+    });
+}
+
+fn render_live_screens_view(
+    app: &mut ServerConsoleApp,
+    ui: &mut Ui,
+    stations: &[crate::billing::session_sm::StationRuntime],
+) {
+    let p = app.theme.palette();
+    let ctx = ui.ctx().clone();
+
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let gap = 12.0;
+        let avail = ui.available_width().max(260.0);
+        let cols = (((avail + gap) / (320.0 + gap)).floor() as usize).max(1);
+        let card_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor().max(240.0);
+        let thumb_w = (card_w - 16.0).max(160.0);
+        let thumb_h = (thumb_w * 9.0 / 16.0).round();
+
+        egui::Grid::new("stations_live_grid").spacing([gap, gap]).show(ui, |ui| {
+            for (idx, st) in stations.iter().enumerate() {
+                let sstate = st.state();
+                let sc = p.status_color(sstate);
+                let is_sel = app.selected_terminal_id.as_deref() == Some(st.id.as_str());
+
+                let frame_resp = egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(
+                        if is_sel { 2.0_f32 } else { p.border_width },
+                        if is_sel { p.accent } else { p.border },
+                    ))
+                    .rounding(8.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(thumb_w);
+                        ui.set_max_width(thumb_w);
+
+                        // Top header bar
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(truncate_chars(&st.display_name, 18))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                            );
+                            ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let meta = if let Some(sess) = &st.session {
+                                    if sess.mode == "open_time" {
+                                        format!("{} • {}", sess.display_label, format_duration_hms(sess.elapsed_seconds))
+                                    } else {
+                                        format!("{} • {}", sess.display_label, format_duration_hms(sess.remaining_seconds()))
+                                    }
+                                } else {
+                                    "Idle".into()
+                                };
+                                ui.label(RichText::new(meta).monospace().size(11.0).color(p.text_muted));
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        // 16:9 Live Thumbnail Viewport
+                        let (vp_rect, vp_resp) =
+                            ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::click());
+                        ui.painter().rect_filled(vp_rect, 6.0, Color32::from_rgb(0x0B, 0x0F, 0x15));
+
+                        if st.connected {
+                            if let Some((tex_id, fw, fh, _ts)) = app.get_or_update_live_texture(&ctx, &st.id) {
+                                let fit_scale = (vp_rect.width() / fw as f32)
+                                    .min(vp_rect.height() / fh as f32);
+                                let draw_sz = Vec2::new(fw as f32 * fit_scale, fh as f32 * fit_scale);
+                                let draw_rect = egui::Rect::from_center_size(vp_rect.center(), draw_sz);
+                                ui.painter().image(
+                                    tex_id,
+                                    draw_rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    vp_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Waiting for first frame...",
+                                    egui::FontId::proportional(12.5),
+                                    p.text_muted,
+                                );
+                            }
+                        } else {
+                            ui.painter().text(
+                                vp_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Offline",
+                                egui::FontId::proportional(13.0),
+                                p.offline,
+                            );
+                        }
+
+                        ui.painter().rect_stroke(vp_rect, 6.0, Stroke::new(1.0_f32, p.border));
+
+                        if vp_resp
+                            .on_hover_text("Click to open sharp 1280×720 Live Screen View (4–5 FPS)")
+                            .clicked()
+                            && st.connected
+                        {
+                            app.selected_terminal_id = Some(st.id.clone());
+                            app.focus_live_station_id = Some(st.id.clone());
+                        }
+                    });
+
+                if frame_resp.response.clicked() {
+                    app.selected_terminal_id = Some(st.id.clone());
+                }
+
+                if (idx + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+    });
 }

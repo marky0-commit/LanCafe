@@ -5,14 +5,15 @@ pub mod views_inspector;
 pub mod views_modals;
 
 use crate::billing::session_sm::StationState;
-use crate::config::{detect_local_ipv4, format_pesos, AppConfig, DataPaths};
+use crate::config::{detect_local_ipv4, format_pesos, monotonic_ms, AppConfig, DataPaths};
 use crate::db::repo::GlobalPolicies;
 use crate::db::Database;
-use crate::net::server::{LanServer, PendingCheckout};
+use crate::net::server::{LanServer, PendingCheckout, StreamTargetSpec};
 use crate::security::LockExecutionMode;
 use crate::ui_server::setup_wizard::{SetupWizardApp, WizardOutcome};
 use crate::ui_server::theme::{apply_font_scale, apply_theme, install_windows_system_fonts, Palette, UiTheme};
 use egui::{Align, Context, Key, Layout, Rect, RichText, ScrollArea, TextWrapMode, UiBuilder};
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,13 @@ pub enum ServerTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationViewMode {
+    Cards,
+    Table,
+    LiveScreens,
+}
+
 pub struct ServerConsoleApp {
     pub server: LanServer,
     pub theme: UiTheme,
@@ -38,7 +46,10 @@ pub struct ServerConsoleApp {
     pub time_add_mode: bool, // true = + Add (green), false = - Subtract (red/amber)
     pub quick_minutes: i64,
     pub quick_pesos: i64,
-    pub table_view: bool,
+    pub view_mode: StationViewMode,
+    pub focus_live_station_id: Option<String>,
+    pub live_textures: HashMap<String, (u64, egui::TextureHandle)>,
+    pub last_stream_renew_mono_ms: u64,
     pub station_filter: String,
     pub search_query: String,
     pub bottom_chat_tab: bool,
@@ -96,7 +107,10 @@ impl ServerConsoleApp {
             time_add_mode: true,
             quick_minutes: 60,
             quick_pesos: 10,
-            table_view: false,
+            view_mode: StationViewMode::Cards,
+            focus_live_station_id: None,
+            live_textures: HashMap::new(),
+            last_stream_renew_mono_ms: 0,
             station_filter: "All".to_string(),
             search_query: String::new(),
             bottom_chat_tab: false,
@@ -141,6 +155,104 @@ impl ServerConsoleApp {
             .lock()
             .db
             .set_setting("ui_font_scale_pct", &self.font_scale_pct.to_string());
+    }
+
+    pub fn sync_live_stream_subscriptions(&mut self, ctx: &Context) {
+        let mut desired: HashMap<String, StreamTargetSpec> = HashMap::new();
+        let connected_ids: Vec<String> = {
+            let st = self.server.state.lock();
+            st.stations
+                .values()
+                .filter(|r| r.connected)
+                .map(|r| r.id.clone())
+                .collect()
+        };
+
+        if let Some(ref fid) = self.focus_live_station_id {
+            if connected_ids.iter().any(|id| id == fid) {
+                desired.insert(
+                    fid.clone(),
+                    StreamTargetSpec {
+                        max_width: 1280,
+                        max_height: 720,
+                        fps_x10: 45, // 4.5 FPS sharp focus view
+                        jpeg_quality: 62,
+                    },
+                );
+            }
+        } else if self.active_tab == ServerTab::Stations
+            && self.view_mode == StationViewMode::LiveScreens
+        {
+            for id in &connected_ids {
+                desired.insert(
+                    id.clone(),
+                    StreamTargetSpec {
+                        max_width: 480,
+                        max_height: 270,
+                        fps_x10: 15, // 1.5 FPS multi-PC thumbnails
+                        jpeg_quality: 58,
+                    },
+                );
+            }
+        }
+
+        let now_m = monotonic_ms();
+        let renew = now_m.saturating_sub(self.last_stream_renew_mono_ms) >= 1500;
+        if renew && !desired.is_empty() {
+            self.last_stream_renew_mono_ms = now_m;
+        }
+        self.server.update_live_streams(&desired, renew);
+
+        if desired.is_empty() {
+            if !self.live_textures.is_empty() {
+                self.live_textures.clear();
+            }
+        } else {
+            self.live_textures.retain(|k, _| desired.contains_key(k));
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    pub fn get_or_update_live_texture(
+        &mut self,
+        ctx: &Context,
+        tid: &str,
+    ) -> Option<(egui::TextureId, u16, u16, i64)> {
+        let entry = {
+            let st = self.server.state.lock();
+            st.live_frames.get(tid).cloned()
+        }?;
+
+        let needs_decode = self
+            .live_textures
+            .get(tid)
+            .map(|(seq, _)| *seq != entry.seq)
+            .unwrap_or(true);
+
+        if needs_decode {
+            let img = image::load_from_memory_with_format(
+                &entry.jpeg_bytes,
+                image::ImageFormat::Jpeg,
+            )
+            .ok()?
+            .to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            if let Some((seq, handle)) = self.live_textures.get_mut(tid) {
+                handle.set(color_img, egui::TextureOptions::LINEAR);
+                *seq = entry.seq;
+            } else {
+                let handle = ctx.load_texture(
+                    format!("live_screen_{tid}"),
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.live_textures.insert(tid.to_string(), (entry.seq, handle));
+            }
+        }
+
+        let handle = &self.live_textures.get(tid)?.1;
+        Some((handle.id(), entry.width, entry.height, entry.captured_utc_ms))
     }
 
     fn render_right_controls(&mut self, ctx: &Context, right_ui: &mut egui::Ui, p: Palette) {
@@ -236,6 +348,7 @@ impl ServerConsoleApp {
 
         apply_theme(ctx, self.theme);
         apply_font_scale(ctx, self.font_scale_pct);
+        self.sync_live_stream_subscriptions(ctx);
         let p = self.theme.palette();
 
         // Zone 1: Partitioned Zero-Overlap Flex Top Navigation Bar
@@ -499,8 +612,14 @@ impl ServerConsoleApp {
         if self.active_tab == ServerTab::Stations {
             egui::SidePanel::left("station_inspector")
                 .resizable(true)
-                .default_width(292.0)
-                .width_range(268.0..=380.0)
+                .default_width(304.0)
+                .width_range(288.0..=380.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.bg_panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .inner_margin(egui::Margin::same(12.0)),
+                )
                 .show(ctx, |ui| {
                     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         views_inspector::render_left_inspector(self, ui);
@@ -700,6 +819,55 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // Verify Live Screens grid + 720p Focus modal render cleanly with a real decoded JPEG frame
+        if let Some((jw, jh, jpeg)) =
+            crate::net::screen_capture::capture_screen_jpeg(LockExecutionMode::SimulatedHeadless, 480, 270, 58)
+        {
+            let tid_live = app.selected_terminal_id.clone().unwrap();
+            {
+                let mut st = server.state.lock();
+                st.active_streams.insert(
+                    tid_live.clone(),
+                    StreamTargetSpec { max_width: 480, max_height: 270, fps_x10: 15, jpeg_quality: 58 },
+                );
+                st.next_frame_seq = 1;
+                st.live_frames.insert(
+                    tid_live.clone(),
+                    crate::net::server::LiveFrameEntry {
+                        width: jw,
+                        height: jh,
+                        jpeg_bytes: std::sync::Arc::new(jpeg),
+                        captured_utc_ms: now_utc_ms(),
+                        seq: 1,
+                    },
+                );
+            }
+            app.active_tab = ServerTab::Stations;
+            app.view_mode = StationViewMode::LiveScreens;
+            app.focus_live_station_id = Some(tid_live);
+            app.active_checkout = None;
+            app.show_transfer_modal = false;
+            app.font_scale_pct = 100;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1366.0, 768.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.render_ui(c));
+            assert!(!app.last_header_left_rect.intersects(app.last_header_right_rect));
+            assert!(!app.live_textures.is_empty());
+
+            // Switching away from Live Screens & closing Focus must stop streams & clear textures
+            app.focus_live_station_id = None;
+            app.active_tab = ServerTab::Members;
+            let raw2 = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1366.0, 768.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw2, |c| app.render_ui(c));
+            assert!(server.state.lock().active_streams.is_empty());
+            assert!(app.live_textures.is_empty());
         }
 
         drop(app);

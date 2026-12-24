@@ -60,6 +60,7 @@ parking_lot = "=0.12.5"
 crossbeam-channel = "=0.5.17"
 socket2 = "=0.6.5"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 hex = "=0.4.3"
 thiserror = "=2.0.21"
 

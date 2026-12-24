@@ -60,7 +60,15 @@ On `ServerWelcome`, `SessionSync`, `SessionStart`, `SessionPause`, `SessionTimeA
 | `PolicyUpdate` | S → C | Now includes granular toggles: `block_task_manager`, `block_control_panel_settings`, `block_regedit_shells`, `hide_game_drives_enabled` |
 | `ClientReconcile` | C → S | Reconciles offline-elapsed or offline-completed session state on reconnect |
 | `SessionTimeAdjust` | S → C | Instant push for 1-click `+ Add` / `− Subtract` time changes |
+| `ScreenStreamControl` | S → C | Lease-based (`4.5s`) on-demand screen streaming control (`enable`, `max_width`, `max_height`, `fps_x10`, `jpeg_quality`) |
+| `ScreenFrame` | C → S | Scaled JPEG frame (`~480×270 @ 1.5 FPS` grid, `~1280×720 @ 4.5 FPS` focus); `MAX_FRAME_LEN = 1 MiB` |
 | `Heartbeat` / `Pong` | C ↔ S | `3s` cadence, `10s` timeout, carries `server_utc_ms` clock anchor |
+
+## On-Demand Live Client Screen View (Zero Idle Overhead)
+
+- **Strictly Lease-Driven:** Clients never capture or transmit screenshots unless subscribed via `ScreenStreamControl { enable: true, lease_ms: 4500 }`. Closing the Focus modal, leaving `Live Screens`, or disconnecting stops streaming immediately (and expires automatically if the Server stops renewing leases).
+- **Single-Frame Bounded Memory:** `ServerState.live_frames` holds at most one latest JPEG frame per subscribed PC (`Arc<Vec<u8>>`).
+- **Lightweight GDI Capture (`src/net/screen_capture.rs`):** Uses `StretchBlt(HALFTONE)` into a top-down 32-bpp `CreateDIBSection`, releases all GDI handles immediately, and JPEG-encodes (`quality 55–65`) via `image::codecs::jpeg::JpegEncoder`. In `SimulatedHeadless`, synthesizes a gradient frame without touching `GetDC`.
 
 See [[Tech Stack & System Architecture]] for framing layout (`[len: u32][seq: u64][AEAD ciphertext + 16B tag]`) and [[Billing & Session Engine]] for rounding rules.
 

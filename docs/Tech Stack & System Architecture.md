@@ -21,7 +21,9 @@ LanCafe uses a **Hybrid Native Rust** stack targeting `x86_64-pc-windows-msvc` w
 ## Production Crate Selections
 
 - **Server Console & Installer Wizard → `eframe 0.30.0` (`persistence` disabled):** Primary **`Renderer::Glow`** (~30–45 MB RAM) with automatic runtime fallback to **`Renderer::Wgpu`** (DX11/DX12/WARP).
-- **Client Lock Overlay, Minimal Timer Pill & Tray → Pure Win32 GDI (`windows-sys 0.59.0`):** Zero 3D context, zero VRAM allocation, **0.00% GPU**, ~8–18 MB RAM, native `TOOLTIPS_CLASSW` tooltips, and zero anti-cheat conflict.
+- **Client Lock Overlay, Minimal Timer Pill & Tray → Pure Win32 GDI (`windows-sys 0.59.0`):** Zero 3D context, zero VRAM allocation, **0.00% GPU**, ~8–18 MB RAM, native `TOOLTIPS_CLASSW` tooltips, `RegisterHotKey` (`Ctrl+Alt+T`), `TaskbarCreated` tray recovery, and zero anti-cheat conflict.
+- **On-Demand Screen Capture & JPEG → `StretchBlt(HALFTONE)` + `image 0.25.10` (`jpeg` only):** Zero idle overhead (lease-driven); ~`480×270` (`1.5 FPS`) multi-PC grid & ~`1280×720` (`4.5 FPS`) focus view over encrypted TCP (`MAX_FRAME_LEN = 1 MiB`).
+- **Embedded UAC Manifest & Icon → `build.rs` + `assets/lancafe.manifest`:** Compiles `requireAdministrator` manifest + custom multi-size LanCafe icon (`32×32`, `16×16`) via Windows SDK `rc.exe` directly into `lancafe.exe` (`cargo:rustc-link-arg-bins=` only so test binaries stay un-elevated).
 - **Native Windows Shortcuts → `windows 0.58.0` COM (`IShellLinkW`, `IPersistFile`):** Creates Desktop & Start Menu `.lnk` shortcuts cleanly for Server mode without spawning PowerShell.
 - **Database → `libsqlite3-sys 0.30.1` (`bundled`):** Wrapped inside safe typed `src/db/sqlite.rs` with WAL pragmas. See [[Database Schema]].
 - **Cryptography → `ring 0.17.14` + `argon2 0.5.3`:** `Ed25519`, `X25519`, `HKDF-SHA256`, `ChaCha20-Poly1305` AEAD (used for both TCP framing and offline `active_session.bin`), and `Argon2id`.

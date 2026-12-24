@@ -428,7 +428,9 @@ unsafe fn poll_events(s: &mut OverlayShared) {
         s.hud.toggle_user_hidden();
     }
 
-    // Refresh Server-synced clock once per second while Lock Overlay is visible
+    // Refresh Server-synced clock once per second while Lock Overlay is visible,
+    // and keep System Tray icon alive across Explorer restarts.
+    s.hud.poll_maintenance_tick();
     let cur_sec = s.client.clock_sync.now_utc_ms() / 1000;
     if cur_sec != s.last_clock_sec && (!s.session.active || s.session.paused) {
         s.last_clock_sec = cur_sec;
@@ -496,10 +498,7 @@ unsafe fn poll_events(s: &mut OverlayShared) {
                 InvalidateRect(s.primary_hwnd, std::ptr::null(), 1);
             }
             ClientUiEvent::LowTimeToast { remaining_seconds } => {
-                s.hud.show_toast(&format!(
-                    "Low Time: {} remaining!",
-                    crate::config::format_duration_hms(remaining_seconds)
-                ));
+                s.hud.on_low_time_warning(remaining_seconds);
             }
             ClientUiEvent::ChatReceived { sender, body } => {
                 s.hud.show_toast(&format!("{sender}: {body}"));

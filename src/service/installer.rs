@@ -26,6 +26,118 @@ pub struct InstallSpec {
     pub is_server: bool,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct HostnameSyncResult {
+    pub previous_hostname: String,
+    pub sanitized_hostname: String,
+    pub changed: bool,
+    pub reboot_required: bool,
+}
+
+/// Sanitizes a station label for Windows NetBIOS/DNS Computer Name rules:
+/// ASCII alphanumeric and hyphens only, max 15 characters, no leading/trailing hyphen.
+/// Prefixes `"PC-"` if all remaining characters are numeric.
+pub fn sanitize_windows_hostname(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let mapped = if ch == ' ' || ch == '_' || ch == '-' {
+            Some('-')
+        } else if ch.is_ascii_alphanumeric() {
+            Some(ch.to_ascii_uppercase())
+        } else {
+            None
+        };
+        if let Some(c) = mapped {
+            if c == '-' {
+                if !cleaned.is_empty() && !last_dash {
+                    cleaned.push('-');
+                    last_dash = true;
+                }
+            } else {
+                cleaned.push(c);
+                last_dash = false;
+            }
+        }
+    }
+    while cleaned.ends_with('-') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        cleaned = format!("PC-{cleaned}");
+    }
+    if cleaned.len() > 15 {
+        cleaned.truncate(15);
+        while cleaned.ends_with('-') {
+            cleaned.pop();
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Updates Windows Computer/Device Name (`ComputerNamePhysicalDnsHostname` + NetBIOS) strictly in `Live` mode.
+/// In `SimulatedHeadless`, computes the rename preview without modifying the host PC name.
+pub fn sync_windows_computer_name(
+    exec_mode: LockExecutionMode,
+    raw_station_label: &str,
+) -> AppResult<HostnameSyncResult> {
+    let previous = crate::config::detect_hostname();
+    let Some(sanitized) = sanitize_windows_hostname(raw_station_label) else {
+        return Ok(HostnameSyncResult {
+            previous_hostname: previous.clone(),
+            sanitized_hostname: previous,
+            changed: false,
+            reboot_required: false,
+        });
+    };
+    let would_change = !previous.eq_ignore_ascii_case(&sanitized);
+    if !exec_mode.is_live() || !would_change {
+        return Ok(HostnameSyncResult {
+            previous_hostname: previous,
+            sanitized_hostname: sanitized,
+            changed: would_change,
+            reboot_required: would_change,
+        });
+    }
+
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, ComputerNamePhysicalNetBIOS, SetComputerNameExW,
+    };
+
+    let wide: Vec<u16> = OsStr::new(&sanitized)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let ok_dns = SetComputerNameExW(ComputerNamePhysicalDnsHostname, wide.as_ptr());
+        if ok_dns == 0 {
+            let ok_nb = SetComputerNameExW(ComputerNamePhysicalNetBIOS, wide.as_ptr());
+            if ok_nb == 0 {
+                return Err(AppError::Policy(format!(
+                    "Failed to rename Windows PC to '{sanitized}' (Administrator required)"
+                )));
+            }
+        }
+    }
+
+    Ok(HostnameSyncResult {
+        previous_hostname: previous,
+        sanitized_hostname: sanitized,
+        changed: true,
+        reboot_required: true,
+    })
+}
+
 pub fn is_elevated() -> bool {
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -319,6 +431,9 @@ pub fn perform_windows_install(
         db.set_setting("hidden_drives_mask", &final_cfg.hidden_drives_mask.to_string())?;
         db.upsert_tariff(Some(1), "Standard Rate", spec.default_rate_sec.max(10), 1, true)?;
         let _ = db.ensure_admin_password(&spec.admin_user, &spec.admin_pass)?;
+    } else {
+        // Sync Windows Device/Computer Name strictly on Client installs (no-op in SimulatedHeadless)
+        let _ = sync_windows_computer_name(exec_mode, &final_cfg.station_name);
     }
 
     if exec_mode.is_live() {
@@ -445,5 +560,29 @@ mod tests {
         assert!(saved.installed);
         assert_eq!(saved.cafe_name, "TestInstallCafe");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_hostname_sanitization_and_simulated_sync() {
+        assert_eq!(sanitize_windows_hostname("PC-01"), Some("PC-01".to_string()));
+        assert_eq!(
+            sanitize_windows_hostname("VIP_02 Gaming Station LongName"),
+            Some("VIP-02-GAMING-S".to_string())
+        );
+        assert_eq!(sanitize_windows_hostname("05"), Some("PC-05".to_string()));
+        assert_eq!(sanitize_windows_hostname("---"), None);
+        assert_eq!(sanitize_windows_hostname("  vip__09!!  "), Some("VIP-09".to_string()));
+        assert_eq!(sanitize_windows_hostname("ABCDEFGHJKLMNO-P"), Some("ABCDEFGHJKLMNO".to_string()));
+
+        let before = crate::config::detect_hostname();
+        let res = sync_windows_computer_name(
+            LockExecutionMode::SimulatedHeadless,
+            "UNITTEST-FAKE-PC",
+        )
+        .unwrap();
+        assert_eq!(res.sanitized_hostname, "UNITTEST-FAKE-P");
+        assert!(res.sanitized_hostname.len() <= 15);
+        // Active dev machine hostname MUST remain untouched in SimulatedHeadless
+        assert_eq!(crate::config::detect_hostname(), before);
     }
 }

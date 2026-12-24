@@ -13,6 +13,7 @@ use crate::net::protocol::{
     ClientAuthProof, ClientHello, ClientPolicyPayload, ClientSessionReport, ServerWelcome,
     StopReason, WireMessage,
 };
+use crate::net::screen_capture::capture_screen_jpeg;
 use crate::net::PROTO_VERSION;
 use crate::security::cleanup::execute_session_end_cleanup;
 use crate::security::os_detect::detect_windows_version;
@@ -93,6 +94,29 @@ impl ClientSessionSnapshot {
             saved_mono_ms: monotonic_ms(),
             synced_utc_ms,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScreenStreamConfig {
+    enable: bool,
+    max_width: u16,
+    max_height: u16,
+    fps_x10: u8,
+    jpeg_quality: u8,
+    expires_mono_ms: u64,
+}
+
+impl Default for ScreenStreamConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            max_width: 480,
+            max_height: 270,
+            fps_x10: 15,
+            jpeg_quality: 58,
+            expires_mono_ms: 0,
+        }
     }
 }
 
@@ -192,6 +216,7 @@ impl LanClient {
 
         let state = Arc::new(Mutex::new(initial_snap));
         let policy: Arc<Mutex<Option<ClientPolicyPayload>>> = Arc::new(Mutex::new(None));
+        let stream_cfg = Arc::new(Mutex::new(ScreenStreamConfig::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
 
@@ -277,9 +302,59 @@ impl LanClient {
                 .map_err(|e| AppError::Net(format!("Spawn client ticker: {e}")))?;
         }
 
+        // Dedicated on-demand Screen Capture thread (0% CPU/GPU/network overhead when disabled)
+        {
+            let sc_cfg = stream_cfg.clone();
+            let sc_tx = tx_out.clone();
+            let sc_stop = stop.clone();
+            let sc_conn = connected.clone();
+            let sc_clk = clock_sync.clone();
+
+            thread::Builder::new()
+                .name("lancafe-client-screen".into())
+                .spawn(move || {
+                    while !sc_stop.load(Ordering::Relaxed) {
+                        let cfg_snap = *sc_cfg.lock();
+                        let now_m = monotonic_ms();
+                        if !sc_conn.load(Ordering::Relaxed)
+                            || !cfg_snap.enable
+                            || now_m > cfg_snap.expires_mono_ms
+                        {
+                            thread::sleep(Duration::from_millis(150));
+                            continue;
+                        }
+                        if sc_tx.len() < 3 {
+                            if let Some((w, h, jpeg_bytes)) = capture_screen_jpeg(
+                                exec_mode,
+                                cfg_snap.max_width,
+                                cfg_snap.max_height,
+                                cfg_snap.jpeg_quality,
+                            ) {
+                                let _ = sc_tx.send(WireMessage::ScreenFrame {
+                                    width: w,
+                                    height: h,
+                                    jpeg_bytes,
+                                    captured_utc_ms: sc_clk.now_utc_ms(),
+                                });
+                            }
+                        }
+                        let interval_ms = (10_000u64 / cfg_snap.fps_x10.max(5) as u64).clamp(180, 2000);
+                        let sleep_end = monotonic_ms() + interval_ms;
+                        while !sc_stop.load(Ordering::Relaxed) && monotonic_ms() < sleep_end {
+                            if !sc_cfg.lock().enable {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                })
+                .map_err(|e| AppError::Net(format!("Spawn screen capture thread: {e}")))?;
+        }
+
         // Network loop
         let st_c = state.clone();
         let pol_c = policy.clone();
+        let sc_c = stream_cfg.clone();
         let clk_c = clock_sync.clone();
         let stop_c = stop.clone();
         let conn_c = connected.clone();
@@ -301,6 +376,7 @@ impl LanClient {
                     tx_ui,
                     st_c,
                     pol_c,
+                    sc_c,
                     clk_c,
                     j_c,
                     stop_c,
@@ -344,6 +420,7 @@ fn client_loop(
     tx_ui: Sender<ClientUiEvent>,
     state: Arc<Mutex<ClientSessionSnapshot>>,
     policy: Arc<Mutex<Option<ClientPolicyPayload>>>,
+    stream_cfg: Arc<Mutex<ScreenStreamConfig>>,
     clock_sync: Arc<ServerClockSync>,
     journal: SecurityJournal,
     stop: Arc<AtomicBool>,
@@ -393,6 +470,7 @@ fn client_loop(
             &tx_ui,
             &state,
             &policy,
+            &stream_cfg,
             &clock_sync,
             &journal,
             &stop,
@@ -404,6 +482,7 @@ fn client_loop(
             Err(_) => {
                 // Offline continuity: DO NOT pause or lock active sessions when Server disconnects!
                 connected.store(false, Ordering::Relaxed);
+                stream_cfg.lock().enable = false;
                 let _ = tx_ui.send(ClientUiEvent::ConnectionChanged {
                     connected: false,
                     server_label: "Offline (Session Active Locally)".into(),
@@ -430,6 +509,7 @@ fn connect_and_run(
     tx_ui: &Sender<ClientUiEvent>,
     state: &Arc<Mutex<ClientSessionSnapshot>>,
     policy: &Arc<Mutex<Option<ClientPolicyPayload>>>,
+    stream_cfg: &Arc<Mutex<ScreenStreamConfig>>,
     clock_sync: &Arc<ServerClockSync>,
     journal: &SecurityJournal,
     stop: &Arc<AtomicBool>,
@@ -716,6 +796,26 @@ fn connect_and_run(
                 }
                 WireMessage::PowerCmd(action) => {
                     crate::service::power::execute_power_action(exec_mode, action, &journal);
+                }
+                WireMessage::ScreenStreamControl {
+                    enable,
+                    max_width,
+                    max_height,
+                    fps_x10,
+                    jpeg_quality,
+                    lease_ms,
+                } => {
+                    let mut sc = stream_cfg.lock();
+                    sc.enable = enable;
+                    if enable {
+                        sc.max_width = max_width.clamp(160, 1920);
+                        sc.max_height = max_height.clamp(90, 1080);
+                        sc.fps_x10 = fps_x10.clamp(5, 80);
+                        sc.jpeg_quality = jpeg_quality.clamp(35, 85);
+                        sc.expires_mono_ms = monotonic_ms() + (lease_ms as u64).clamp(1000, 10_000);
+                    } else {
+                        sc.expires_mono_ms = 0;
+                    }
                 }
                 WireMessage::Pong { server_utc_ms } => {
                     clock_sync.sync(server_utc_ms);

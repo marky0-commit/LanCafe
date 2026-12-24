@@ -33,6 +33,15 @@ All toggles live in Server **Settings**, default to **ON**, and push live to eve
 
 Always enforced (outside Admin Maintenance Mode): `Win` / `Win+X` / `Win+Z` (Snap Layouts) / `Win+Tab` (Virtual Desktops) / `Ctrl+Win+D`, `DisableLockWorkstation=1`, `DisableChangePassword=1`, `NoLogoff=1`, `NoClose=1`, and `Alt+Tab`/`Alt+F4` when locked (configurable during active sessions via `block_alt_tab_when_active`).
 
+## Reliable System Tray & Timer Pill Recovery
+
+- **Custom Icon & Explorer-Restart Resilience:** `SessionHudWindow` loads embedded resource icon ID `1` via `LoadIconW`, registers `TaskbarCreated` (`RegisterWindowMessageW`), and periodically verifies `Shell_NotifyIconW` (`NIM_MODIFY` → fallback `NIM_ADD`) so the `LanCafe Client` tray icon stays visible even after Explorer restarts.
+- **Deterministic Restore Paths (No Exit Option):**
+  1. **Left-click or Double-click** the tray icon → immediately restores/unhides the timer pill.
+  2. **Right-click** the tray icon → opens context menu with **`Show Timer`** / **`Hide Timer`**, `Allowed Apps...`, and `Message Cashier...` (no Exit/Quit item).
+  3. **OS-Level Fullscreen-Safe Hotkey (`Ctrl+Alt+T`):** Registered via `RegisterHotKey` (`MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_T`) so toggling works inside borderless/fullscreen games (plus `Ctrl+Shift+T` secondary in `WH_KEYBOARD_LL`).
+  4. **Auto-Reappear at `< 5 Minutes` & Reset on Session End:** Automatically restores the hidden pill when remaining Prepaid/Member time drops below `5:00` (and resets `user_hidden` when locked/stopped).
+
 ## Dual-Hive Game Drive Hiding & Immediate Explorer Refresh
 
 $$\text{DriveMask} = \sum_{d \in \text{Hidden}} 2^{(\text{ASCII}(d) - \text{ASCII}('A'))}$$

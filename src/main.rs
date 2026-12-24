@@ -608,6 +608,85 @@ mod integration_tests {
         drop(db2);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    #[test]
+    fn on_demand_live_screen_stream_starts_and_stops_cleanly() {
+        let scratch = test_scratch_dir("live_screen");
+        let srv_paths = DataPaths::from_root(scratch.join("srv"));
+        let cli_paths = DataPaths::from_root(scratch.join("cli"));
+        srv_paths.ensure_dirs().unwrap();
+        cli_paths.ensure_dirs().unwrap();
+
+        let db = Database::open(&srv_paths.db_file).unwrap();
+        let server = LanServer::start(db, srv_paths, "127.0.0.1", 0, 0, "CafeLive".into()).unwrap();
+        let cli_cfg = AppConfig {
+            role: AppRole::Client,
+            station_name: "LIVE-PC-01".into(),
+            manual_server_addr: Some(format!("127.0.0.1:{}", server.tcp_port)),
+            ..AppConfig::default()
+        };
+        let client = LanClient::start_with_hw_salt(
+            cli_cfg,
+            cli_paths,
+            LockExecutionMode::SimulatedHeadless,
+            None,
+            SecurityJournal::new(),
+            Some("live-hw-01".into()),
+        )
+        .unwrap();
+
+        // Wait for connection
+        let mut connected = false;
+        for _ in 0..80 {
+            if server.list_stations_snapshot().iter().any(|s| s.connected) {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(connected);
+        let tid = server.list_stations_snapshot()[0].id.clone();
+
+        // Zero idle overhead: no frames received while unsubscribed
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(server.state.lock().live_frames.is_empty());
+
+        // Subscribe for thumbnail stream -> client sends valid JPEG frame
+        let mut desired = std::collections::HashMap::new();
+        desired.insert(
+            tid.clone(),
+            net::server::StreamTargetSpec {
+                max_width: 480,
+                max_height: 270,
+                fps_x10: 20,
+                jpeg_quality: 58,
+            },
+        );
+        server.update_live_streams(&desired, true);
+
+        let mut got_frame = false;
+        for _ in 0..60 {
+            if let Some(f) = server.state.lock().live_frames.get(&tid) {
+                assert_eq!((f.width, f.height), (480, 270));
+                assert!(f.jpeg_bytes.len() > 500);
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(got_frame, "Expected on-demand ScreenFrame JPEG from client");
+
+        // Unsubscribe -> server clears cached frame & sends enable: false
+        server.update_live_streams(&std::collections::HashMap::new(), false);
+        assert!(server.state.lock().active_streams.is_empty());
+        assert!(server.state.lock().live_frames.is_empty());
+
+        client.stop();
+        server.stop();
+        drop(client);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }
 
 impl LanServer {

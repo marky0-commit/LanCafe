@@ -36,8 +36,12 @@ pub fn evaluate_key_event(
     if ctrl_down && shift_down && alt_down && vk == VK_U {
         return KeyDecision::TriggerAdminModal;
     }
-    // Timer pill hide/unhide hotkey: Ctrl+Shift+T (outside lock screen)
-    if !is_locked && ctrl_down && shift_down && !alt_down && vk == VK_T {
+    // Timer pill hide/unhide hotkey: Ctrl+Alt+T (primary) or Ctrl+Shift+T (secondary) outside lock screen
+    if !is_locked
+        && vk == VK_T
+        && ctrl_down
+        && ((alt_down && !shift_down) || (shift_down && !alt_down))
+    {
         return KeyDecision::ToggleTimerHud;
     }
     if in_maintenance {
@@ -190,7 +194,11 @@ mod tests {
             evaluate_key_event(VK_U, true, true, true, false, true, false, true, false),
             KeyDecision::TriggerAdminModal
         );
-        // Ctrl+Shift+T toggles timer HUD when unlocked
+        // Ctrl+Alt+T and Ctrl+Shift+T toggle timer HUD when unlocked
+        assert_eq!(
+            evaluate_key_event(VK_T, true, true, false, false, false, false, true, false),
+            KeyDecision::ToggleTimerHud
+        );
         assert_eq!(
             evaluate_key_event(VK_T, false, true, true, false, false, false, true, false),
             KeyDecision::ToggleTimerHud

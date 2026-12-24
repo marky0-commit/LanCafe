@@ -84,4 +84,5 @@ flowchart TD
 
 - [x] **Phase 1:** Obsidian architecture vault (`docs/`)
 - [x] **Phase 2 (v1.0):** Full production Rust implementation, tests, standalone `lancafe.exe`
-- [ ] **Phase 2 (v1.1):** Installer upgrade, offline/monotonic resilience, dual-hive drive fix, single-instance dedup, responsive UI polish & hover tooltips — see [[Testing Strategy & Dev Safety]]
+- [x] **Phase 2 (v1.1):** Installer upgrade, offline/monotonic resilience, dual-hive drive fix, single-instance dedup, responsive UI polish & hover tooltips
+- [x] **Phase 2 (v1.2):** Structured dashboard alignment, on-demand Live Screen View (`Cards` / `Table` / `Live Screens` + 720p focus), embedded `requireAdministrator` manifest & icon, Client tray/`Ctrl+Alt+T` pill recovery, and Windows Device Name sync — see [[Testing Strategy & Dev Safety]]

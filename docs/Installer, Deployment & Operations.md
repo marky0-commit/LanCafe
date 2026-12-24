@@ -18,6 +18,18 @@ updated: 2026-12-24
 
 Back to [[LanCafe Vault Home]]. Implements the single-file Windows Installer lifecycle defined in [[Tech Stack & System Architecture]].
 
+## Embedded UAC Elevation (`requireAdministrator`) & App Icon
+
+`build.rs` compiles a native Windows resource script (`lancafe.rc`) via Windows SDK `rc.exe` directly into `lancafe.exe` (`cargo:rustc-link-arg-bins=` only so `cargo test` binaries remain un-elevated):
+- **Manifest (`assets/lancafe.manifest`):** `<requestedExecutionLevel level="requireAdministrator" uiAccess="false" />`, ComCtl32 v6 visual styles, and Windows 10/11 `<supportedOS>` GUID. Double-clicking `lancafe.exe` triggers UAC automatically without right-click → Run as administrator.
+- **Custom Multi-Size Icon (Resource ID `1`):** Programmatically generated `32×32` + `16×16` 32-bpp LanCafe monitor icon used in Explorer and the Client `Shell_NotifyIconW` System Tray.
+
+## Client Windows Device Name Sync (`SetComputerNameExW`)
+
+During **Client** setup, the admin's `PC Station Label` (e.g., `PC-01`, `VIP-02`) is sanitized to Windows NetBIOS/DNS rules (`sanitize_windows_hostname`: ASCII alphanumeric + hyphens only, max `15` chars, no leading/trailing hyphen, `"PC-"` prefix for numeric-only names) and applied via `SetComputerNameExW(ComputerNamePhysicalDnsHostname, ...)` strictly in `Live` mode (`SimulatedHeadless` never renames the host PC).
+- LanCafe preserves the full display label in `data\config.json`.
+- If the name changed, the installer displays a clear **reboot notice** on both the Review screen and a post-install completion screen (`Reboot Windows Now` / `Launch Client Now (Reboot Later)`).
+
 ## Real Single-File Windows Installer (No Portable Option)
 
 When `lancafe.exe` is launched on a fresh Windows 10 or Windows 11 PC (where `data/config.json` has `installed: false`), it opens the **LanCafe Windows Installer Wizard**:

@@ -184,6 +184,20 @@ pub enum WireMessage {
         sent_utc_ms: i64,
     },
     PowerCmd(PowerAction),
+    ScreenStreamControl {
+        enable: bool,
+        max_width: u16,
+        max_height: u16,
+        fps_x10: u8,
+        jpeg_quality: u8,
+        lease_ms: u32,
+    },
+    ScreenFrame {
+        width: u16,
+        height: u16,
+        jpeg_bytes: Vec<u8>,
+        captured_utc_ms: i64,
+    },
     Heartbeat {
         ram_mb: u32,
         is_locked: bool,

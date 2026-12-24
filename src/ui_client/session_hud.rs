@@ -1,5 +1,5 @@
 use crate::billing::open_time_billable_pesos;
-use crate::config::format_duration_hms;
+use crate::config::{format_duration_hms, monotonic_ms};
 use crate::db::repo::AppCatalogEntry;
 use crate::net::client::{ClientSessionSnapshot, LanClient};
 use crate::net::protocol::WireMessage;
@@ -8,8 +8,12 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,6 +36,8 @@ const MENU_END_SESSION: usize = 304;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 77;
 const TIMER_TOAST_HIDE: usize = 2;
+const HOTKEY_TOGGLE_TIMER: i32 = 1;
+const VK_T_KEY: u32 = 0x54;
 
 const PILL_W: i32 = 166;
 const PILL_H: i32 = 32;
@@ -48,7 +54,6 @@ pub struct SessionHudWindow {
     toast_hwnd: HWND,
     apps_hwnd: HWND,
     chat_hwnd: HWND,
-    tray_added: bool,
 }
 
 struct HudShared {
@@ -60,7 +65,12 @@ struct HudShared {
     chat_hwnd: HWND,
     chat_edit: HWND,
     apps_buttons: Vec<HWND>,
+    tray_icon: HICON,
+    tray_added: bool,
+    wm_taskbar_created: u32,
+    last_tray_check_mono: u64,
     user_hidden: bool,
+    auto_unhid_5m: bool,
     session_visible: bool,
     hide_hint_shown: bool,
     toast_text: String,
@@ -80,6 +90,20 @@ impl SessionHudWindow {
         let cls_apps = wide("LanCafeAppsCard");
         let cls_chat = wide("LanCafeChatCard");
 
+        let tray_icon = {
+            let embedded = LoadIconW(hinst, 1usize as *const u16);
+            if !embedded.is_null() {
+                embedded
+            } else {
+                let info = LoadIconW(null_mut(), IDI_INFORMATION);
+                if !info.is_null() {
+                    info
+                } else {
+                    LoadIconW(null_mut(), IDI_APPLICATION)
+                }
+            }
+        };
+
         for (c, proc_fn, bg) in [
             (&cls_pill, hud_wnd_proc as _, rgb(0x11, 0x18, 0x22)),
             (&cls_toast, toast_wnd_proc as _, rgb(0x1B, 0x24, 0x32)),
@@ -92,7 +116,7 @@ impl SessionHudWindow {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: null_mut(),
+                hIcon: tray_icon,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: CreateSolidBrush(bg),
                 lpszMenuName: std::ptr::null(),
@@ -176,7 +200,7 @@ impl SessionHudWindow {
 
         let tip = create_tooltip_host(hinst, hwnd);
         attach_win32_tooltip(tip, hwnd, b_menu, "Menu: Allowed Apps, Message Cashier, or End Session");
-        attach_win32_tooltip(tip, hwnd, b_hide, "Hide timer pill to System Tray (Ctrl+Shift+T or click tray icon to unhide)");
+        attach_win32_tooltip(tip, hwnd, b_hide, "Hide timer pill to System Tray (Ctrl+Alt+T or click tray icon to show)");
 
         // Allowed Apps popup close button
         let b_apps_close = CreateWindowExW(0, btn_cls.as_ptr(), wide("×").as_ptr(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32, 286, 8, 26, 24, apps_hwnd, IDC_APPS_CLOSE as _, hinst, std::ptr::null());
@@ -191,19 +215,9 @@ impl SessionHudWindow {
             SendMessageW(h, WM_SETFONT, font_ui as usize, 1);
         }
 
-        // Register System Tray Icon (no Exit option!)
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-        let tip_w = wide("LanCafe Timer — Click to show/hide (Ctrl+Shift+T)");
-        for (i, ch) in tip_w.iter().take(nid.szTip.len() - 1).enumerate() {
-            nid.szTip[i] = *ch;
-        }
-        let tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        // Register OS-level fullscreen-safe hotkey: Ctrl+Alt+T
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_TIMER, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_T_KEY);
+        let wm_taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
 
         HUD_PTR = Box::into_raw(Box::new(HudShared {
             state: SessionHudState::default(),
@@ -214,7 +228,12 @@ impl SessionHudWindow {
             chat_hwnd,
             chat_edit,
             apps_buttons: Vec::new(),
+            tray_icon,
+            tray_added: false,
+            wm_taskbar_created,
+            last_tray_check_mono: monotonic_ms(),
             user_hidden: false,
+            auto_unhid_5m: false,
             session_visible: false,
             hide_hint_shown: false,
             toast_text: String::new(),
@@ -225,23 +244,46 @@ impl SessionHudWindow {
             hinst,
         }));
 
+        // Register System Tray Icon (no Exit option!)
+        ensure_tray_icon(&mut *HUD_PTR, true);
+
         Self {
             hwnd,
             toast_hwnd,
             apps_hwnd,
             chat_hwnd,
-            tray_added,
+        }
+    }
+
+    pub unsafe fn poll_maintenance_tick(&self) {
+        if !HUD_PTR.is_null() {
+            let s = &mut *HUD_PTR;
+            let now = monotonic_ms();
+            if now.saturating_sub(s.last_tray_check_mono) >= 2000 {
+                s.last_tray_check_mono = now;
+                ensure_tray_icon(s, false);
+            }
         }
     }
 
     pub unsafe fn update(&self, state: SessionHudState) {
         if !HUD_PTR.is_null() {
             let s = &mut *HUD_PTR;
+            let is_countdown = state.session.mode == "prepaid" || state.session.mode == "member";
+            let rem = state.session.remaining_seconds();
             s.state = state;
             s.session_visible = true;
+            if is_countdown {
+                if rem > 300 {
+                    s.auto_unhid_5m = false;
+                } else if rem > 0 && !s.auto_unhid_5m {
+                    s.auto_unhid_5m = true;
+                    restore_timer_pill(s);
+                    return;
+                }
+            }
             if !s.user_hidden {
-                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                InvalidateRect(self.hwnd, std::ptr::null(), 1);
+                restore_timer_pill(s);
             }
         }
     }
@@ -249,20 +291,23 @@ impl SessionHudWindow {
     pub unsafe fn toggle_user_hidden(&self) {
         if !HUD_PTR.is_null() {
             let s = &mut *HUD_PTR;
-            if !s.session_visible {
-                return;
+            toggle_or_restore_pill(s);
+        }
+    }
+
+    pub unsafe fn on_low_time_warning(&self, remaining_seconds: i64) {
+        if !HUD_PTR.is_null() {
+            let s = &mut *HUD_PTR;
+            if s.session_visible {
+                restore_timer_pill(s);
             }
-            s.user_hidden = !s.user_hidden;
-            if s.user_hidden {
-                ShowWindow(self.hwnd, SW_HIDE);
-                if !s.hide_hint_shown {
-                    s.hide_hint_shown = true;
-                    show_toast_inner(s, "Timer hidden — click tray icon or press Ctrl+Shift+T to unhide");
-                }
-            } else {
-                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                InvalidateRect(self.hwnd, std::ptr::null(), 1);
-            }
+            show_toast_inner(
+                s,
+                &format!(
+                    "Low Time: {} remaining!",
+                    format_duration_hms(remaining_seconds)
+                ),
+            );
         }
     }
 
@@ -270,6 +315,8 @@ impl SessionHudWindow {
         if !HUD_PTR.is_null() {
             let s = &mut *HUD_PTR;
             s.session_visible = false;
+            s.user_hidden = false;
+            s.auto_unhid_5m = false;
         }
         ShowWindow(self.hwnd, SW_HIDE);
         ShowWindow(self.toast_hwnd, SW_HIDE);
@@ -286,15 +333,77 @@ impl SessionHudWindow {
 
 impl Drop for SessionHudWindow {
     fn drop(&mut self) {
-        if self.tray_added {
-            unsafe {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = self.hwnd;
-                nid.uID = 1;
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_TIMER);
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
+    }
+}
+
+unsafe fn ensure_tray_icon(s: &mut HudShared, force_readd: bool) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = s.pill_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_CALLBACK;
+    nid.hIcon = s.tray_icon;
+    let tip_w = wide("LanCafe Client — Click to show timer (Ctrl+Alt+T)");
+    for (i, ch) in tip_w.iter().take(nid.szTip.len() - 1).enumerate() {
+        nid.szTip[i] = *ch;
+    }
+
+    if force_readd || !s.tray_added {
+        s.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    } else if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+        // Explorer restarted or shell icon cache flushed — re-register immediately
+        s.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    }
+}
+
+unsafe fn restore_timer_pill(s: &mut HudShared) {
+    s.user_hidden = false;
+    if !s.session_visible {
+        return;
+    }
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    SetWindowPos(
+        s.pill_hwnd,
+        HWND_TOPMOST,
+        screen_w - PILL_W - 12,
+        10,
+        PILL_W,
+        PILL_H,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    ShowWindow(s.pill_hwnd, SW_SHOWNOACTIVATE);
+    InvalidateRect(s.pill_hwnd, std::ptr::null(), 1);
+}
+
+unsafe fn hide_timer_pill(s: &mut HudShared) {
+    s.user_hidden = true;
+    ShowWindow(s.pill_hwnd, SW_HIDE);
+    if !s.hide_hint_shown {
+        s.hide_hint_shown = true;
+        show_toast_inner(
+            s,
+            "Timer hidden — click LanCafe tray icon or press Ctrl+Alt+T to show",
+        );
+    }
+}
+
+unsafe fn toggle_or_restore_pill(s: &mut HudShared) {
+    if !s.session_visible {
+        return;
+    }
+    if s.user_hidden {
+        restore_timer_pill(s);
+    } else {
+        hide_timer_pill(s);
     }
 }
 
@@ -340,8 +449,9 @@ unsafe fn rebuild_and_show_apps_popup(s: &mut HudShared) {
 
 unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
     let menu = CreatePopupMenu();
-    let toggle_lbl = if s.user_hidden { "Show Timer Pill (Ctrl+Shift+T)" } else { "Hide Timer Pill (Ctrl+Shift+T)" };
+    let toggle_lbl = if s.user_hidden { "Show Timer" } else { "Hide Timer" };
     AppendMenuW(menu, MF_STRING, MENU_TOGGLE_TIMER, wide(toggle_lbl).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_OPEN_APPS, wide("Allowed Apps...").as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_OPEN_CHAT, wide("Message Cashier...").as_ptr());
     if s.state.session.mode == "member" || s.state.allow_guest_end {
@@ -349,17 +459,17 @@ unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
         let end_lbl = if s.state.session.mode == "member" { "Logout & Save Balance" } else { "End Session" };
         AppendMenuW(menu, MF_STRING, MENU_END_SESSION, wide(end_lbl).as_ptr());
     }
-    // Intentionally NO Exit / Close item so customers cannot terminate the client!
+    // Intentionally NO Exit / Quit / Close item so customers cannot terminate the client!
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
     match cmd as usize {
         MENU_TOGGLE_TIMER => {
-            s.user_hidden = !s.user_hidden;
-            ShowWindow(s.pill_hwnd, if s.user_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            toggle_or_restore_pill(s);
         }
         MENU_OPEN_APPS => {
             rebuild_and_show_apps_popup(s);
@@ -383,19 +493,34 @@ unsafe fn show_pill_or_tray_menu(hwnd: HWND, s: &mut HudShared) {
 }
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if !HUD_PTR.is_null() {
+        let s = &mut *HUD_PTR;
+        if s.wm_taskbar_created != 0 && msg == s.wm_taskbar_created {
+            ensure_tray_icon(s, true);
+            return 0;
+        }
+    }
+
     match msg {
         WM_CLOSE => 0, // Customers cannot close the timer pill
         WM_NCHITTEST => HTCLIENT as isize, // Fixed position — NON-DRAGGABLE!
+        WM_HOTKEY => {
+            if !HUD_PTR.is_null() && wparam as i32 == HOTKEY_TOGGLE_TIMER {
+                let s = &mut *HUD_PTR;
+                toggle_or_restore_pill(s);
+            }
+            0
+        }
         WM_TRAY_CALLBACK => {
             if !HUD_PTR.is_null() {
                 let s = &mut *HUD_PTR;
                 let event = (lparam as u32) & 0xFFFF;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    // Left-click / Double-click ALWAYS restores the timer pill cleanly
                     if s.session_visible {
-                        s.user_hidden = !s.user_hidden;
-                        ShowWindow(s.pill_hwnd, if s.user_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                        restore_timer_pill(s);
                     }
-                } else if event == WM_RBUTTONUP {
+                } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_pill_or_tray_menu(hwnd, s);
                 }
             }
@@ -407,12 +532,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 match wparam & 0xFFFF {
                     IDC_PILL_MENU => show_pill_or_tray_menu(hwnd, s),
                     IDC_PILL_HIDE => {
-                        s.user_hidden = true;
-                        ShowWindow(s.pill_hwnd, SW_HIDE);
-                        if !s.hide_hint_shown {
-                            s.hide_hint_shown = true;
-                            show_toast_inner(s, "Timer hidden — click tray icon or press Ctrl+Shift+T to unhide");
-                        }
+                        hide_timer_pill(s);
                     }
                     _ => {}
                 }

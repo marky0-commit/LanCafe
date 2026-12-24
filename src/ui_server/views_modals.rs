@@ -4,103 +4,128 @@ use crate::security::policies::{compute_drive_mask, decode_drive_mask, format_dr
 use crate::ui_server::ServerConsoleApp;
 use egui::{Color32, Context, RichText, ScrollArea, Stroke, Ui};
 
+const CTRL_H: f32 = 32.0;
+
+fn tab_card(p: crate::ui_server::theme::Palette) -> egui::Frame {
+    egui::Frame::none()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(p.border_width, p.border))
+        .rounding(8.0)
+        .inner_margin(12.0)
+}
+
 pub fn render_members_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let db = app.server.state.lock().db.clone();
     ui.heading("Members");
-    ui.separator();
+    ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Username:");
-        ui.add(egui::TextEdit::singleline(&mut app.new_member_user).desired_width(120.0))
-            .on_hover_text("Unique login name for the member");
-        ui.label("Password:");
-        ui.add(egui::TextEdit::singleline(&mut app.new_member_pass).password(true).desired_width(110.0))
-            .on_hover_text("Minimum 4 characters (hashed via Argon2id)");
-        ui.label("Initial ₱:");
-        ui.add(egui::DragValue::new(&mut app.new_member_initial_pesos).range(0..=50_000))
-            .on_hover_text("Opening wallet credit in pesos");
-        if ui
-            .button("+ Create Member")
-            .on_hover_text("Register this member account immediately")
-            .clicked()
-        {
-            match db.create_user(
-                &app.new_member_user,
-                &app.new_member_pass,
-                "member",
-                &app.new_member_user,
-                app.new_member_initial_pesos * 100,
-            ) {
-                Ok(_) => {
-                    app.toast_info = Some(format!("Created member '{}'.", app.new_member_user));
-                    app.new_member_user.clear();
-                    app.new_member_pass.clear();
-                    app.new_member_initial_pesos = 0;
-                }
-                Err(e) => app.toast_error = Some(e.to_string()),
-            }
-        }
-    });
-    ui.add_space(10.0);
-
-    let members = db.list_users(Some("member")).unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Wallet Adjust:");
-        ui.add(egui::DragValue::new(&mut app.member_topup_pesos).range(1..=10_000).prefix("₱"))
-            .on_hover_text("Amount added or deducted when clicking the quick button beside a member");
-        let add_btn = egui::Button::new(RichText::new("+ Add").color(if app.member_add_mode { Color32::BLACK } else { p.prepaid }).strong())
-            .fill(if app.member_add_mode { p.prepaid } else { p.bg_card });
-        if ui.add(add_btn).on_hover_text("Top up member wallet balance").clicked() {
-            app.member_add_mode = true;
-        }
-        let sub_btn = egui::Button::new(RichText::new("− Subtract").color(if !app.member_add_mode { Color32::WHITE } else { p.offline }).strong())
-            .fill(if !app.member_add_mode { p.offline } else { p.bg_card });
-        if ui.add(sub_btn).on_hover_text("Deduct balance from member wallet (clamped at ₱0)").clicked() {
-            app.member_add_mode = false;
-        }
-    });
-    ui.add_space(8.0);
-
-    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-        egui::Grid::new("members_tbl").striped(true).spacing([20.0, 8.0]).show(ui, |ui| {
-            for h in ["Username", "Balance", "Status", "Actions"] {
-                ui.label(RichText::new(h).strong().color(p.text_muted));
-            }
-            ui.end_row();
-            for m in members {
-                ui.label(&m.username);
-                ui.label(RichText::new(format_pesos_exact(m.balance_centavos)).strong().color(p.prepaid));
-                ui.label(if m.is_active { "Active" } else { "Disabled" });
-                ui.horizontal(|ui| {
-                    let sign = if app.member_add_mode { "+" } else { "−" };
-                    let delta = if app.member_add_mode {
-                        app.member_topup_pesos * 100
-                    } else {
-                        -(app.member_topup_pesos * 100)
-                    };
-                    if ui
-                        .button(format!("{sign}₱{}", app.member_topup_pesos))
-                        .on_hover_text("Immediately apply wallet adjustment")
-                        .clicked()
-                    {
-                        let _ = db.adjust_member_balance(
-                            m.id,
-                            delta,
-                            app.server.state.lock().active_cashier_id,
-                            if app.member_add_mode { "Cashier top-up" } else { "Cashier deduction" },
-                        );
+    tab_card(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            ui.label("Username:");
+            ui.add_sized([132.0, CTRL_H], egui::TextEdit::singleline(&mut app.new_member_user).vertical_align(egui::Align::Center))
+                .on_hover_text("Unique login name for the member");
+            ui.label("Password:");
+            ui.add_sized([124.0, CTRL_H], egui::TextEdit::singleline(&mut app.new_member_pass).password(true).vertical_align(egui::Align::Center))
+                .on_hover_text("Minimum 4 characters (hashed via Argon2id)");
+            ui.label("Initial ₱:");
+            ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.new_member_initial_pesos).range(0..=50_000))
+                .on_hover_text("Opening wallet credit in pesos");
+            if ui
+                .add(egui::Button::new(RichText::new("+ Create Member").strong()).min_size(egui::vec2(0.0, CTRL_H)))
+                .on_hover_text("Register this member account immediately")
+                .clicked()
+            {
+                match db.create_user(
+                    &app.new_member_user,
+                    &app.new_member_pass,
+                    "member",
+                    &app.new_member_user,
+                    app.new_member_initial_pesos * 100,
+                ) {
+                    Ok(_) => {
+                        app.toast_info = Some(format!("Created member '{}'.", app.new_member_user));
+                        app.new_member_user.clear();
+                        app.new_member_pass.clear();
+                        app.new_member_initial_pesos = 0;
                     }
-                    if ui
-                        .button(if m.is_active { "Disable" } else { "Enable" })
-                        .on_hover_text("Allow or prevent this member from logging in")
-                        .clicked()
-                    {
-                        let _ = db.set_user_active(m.id, !m.is_active);
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            ui.label("Wallet Adjust:");
+            ui.add_sized([90.0, CTRL_H], egui::DragValue::new(&mut app.member_topup_pesos).range(1..=10_000).prefix("₱"))
+                .on_hover_text("Amount added or deducted when clicking the quick button beside a member");
+            let add_btn = egui::Button::new(RichText::new("+ Add").color(if app.member_add_mode { Color32::BLACK } else { p.prepaid }).strong())
+                .fill(if app.member_add_mode { p.prepaid } else { p.bg_panel })
+                .stroke(Stroke::new(1.0_f32, p.prepaid))
+                .min_size(egui::vec2(86.0, CTRL_H));
+            if ui.add(add_btn).on_hover_text("Top up member wallet balance").clicked() {
+                app.member_add_mode = true;
+            }
+            let sub_btn = egui::Button::new(RichText::new("− Subtract").color(if !app.member_add_mode { Color32::WHITE } else { p.offline }).strong())
+                .fill(if !app.member_add_mode { p.offline } else { p.bg_panel })
+                .stroke(Stroke::new(1.0_f32, p.offline))
+                .min_size(egui::vec2(102.0, CTRL_H));
+            if ui.add(sub_btn).on_hover_text("Deduct balance from member wallet (clamped at ₱0)").clicked() {
+                app.member_add_mode = false;
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+    let members = db.list_users(Some("member")).unwrap_or_default();
+    tab_card(p).show(ui, |ui| {
+        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("members_tbl")
+                .striped(true)
+                .min_col_width(100.0)
+                .spacing([24.0, 10.0])
+                .show(ui, |ui| {
+                    for h in ["Username", "Balance", "Status", "Actions"] {
+                        ui.label(RichText::new(h).strong().color(p.text_muted));
+                    }
+                    ui.end_row();
+                    for m in members {
+                        ui.label(&m.username);
+                        ui.label(RichText::new(format_pesos_exact(m.balance_centavos)).strong().color(p.prepaid));
+                        ui.label(if m.is_active { "Active" } else { "Disabled" });
+                        ui.horizontal(|ui| {
+                            let sign = if app.member_add_mode { "+" } else { "−" };
+                            let delta = if app.member_add_mode {
+                                app.member_topup_pesos * 100
+                            } else {
+                                -(app.member_topup_pesos * 100)
+                            };
+                            if ui
+                                .add(egui::Button::new(format!("{sign}₱{}", app.member_topup_pesos)).min_size(egui::vec2(72.0, 28.0)))
+                                .on_hover_text("Immediately apply wallet adjustment")
+                                .clicked()
+                            {
+                                let _ = db.adjust_member_balance(
+                                    m.id,
+                                    delta,
+                                    app.server.state.lock().active_cashier_id,
+                                    if app.member_add_mode { "Cashier top-up" } else { "Cashier deduction" },
+                                );
+                            }
+                            if ui
+                                .add(egui::Button::new(if m.is_active { "Disable" } else { "Enable" }).min_size(egui::vec2(72.0, 28.0)))
+                                .on_hover_text("Allow or prevent this member from logging in")
+                                .clicked()
+                            {
+                                let _ = db.set_user_active(m.id, !m.is_active);
+                            }
+                        });
+                        ui.end_row();
                     }
                 });
-                ui.end_row();
-            }
         });
     });
 }
@@ -109,69 +134,78 @@ pub fn render_vouchers_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let p = app.theme.palette();
     let db = app.server.state.lock().db.clone();
     ui.heading("Prepaid Time Vouchers");
-    ui.separator();
+    ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Count:");
-        ui.add(egui::DragValue::new(&mut app.voucher_batch_count).range(1..=100))
-            .on_hover_text("How many unique 6-character codes to generate");
-        ui.label("Minutes:");
-        ui.add(egui::DragValue::new(&mut app.voucher_minutes).range(1..=1440))
-            .on_hover_text("Play time unlocked when redeemed");
-        ui.label("Price ₱:");
-        ui.add(egui::DragValue::new(&mut app.voucher_price_pesos).range(0..=5000))
-            .on_hover_text("Sale price recorded in the cashier ledger");
-        if ui
-            .button("Generate Voucher Batch")
-            .on_hover_text("Create single-use voucher codes customers can enter on any idle Lock Screen")
-            .clicked()
-        {
-            match db.generate_voucher_batch(
-                app.voucher_batch_count as usize,
-                app.voucher_price_pesos * 100,
-                app.voucher_minutes * 60,
-                app.server.state.lock().active_cashier_id,
-                true,
-            ) {
-                Ok(created) => {
-                    app.toast_info = Some(format!("Generated {} voucher(s).", created.len()));
+    tab_card(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            ui.label("Count:");
+            ui.add_sized([74.0, CTRL_H], egui::DragValue::new(&mut app.voucher_batch_count).range(1..=100))
+                .on_hover_text("How many unique 6-character codes to generate");
+            ui.label("Minutes:");
+            ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_minutes).range(1..=1440))
+                .on_hover_text("Play time unlocked when redeemed");
+            ui.label("Price ₱:");
+            ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut app.voucher_price_pesos).range(0..=5000))
+                .on_hover_text("Sale price recorded in the cashier ledger");
+            if ui
+                .add(egui::Button::new(RichText::new("Generate Voucher Batch").strong()).min_size(egui::vec2(0.0, CTRL_H)))
+                .on_hover_text("Create single-use voucher codes customers can enter on any idle Lock Screen")
+                .clicked()
+            {
+                match db.generate_voucher_batch(
+                    app.voucher_batch_count as usize,
+                    app.voucher_price_pesos * 100,
+                    app.voucher_minutes * 60,
+                    app.server.state.lock().active_cashier_id,
+                    true,
+                ) {
+                    Ok(created) => {
+                        app.toast_info = Some(format!("Generated {} voucher(s).", created.len()));
+                    }
+                    Err(e) => app.toast_error = Some(e.to_string()),
                 }
-                Err(e) => app.toast_error = Some(e.to_string()),
             }
-        }
+        });
     });
     ui.add_space(10.0);
 
     let list = db.list_vouchers(None).unwrap_or_default();
-    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-        egui::Grid::new("vouchers_tbl").striped(true).spacing([20.0, 8.0]).show(ui, |ui| {
-            for h in ["Code", "Duration", "Price", "Status", "Action"] {
-                ui.label(RichText::new(h).strong().color(p.text_muted));
-            }
-            ui.end_row();
-            for v in list {
-                ui.label(RichText::new(&v.code).monospace().strong().size(15.0));
-                ui.label(format!("{} min", v.allocated_seconds / 60));
-                ui.label(format_pesos(v.price_centavos));
-                let col = match v.status.as_str() {
-                    "unused" => p.prepaid,
-                    "redeemed" => p.member,
-                    _ => p.offline,
-                };
-                ui.colored_label(col, &v.status);
-                if v.status == "unused" {
-                    if ui
-                        .button("Void")
-                        .on_hover_text("Invalidate this unused voucher code")
-                        .clicked()
-                    {
-                        let _ = db.void_voucher(&v.code);
+    tab_card(p).show(ui, |ui| {
+        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("vouchers_tbl")
+                .striped(true)
+                .min_col_width(96.0)
+                .spacing([24.0, 10.0])
+                .show(ui, |ui| {
+                    for h in ["Code", "Duration", "Price", "Status", "Action"] {
+                        ui.label(RichText::new(h).strong().color(p.text_muted));
                     }
-                } else {
-                    ui.label("-");
-                }
-                ui.end_row();
-            }
+                    ui.end_row();
+                    for v in list {
+                        ui.label(RichText::new(&v.code).monospace().strong().size(15.0));
+                        ui.label(format!("{} min", v.allocated_seconds / 60));
+                        ui.label(format_pesos(v.price_centavos));
+                        let col = match v.status.as_str() {
+                            "unused" => p.prepaid,
+                            "redeemed" => p.member,
+                            _ => p.offline,
+                        };
+                        ui.colored_label(col, &v.status);
+                        if v.status == "unused" {
+                            if ui
+                                .add(egui::Button::new("Void").min_size(egui::vec2(68.0, 28.0)))
+                                .on_hover_text("Invalidate this unused voucher code")
+                                .clicked()
+                            {
+                                let _ = db.void_voucher(&v.code);
+                            }
+                        } else {
+                            ui.label("-");
+                        }
+                        ui.end_row();
+                    }
+                });
         });
     });
 }
@@ -278,60 +312,68 @@ pub fn render_apps_catalog_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
     let db = app.server.state.lock().db.clone();
     ui.heading("Client Allowed Apps & Game Launcher Catalog");
     ui.label(RichText::new("Synced strictly inside the Client's [≡] Allowed Apps menu (zero Desktop shortcuts on Client PCs).").color(p.text_muted));
-    ui.separator();
+    ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Name:");
-        ui.add(egui::TextEdit::singleline(&mut app.new_app_name).desired_width(130.0))
-            .on_hover_text("Display name shown inside the Client app launcher");
-        ui.label("Category:");
-        egui::ComboBox::from_id_salt("app_cat").selected_text(&app.new_app_cat).show_ui(ui, |ui| {
-            for c in ["Game", "Browser", "Tool"] {
-                ui.selectable_value(&mut app.new_app_cat, c.to_string(), c);
+    tab_card(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            ui.label("Name:");
+            ui.add_sized([140.0, CTRL_H], egui::TextEdit::singleline(&mut app.new_app_name).vertical_align(egui::Align::Center))
+                .on_hover_text("Display name shown inside the Client app launcher");
+            ui.label("Category:");
+            let prev_h = ui.spacing().interact_size.y;
+            ui.spacing_mut().interact_size.y = CTRL_H;
+            egui::ComboBox::from_id_salt("app_cat")
+                .selected_text(&app.new_app_cat)
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for c in ["Game", "Browser", "Tool"] {
+                        ui.selectable_value(&mut app.new_app_cat, c.to_string(), c);
+                    }
+                });
+            ui.spacing_mut().interact_size.y = prev_h;
+            ui.label("EXE Path:");
+            let exe_w = (ui.available_width() - 120.0).clamp(160.0, 360.0);
+            ui.add_sized([exe_w, CTRL_H], egui::TextEdit::singleline(&mut app.new_app_path).vertical_align(egui::Align::Center))
+                .on_hover_text("Full path on the Client PC (works even on hidden D:/E: game drives)");
+            if ui
+                .add(egui::Button::new(RichText::new("+ Add App").strong()).min_size(egui::vec2(0.0, CTRL_H)))
+                .on_hover_text("Save and push immediately to all connected Clients")
+                .clicked()
+            {
+                match db.add_app_catalog_entry(&app.new_app_name, &app.new_app_cat, &app.new_app_path, "") {
+                    Ok(_) => {
+                        app.new_app_name.clear();
+                        app.new_app_path.clear();
+                        app.server.broadcast_policies();
+                        app.toast_info = Some("App added & pushed to Clients.".into());
+                    }
+                    Err(e) => app.toast_error = Some(e.to_string()),
+                }
             }
         });
-        ui.label("EXE Path:");
-        let exe_w = (ui.available_width() - 120.0).clamp(140.0, 340.0);
-        ui.add(egui::TextEdit::singleline(&mut app.new_app_path).desired_width(exe_w))
-            .on_hover_text("Full path on the Client PC (works even on hidden D:/E: game drives)");
-        if ui
-            .button("+ Add App")
-            .on_hover_text("Save and push immediately to all connected Clients")
-            .clicked()
-        {
-            match db.add_app_catalog_entry(&app.new_app_name, &app.new_app_cat, &app.new_app_path, "") {
-                Ok(_) => {
-                    app.new_app_name.clear();
-                    app.new_app_path.clear();
-                    app.server.broadcast_policies();
-                    app.toast_info = Some("App added & pushed to Clients.".into());
-                }
-                Err(e) => app.toast_error = Some(e.to_string()),
-            }
-        }
     });
     ui.add_space(10.0);
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for a in db.list_app_catalog(false).unwrap_or_default() {
-            egui::Frame::none()
-                .fill(p.bg_card)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .rounding(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                        ui.label(RichText::new(format!("[{}]", a.category)).color(p.accent).strong());
-                        ui.label(RichText::new(&a.name).strong());
-                        if ui.button("Remove").on_hover_text("Delete entry and sync updated catalog to Clients").clicked() {
-                            let _ = db.delete_app_catalog_entry(a.id);
-                            app.server.broadcast_policies();
-                        }
-                    });
-                    ui.label(RichText::new(&a.exe_path).size(11.5).color(p.text_muted));
+            tab_card(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    ui.label(RichText::new(format!("[{}]", a.category)).color(p.accent).strong());
+                    ui.label(RichText::new(&a.name).strong());
+                    if ui
+                        .add(egui::Button::new("Remove").min_size(egui::vec2(72.0, 26.0)))
+                        .on_hover_text("Delete entry and sync updated catalog to Clients")
+                        .clicked()
+                    {
+                        let _ = db.delete_app_catalog_entry(a.id);
+                        app.server.broadcast_policies();
+                    }
                 });
-            ui.add_space(4.0);
+                ui.label(RichText::new(&a.exe_path).size(11.5).color(p.text_muted));
+            });
+            ui.add_space(6.0);
         }
     });
 }
@@ -638,6 +680,8 @@ pub fn render_settings_tab(app: &mut ServerConsoleApp, ui: &mut Ui) {
 }
 
 pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
+    render_live_focus_modal(app, ctx);
+
     if let Some(pc) = app.active_checkout.clone() {
         egui::Window::new(format!("Checkout — {}", pc.terminal_name))
             .collapsible(false)
@@ -741,5 +785,129 @@ pub fn render_modals(app: &mut ServerConsoleApp, ctx: &Context) {
                     app.show_transfer_modal = false;
                 }
             });
+    }
+}
+
+fn render_live_focus_modal(app: &mut ServerConsoleApp, ctx: &Context) {
+    let Some(tid) = app.focus_live_station_id.clone() else {
+        return;
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.focus_live_station_id = None;
+        return;
+    }
+
+    let p = app.theme.palette();
+    let station = app
+        .server
+        .list_stations_snapshot()
+        .into_iter()
+        .find(|s| s.id == tid);
+
+    let title = station
+        .as_ref()
+        .map(|s| format!("Live Screen — {}", s.display_name))
+        .unwrap_or_else(|| "Live Screen View".into());
+
+    let screen = ctx.screen_rect().size();
+    let win_w = (screen.x * 0.88).clamp(560.0, 1180.0);
+    let win_h = (screen.y * 0.86).clamp(380.0, 780.0);
+
+    let mut close_clicked = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([win_w, win_h])
+        .show(ctx, |ui| {
+            // Top 32px control bar
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                if let Some(ref st) = station {
+                    let sstate = st.state();
+                    let sc = p.status_color(sstate);
+                    ui.colored_label(sc, format!("{} {}", sstate.glyph(), sstate.label()));
+                    if let Some(ref sess) = st.session {
+                        let t_txt = if sess.mode == "open_time" {
+                            format_duration_hms(sess.elapsed_seconds)
+                        } else {
+                            format_duration_hms(sess.remaining_seconds())
+                        };
+                        ui.separator();
+                        ui.label(RichText::new(format!("{} • {t_txt}", sess.display_label)).monospace());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("1280×720 • 4–5 FPS").size(11.5).color(p.text_muted));
+                    ui.separator();
+                    if st.session.is_some()
+                        && ui
+                            .add(egui::Button::new("Pause / Resume").min_size(egui::vec2(0.0, 28.0)))
+                            .on_hover_text("Pause or resume this customer's session")
+                            .clicked()
+                    {
+                        let _ = app.server.toggle_pause(&st.id);
+                    }
+                    if ui
+                        .add(egui::Button::new(if st.in_maintenance { "Re-Lock PC" } else { "Maint" }).min_size(egui::vec2(0.0, 28.0)))
+                        .on_hover_text("Toggle Admin Maintenance Mode")
+                        .clicked()
+                    {
+                        app.server.set_maintenance(&st.id, !st.in_maintenance);
+                    }
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("Close Live View").strong()).min_size(egui::vec2(0.0, 28.0)))
+                    .on_hover_text("Close focus view and stop streaming immediately (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Aspect-ratio-preserving 16:9 dark canvas
+            let avail = ui.available_size();
+            let canvas_w = avail.x.max(200.0);
+            let canvas_h = avail.y.max(150.0);
+            let (vp_rect, _) = ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
+            ui.painter().rect_filled(vp_rect, 6.0, Color32::from_rgb(0x0B, 0x0F, 0x15));
+
+            let connected = station.as_ref().map(|s| s.connected).unwrap_or(false);
+            if connected {
+                if let Some((tex_id, fw, fh, _ts)) = app.get_or_update_live_texture(ctx, &tid) {
+                    let fit = (vp_rect.width() / fw as f32).min(vp_rect.height() / fh as f32);
+                    let draw_sz = egui::vec2(fw as f32 * fit, fh as f32 * fit);
+                    let draw_rect = egui::Rect::from_center_size(vp_rect.center(), draw_sz);
+                    ui.painter().image(
+                        tex_id,
+                        draw_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        vp_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Requesting live 1280×720 stream from Client...",
+                        egui::FontId::proportional(15.0),
+                        p.text_muted,
+                    );
+                }
+            } else {
+                ui.painter().text(
+                    vp_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Station disconnected",
+                    egui::FontId::proportional(15.0),
+                    p.offline,
+                );
+            }
+            ui.painter().rect_stroke(vp_rect, 6.0, Stroke::new(1.0_f32, p.border));
+        });
+
+    if close_clicked {
+        app.focus_live_station_id = None;
     }
 }
