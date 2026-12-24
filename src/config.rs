@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "1.5.0";
+pub const APP_VERSION: &str = "1.5.1";
 pub const SERVER_EXE_NAME: &str = "LanCafeServer.exe";
 pub const CLIENT_EXE_NAME: &str = "LanCafeClient.exe";
 pub const SETUP_EXE_NAME: &str = "LanCafe-Setup.exe";
@@ -362,8 +362,54 @@ pub fn detect_installed_dir_from_registry(exec_mode: LockExecutionMode) -> Optio
     detect_existing_installation(exec_mode).map(|i| i.install_dir)
 }
 
+/// Properly hardens `<install_dir>\data` to `SYSTEM` + `Administrators` only AND heals any
+/// existing files whose DACL was emptied by the v1.4.1/v1.5.0 `icacls /T` bug.
+///
+/// Crucially:
+/// 1. `takeown /F <data> /A /R /D Y` ensures `Administrators` owns any broken files first.
+/// 2. `icacls <data> /inheritance:r /grant:r ...:(OI)(CI)F /Q` applies `(OI)(CI)` to the **directory ONLY** (NO `/T`!).
+/// 3. `icacls <data>\* /reset /T /C /Q` resets every child file & subfolder to cleanly inherit `(I)(F)` from `<data>`.
+pub fn harden_and_heal_data_dir_acls(exec_mode: LockExecutionMode, data_dir: &Path) {
+    if !exec_mode.is_live() || !data_dir.is_dir() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let dir_s = data_dir.to_string_lossy().into_owned();
+    let wildcard_s = format!("{dir_s}\\*");
+
+    // 1. Ensure Administrators own existing files so icacls never hits Access Denied on empty-DACL files
+    let _ = Command::new("takeown")
+        .args(["/F", &dir_s, "/A", "/R", "/D", "Y"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // 2. Lock directory itself (NO /T! Applying (OI)(CI) with /T on files empties file DACLs on Windows!)
+    let _ = Command::new("icacls")
+        .args([
+            &dir_s,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/Q",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // 3. Propagate inherited (I)(F) permissions cleanly to every existing file and subdirectory inside data\
+    let _ = Command::new("icacls")
+        .args([&wildcard_s, "/reset", "/T", "/C", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
 /// Inspects the Windows Uninstall registry + `<InstallLocation>\data\config.json` to detect
-/// any existing LanCafe installation (`v1.3.0`, `v1.4.0`, `v1.4.1`, etc.).
+/// any existing LanCafe installation (`v1.3.0`, `v1.4.x`, `v1.5.x`, etc.).
+/// Automatically heals corrupted empty-DACL `data\` files left by `v1.4.1`/`v1.5.0` before reading `config.json`.
 pub fn detect_existing_installation(exec_mode: LockExecutionMode) -> Option<ExistingInstallInfo> {
     if !exec_mode.is_live() {
         return None;
@@ -385,16 +431,32 @@ pub fn detect_existing_installation(exec_mode: LockExecutionMode) -> Option<Exis
     let has_server_exe = path.join(SERVER_EXE_NAME).is_file();
     let has_client_exe = path.join(CLIENT_EXE_NAME).is_file();
     let has_legacy_exe = path.join(LEGACY_EXE_NAME).is_file();
-    let cfg_path = path.join("data").join("config.json");
-    if !has_server_exe && !has_client_exe && !has_legacy_exe && !cfg_path.is_file() {
+    let data_dir = path.join("data");
+    let cfg_path = data_dir.join("config.json");
+    if !has_server_exe && !has_client_exe && !has_legacy_exe && !cfg_path.is_file() && !data_dir.is_dir() {
         return None;
     }
+
+    // Self-heal empty-DACL data\ files from v1.4.1/v1.5.0 if reading config.json hits PermissionDenied
+    if let Err(e) = fs::read_to_string(&cfg_path) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            harden_and_heal_data_dir_acls(exec_mode, &data_dir);
+        }
+    }
+
     let installed_version: String = key
         .get_value("DisplayVersion")
         .ok()
         .filter(|s: &String| !s.trim().is_empty())
         .unwrap_or_else(|| "unknown".into());
-    let role = DataPaths::from_root(path.join("data")).load_config().role;
+    let mut role = DataPaths::from_root(data_dir.clone()).load_config().role;
+    if role == AppRole::Unconfigured {
+        if has_server_exe || data_dir.join("lancafe.db").exists() {
+            role = AppRole::Server;
+        } else if has_client_exe {
+            role = AppRole::Client;
+        }
+    }
     Some(ExistingInstallInfo {
         install_dir: path,
         installed_version,

@@ -801,7 +801,22 @@ impl eframe::App for SetupWizardWrapper {
 
 #[cfg(feature = "server")]
 pub fn run_server_gui(cfg: AppConfig, paths: DataPaths) -> Result<(), String> {
-    let db = Database::open(&paths.db_file).map_err(|e| format!("Failed to open SQLite database ({}): {e}", paths.db_file.display()))?;
+    let db = match Database::open(&paths.db_file) {
+        Ok(d) => d,
+        Err(first_err) => {
+            // Auto-heal empty-DACL data\ files left by v1.4.1/v1.5.0 and retry opening SQLite once
+            crate::config::harden_and_heal_data_dir_acls(
+                crate::security::LockExecutionMode::Live,
+                &paths.root,
+            );
+            Database::open(&paths.db_file).map_err(|e| {
+                format!(
+                    "Failed to open SQLite database ({}): {e} (initial: {first_err})",
+                    paths.db_file.display()
+                )
+            })?
+        }
+    };
     let server = LanServer::start(
         db,
         paths,

@@ -10,7 +10,7 @@ aliases:
   - Deployment
   - Installer
   - Operations
-status: phase-2-v1.5.0
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -121,6 +121,10 @@ Because `D:` and `E:` are hidden in both `HKLM` and `HKCU` via `NoDrives` / `NoV
   - Enforces `Global\LanCafeServerInstance` single-instance mutex — re-launching brings the existing `"LanCafe Server Console"` window to the foreground instead of failing silently on TCP `49871`.
   - Any fatal startup error displays a native Windows `MessageBoxW` error popup AND appends to `<InstallDir>\data\startup_error.log`.
   - Clicking `X` while stations are connected or active opens a confirmation prompt (`Keep Server Running` / `Close Server`) so cashiers never accidentally close the Server mid-shift.
+- **`v1.5.1` NTFS ACL Fix & Automatic Self-Heal (`harden_and_heal_data_dir_acls`):**
+  - Fixed a Windows `icacls` quirk where passing `/inheritance:r` + directory-only `(OI)(CI)` + `/T` left existing files (`lancafe.db`, `config.json`) with an empty DACL (`unable to open database file`).
+  - Replaced with a proper 3-step hidden sequence: `takeown /F <data> /A /R /D Y` → `icacls <data> /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /Q` (folder only, no `/T`) → `icacls <data>\* /reset /T /C /Q` (cleanly propagates `(I)(F)` to every child file).
+  - Runs automatically in `detect_existing_installation`, before/after `perform_windows_install`, and as a retry fallback in `LanCafeServer.exe` startup so any VM previously hit by `v1.4.1`/`v1.5.0` self-heals on first launch or upgrade.
 
 ## Related Notes
 

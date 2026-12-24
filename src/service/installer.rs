@@ -2,8 +2,9 @@ pub use crate::config::{
     sanitize_windows_hostname, sync_windows_computer_name, HostnameSyncResult,
 };
 use crate::config::{
-    verify_password, AppConfig, AppRole, DataPaths, APP_VERSION, CLIENT_EXE_NAME,
-    DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, LEGACY_EXE_NAME, SERVER_EXE_NAME, SETUP_EXE_NAME,
+    harden_and_heal_data_dir_acls, verify_password, AppConfig, AppRole, DataPaths, APP_VERSION,
+    CLIENT_EXE_NAME, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, LEGACY_EXE_NAME, SERVER_EXE_NAME,
+    SETUP_EXE_NAME,
 };
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -15,8 +16,17 @@ use crate::service::payload::{
 use crate::service::updater::make_mock_pe_x64_bytes;
 use crate::service::SERVICE_NAME;
 use serde::{Deserialize, Serialize};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_cmd(prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
 
 pub const FW_RULE_UDP: &str = "LanCafe Discovery (UDP-In)";
 pub const FW_RULE_TCP: &str = "LanCafe Control (TCP-In)";
@@ -272,14 +282,14 @@ pub fn install_firewall_rules(exec_mode: LockExecutionMode, udp_port: u16, tcp_p
     if !exec_mode.is_live() {
         return Ok(());
     }
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FW_RULE_UDP}")])
         .output();
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FW_RULE_TCP}")])
         .output();
 
-    let s1 = Command::new("netsh")
+    let s1 = hidden_cmd("netsh")
         .args([
             "advfirewall", "firewall", "add", "rule",
             &format!("name={FW_RULE_UDP}"),
@@ -288,7 +298,7 @@ pub fn install_firewall_rules(exec_mode: LockExecutionMode, udp_port: u16, tcp_p
             "profile=private,domain",
         ])
         .status()?;
-    let s2 = Command::new("netsh")
+    let s2 = hidden_cmd("netsh")
         .args([
             "advfirewall", "firewall", "add", "rule",
             &format!("name={FW_RULE_TCP}"),
@@ -307,10 +317,10 @@ pub fn remove_firewall_rules(exec_mode: LockExecutionMode) {
     if !exec_mode.is_live() {
         return;
     }
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FW_RULE_UDP}")])
         .output();
-    let _ = Command::new("netsh")
+    let _ = hidden_cmd("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FW_RULE_TCP}")])
         .output();
 }
@@ -325,7 +335,7 @@ fn clear_legacy_run_entries() {
 }
 
 fn delete_scheduled_task(name: &str) {
-    let _ = Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).output();
+    let _ = hidden_cmd("schtasks").args(["/Delete", "/TN", name, "/F"]).output();
 }
 
 fn create_high_privilege_logon_task(task_name: &str, exe_path: &Path, arg: &str) -> AppResult<()> {
@@ -334,7 +344,7 @@ fn create_high_privilege_logon_task(task_name: &str, exe_path: &Path, arg: &str)
     } else {
         format!("\"{}\" {arg}", exe_path.display())
     };
-    let status = Command::new("schtasks")
+    let status = hidden_cmd("schtasks")
         .args(["/Create", "/TN", task_name, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])
         .status()?;
     if !status.success() {
@@ -352,8 +362,8 @@ pub fn register_server_autostart(exec_mode: LockExecutionMode, exe_path: &Path) 
     // Clear legacy HKLM\...\Run entries and any previous Client service/task if changing role
     clear_legacy_run_entries();
     delete_scheduled_task(TASK_NAME_CLIENT);
-    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
-    let _ = Command::new("sc").args(["delete", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc").args(["stop", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc").args(["delete", SERVICE_NAME]).output();
     create_high_privilege_logon_task(TASK_NAME_SERVER, exe_path, "")
 }
 
@@ -363,9 +373,9 @@ pub fn stop_existing_lancafe_processes_for_upgrade(exec_mode: LockExecutionMode)
     if !exec_mode.is_live() {
         return;
     }
-    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc").args(["stop", SERVICE_NAME]).output();
     for _ in 0..25 {
-        if let Ok(out) = Command::new("sc").args(["query", SERVICE_NAME]).output() {
+        if let Ok(out) = hidden_cmd("sc").args(["query", SERVICE_NAME]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains("STOPPED") || !out.status.success() {
                 break;
@@ -384,9 +394,9 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
         return Ok(());
     }
     let bin_path = format!("\"{}\" --client-service", exe_path.display());
-    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).output();
-    let _ = Command::new("sc").args(["delete", SERVICE_NAME]).output();
-    let status = Command::new("sc")
+    let _ = hidden_cmd("sc").args(["stop", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc").args(["delete", SERVICE_NAME]).output();
+    let status = hidden_cmd("sc")
         .args([
             "create",
             SERVICE_NAME,
@@ -419,7 +429,7 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
         }
     }
 
-    let _ = Command::new("sc")
+    let _ = hidden_cmd("sc")
         .args(["failure", SERVICE_NAME, "reset=0", "actions=restart/1000/restart/1000/restart/1000"])
         .output();
 
@@ -429,7 +439,7 @@ pub fn register_client_service(exec_mode: LockExecutionMode, exe_path: &Path) ->
     delete_scheduled_task(TASK_NAME_CLIENT);
     delete_scheduled_task(TASK_NAME_SERVER);
 
-    let _ = Command::new("sc").args(["start", SERVICE_NAME]).output();
+    let _ = hidden_cmd("sc").args(["start", SERVICE_NAME]).output();
     Ok(())
 }
 
@@ -469,6 +479,9 @@ pub fn perform_windows_install(
     std::fs::create_dir_all(&install_dir)?;
     let target_paths = DataPaths::from_root(install_dir.join("data"));
     target_paths.ensure_dirs()?;
+
+    // Heal any broken empty-DACL files in data\ (from v1.4.1/v1.5.0) BEFORE reading config.json or opening SQLite!
+    harden_and_heal_data_dir_acls(exec_mode, &target_paths.root);
 
     let final_cfg = if spec.preserve_existing_config && target_paths.config_file.is_file() {
         let mut existing = target_paths.load_config();
@@ -560,20 +573,9 @@ pub fn perform_windows_install(
     }
 
     if exec_mode.is_live() {
-        // v1.4.1+ Security Hardening: lock <install_dir>\data strictly to SYSTEM + Administrators.
-        // Removes inherited BUILTIN\Users read/modify access so customers cannot tamper with DB/keys/session files.
-        let _ = Command::new("icacls")
-            .args([
-                target_paths.root.to_string_lossy().as_ref(),
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "/grant:r",
-                "*S-1-5-32-544:(OI)(CI)F",
-                "/T",
-                "/Q",
-            ])
-            .output();
+        // Properly lock <install_dir>\data to SYSTEM + Administrators and reset child inheritance cleanly
+        // (never uses /T with (OI)(CI) so existing files like lancafe.db keep full inherited (I)(F) access).
+        harden_and_heal_data_dir_acls(exec_mode, &target_paths.root);
 
         let u = if final_cfg.udp_port == 0 { DEFAULT_UDP_PORT } else { final_cfg.udp_port };
         let t = if final_cfg.tcp_port == 0 { DEFAULT_TCP_PORT } else { final_cfg.tcp_port };

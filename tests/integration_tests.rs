@@ -712,3 +712,52 @@ fn server_single_instance_and_startup_error_log_work_in_headless_mode() {
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn sqlite_opens_cleanly_after_two_step_icacls_heal_from_empty_dacl() {
+    use std::process::Command;
+
+    let scratch = test_scratch_dir("icacls_sqlite_heal");
+    let data_dir = scratch.join("data");
+    let db_path = data_dir.join("lancafe.db");
+
+    // 1. Seed a real SQLite DB with a Member record
+    {
+        let db = Database::open(&db_path).unwrap();
+        db.create_user("healed_user", "pass1234", "member", "Healed", 2500).unwrap();
+    }
+
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if !user.is_empty() {
+        let dir_s = data_dir.to_string_lossy().into_owned();
+        let grant_arg = format!("{user}:(OI)(CI)F");
+
+        // 2. Reproduce the EXACT v1.4.1/v1.5.0 bug (`icacls /inheritance:r ...:(OI)(CI)F /T /Q`)
+        //    which strips lancafe.db to an empty DACL so SQLite fails with "unable to open database file"!
+        let _ = Command::new("icacls")
+            .args([&dir_s, "/inheritance:r", "/grant:r", &grant_arg, "/T", "/Q"])
+            .output();
+        assert!(
+            Database::open(&db_path).is_err(),
+            "Expected empty-DACL lancafe.db to reproduce SQLite open failure"
+        );
+
+        // 3. Apply the v1.5.1 two-step NTFS fix (directory ONLY without /T, then /reset /T on children)
+        let _ = Command::new("icacls")
+            .args([&dir_s, "/inheritance:r", "/grant:r", &grant_arg, "/Q"])
+            .output();
+        let wildcard_s = format!("{dir_s}\\*");
+        let _ = Command::new("icacls")
+            .args([&wildcard_s, "/reset", "/T", "/C", "/Q"])
+            .output();
+
+        // 4. Verify SQLite opens cleanly and preserved 100% of existing data!
+        let db2 = Database::open(&db_path).expect("Two-step icacls heal must restore SQLite read/write access");
+        let members = db2.list_users(Some("member")).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].username, "healed_user");
+        drop(db2);
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
