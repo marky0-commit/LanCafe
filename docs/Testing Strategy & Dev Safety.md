@@ -9,7 +9,7 @@ aliases:
   - Testing
   - Dev Safety
   - Verification
-status: phase-2-v1.5.0
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -75,6 +75,7 @@ Back to [[LanCafe Vault Home]]. Verifies [[Billing & Session Engine]], [[Network
 - **Legacy `v1.4.x` (`lancafe.exe`) → `v1.5.0` Migration Test:** Seeds a simulated legacy `lancafe.exe` + `data\config.json` + `data\lancafe.db` install in `.build_tmp`, runs `perform_windows_install` with `preserve_existing_config: true`, and asserts `LanCafeServer.exe` + `updates\LanCafeClient.exe` are extracted, legacy `lancafe.exe` is removed, and `config.json` + DB remain 100% intact.
 - **Zero-GUI Client Binary Build Gate:** Verifies `cargo build --release --offline --no-default-features --bin LanCafeClient` succeeds with zero `eframe`/`egui`/`wgpu`/SQLite crates, plus `--version` & `--self-test` on `LanCafeClient.exe`, `LanCafeServer.exe`, and `LanCafe-Setup.exe` under `LANCAFE_DEV_SAFE=1` + `RunAsInvoker`.
 - **Server Single-Instance & Startup Error Log:** Verifies `Global\LanCafeServerInstance` dedup and `startup_error.log` writer safely inside `.build_tmp`.
+- **v1.5.1 Empty-DACL SQLite Heal Regression Test (`sqlite_opens_cleanly_after_two_step_icacls_heal_from_empty_dacl`):** Reproduces the exact `icacls /inheritance:r ...:(OI)(CI)F /T` empty-DACL corruption on a real SQLite DB in `.build_tmp`, confirms `Database::open` fails, runs the 2-step folder-only + `/reset /T` heal, and proves `Database::open` recovers 100% of existing rows cleanly.
 
 ## Related Notes
 

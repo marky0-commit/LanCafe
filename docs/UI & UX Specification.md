@@ -10,7 +10,7 @@ aliases:
   - UI & UX
   - Interface
   - Server Console
-status: phase-2-v1.4.1
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -18,12 +18,12 @@ updated: 2026-12-24
 
 Back to [[LanCafe Vault Home]]. Renders state from [[Billing & Session Engine]] and [[Database Schema]] using `eframe 0.30` (`Glow` primary / `Wgpu` fallback) for Server and pure Win32 GDI (`0.00% GPU`) for Client.
 
-## Windows Installer Wizard (`--setup`)
+## Self-Extracting Windows Installer (`LanCafe-Setup.exe`)
 
-Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Installer (`840×580`):
-1. **Select Role:** Clear Server vs Client cards with hover tooltips explaining capabilities & shortcut behavior (**Server** creates Desktop & Start Menu shortcuts; **Client** creates zero shortcuts).
-2. **Configure Station & Install Path:** Editable install folder (`C:\Program Files\LanCafe` default), UAC elevation status badge, Server credentials/rate OR Client label/discovery/drive checkboxes (`C:`–`G:`).
-3. **Install & Launch:** Copies `lancafe.exe`, registers Firewall rules, auto-start / `LanCafeClientSvc`, Add/Remove Programs uninstall key, and role-based shortcuts.
+Dedicated 3-step Windows Installer (`840×580`, separate from the installed apps — never tries to guess whether to run the Server or Client):
+1. **Existing Installation Screen (Auto-Detected):** Displays installed version, current role, install directory, and a legacy migration notice when upgrading from `v1.3.0`/`v1.4.x` (`lancafe.exe`), with 1-click **`Update to v1.5.1 (Keep Config & Data)`** / **`Repair`**, **`Change Role / Reconfigure`**, and **`Uninstall...`**.
+2. **Select Role & Configure Path:** Editable install folder (`C:\Program Files\LanCafe` default), UAC elevation status badge, required Admin password (`≥ 6` chars, no hardcoded default), Server rate OR Client label/discovery/drive checkboxes (`C:`–`G:`).
+3. **Extract & Launch:** Silently extracts dedicated **`LanCafeServer.exe`** (+ `updates\LanCafeClient.exe`) OR sub-1 MB **`LanCafeClient.exe`**, applies 3-step NTFS ACL hardening on `data\`, registers Firewall rules, auto-start / `LanCafeClientSvc`, Add/Remove Programs (`LanCafe-Setup.exe --uninstall`), and role-based shortcuts, then launches the installed app as a clean separate process.
 
 ## Server Frontend: Responsive, Overlap-Free & Tooltips Everywhere
 
@@ -63,7 +63,7 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
    - **Message Cashier Panel:** Compact live chat history + input box with unread Cashier reply badge and optional soft ping.
    - **Close-to-Tray:** Clicking `×` or minimizing hides the Client Hub cleanly to the System Tray without ending the active session.
 2. **Safe `LanCafe Games.lnk` Desktop Shortcut:**
-   - Single clean Client Desktop shortcut targeting `"<InstallDir>\lancafe.exe" --open-hub` so customers can reopen/focus the running Client Hub without exposing setup, settings, or uninstall controls.
+   - Single clean Client Desktop shortcut targeting `"<InstallDir>\LanCafeClient.exe" --open-hub` so customers can reopen/focus the running Client Hub without exposing setup, settings, or uninstall controls.
 3. **Desktop-Level Session Widget (`Desktop-Only Mode`):**
    - Toggleable in **Server Settings** and the **Client Hub**. Places a compact session card at **desktop level (`HWND_BOTTOM`, non-topmost)** behind active fullscreen games/apps and visible when minimized to the desktop — displaying remaining time/balance, **`[Open Hub]`**, and **`[Log Out]`** / **`[End Session]`**.
 4. **Server `Vouchers & Promos` Tab Upgrade:**
@@ -76,6 +76,15 @@ Replaces the old portable-mode dialog with a clean, spacious 3-step Windows Inst
    - Updates outdated review-step copy to accurately reflect `LanCafeClientSvc`, `LanCafe Games.lnk`, and `LanCafe\LanCafeServer` Scheduled Task.
 2. **Server Push-Update Status & Retry Controls:**
    - Displays structured per-station update badges (`Sending %`, `Queued`, `Restarting`, `Succeeded`, `Failed`) that clear automatically on Client reconnect (`client_version` + `build_id` reconciliation) and offer a 1-click **`[Retry]`** button if a push fails or hits the `60s` timeout.
+
+## v1.5.0 / v1.5.1 Dedicated App UI & Safety Guards
+
+1. **Server Close Confirmation Modal (`LanCafeServer.exe`):**
+   - Intercepts `ViewportCommand::CancelClose` when clicking `×` while any station is connected or running a paid session, showing a centered **`Close LanCafe Server?`** modal (`Keep Server Running` / `Close Server`) so cashiers cannot accidentally shut down the Server mid-shift.
+2. **Native Startup Error Dialog & Single-Instance Foreground Focus:**
+   - Re-launching `LanCafe Server` while already running restores and focuses the existing `LanCafe Server Console` window; any fatal startup error displays a native Windows `MessageBoxW` error dialog and writes to `<InstallDir>\data\startup_error.log` (never exits silently).
+3. **Bundled `LanCafeClient.exe` Push Controls:**
+   - Server **Settings → LAN Auto-Updater** displays **`Push LanCafeClient.exe (v1.5.1) to All Clients`** (pushing `<InstallDir>\updates\LanCafeClient.exe`, `0.97 MB`) alongside **`Select Custom LanCafeClient.exe...`**, plus per-station `[Push]` and `[Retry]` controls in the Table & Station Inspector.
 
 ## Related Notes
 

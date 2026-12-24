@@ -8,7 +8,7 @@ tags:
 aliases:
   - Architecture
   - Tech Stack
-status: phase-2-v1.5.0
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -18,9 +18,9 @@ Back to [[LanCafe Vault Home]].
 
 LanCafe uses a **Hybrid Native Rust** stack targeting `x86_64-pc-windows-msvc` with static CRT linking (`+crt-static`). Starting in **`v1.5.0`**, the single Cargo package compiles **three dedicated binaries** sharing one `lancafe` library, packaged into **one downloadable self-extracting installer (`LanCafe-Setup.exe`)**:
 
-- **`LanCafeClient.exe` (~1.5 MB):** Pure Win32 GDI Client kiosk, Client Hub, Session 0 `LanCafeClientSvc` service, security engine, and encrypted TCP client — compiled with `--no-default-features` (**zero `eframe`, zero `egui`, zero `wgpu`, zero `glow`, zero SQLite**).
-- **`LanCafeServer.exe` (~7.5 MB):** Pure Cashier Console (`eframe` Glow/Wgpu), bundled SQLite WAL database, UDP discovery responder, and encrypted LAN hub — **zero installer wizard or client kiosk code**. Includes single-instance window focus (`Global\LanCafeServerInstance`), native `MessageBoxW` + `startup_error.log` failure reporting, and active-station close confirmation guard.
-- **`LanCafe-Setup.exe` (Single Download):** Self-extracting Windows Installer / Updater / Repair / Uninstaller embedding GZIP-compressed `LanCafeServer.exe` and `LanCafeClient.exe` payloads via `build.rs` + `include_bytes!`, with automatic 1-click migration from legacy `v1.3.0`/`v1.4.x` (`lancafe.exe`) installs.
+- **`LanCafeClient.exe` (`0.97 MB`):** Pure Win32 GDI Client kiosk, Client Hub, Session 0 `LanCafeClientSvc` service, security engine, and encrypted TCP client — compiled with `--no-default-features` (**zero `eframe`, zero `egui`, zero `wgpu`, zero `glow`, zero SQLite**, **`8 MB` RAM** working set).
+- **`LanCafeServer.exe` (`7.84 MB`):** Pure Cashier Console (`eframe` Glow/Wgpu), bundled SQLite WAL database, UDP discovery responder, and encrypted LAN hub — **zero installer wizard or client kiosk code** (**`12 MB` RAM** working set). Includes single-instance window focus (`Global\LanCafeServerInstance`), native `MessageBoxW` + `startup_error.log` failure reporting, automatic `data\` NTFS ACL self-heal on DB open retry, and active-station close confirmation guard.
+- **`LanCafe-Setup.exe` (`11.44 MB`, Single Download):** Self-extracting Windows Installer / Updater / Repair / Uninstaller embedding GZIP-compressed `LanCafeServer.exe` and `LanCafeClient.exe` payloads via `build.rs` + `include_bytes!`, with automatic 1-click migration from legacy `v1.3.0`/`v1.4.x` (`lancafe.exe`) installs and automatic 3-step NTFS ACL healing (`harden_and_heal_data_dir_acls`).
 
 ## Production Crate Selections
 

@@ -8,15 +8,15 @@ aliases:
   - Database
   - Schema
   - SQLite
-status: phase-2-v1.4.1
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
 # Database Schema
 
-Back to [[LanCafe Vault Home]]. Driven by [[Billing & Session Engine]] and bundled directly into `lancafe.exe` via `libsqlite3-sys` (`bundled` SQLite 3) wrapped safely in `src/db/sqlite.rs`. See [[Tech Stack & System Architecture]].
+Back to [[LanCafe Vault Home]]. Driven by [[Billing & Session Engine]] and bundled strictly into `LanCafeServer.exe` and `LanCafe-Setup.exe` via `libsqlite3-sys` (`bundled` SQLite 3, optional `db` feature — omitted from `LanCafeClient.exe`) wrapped safely in `src/db/sqlite.rs`. See [[Tech Stack & System Architecture]].
 
-Installed database location: `C:\Program Files\LanCafe\data\lancafe.db` (or `--data-dir <path>` during testing).
+Installed database location: `C:\Program Files\LanCafe\data\lancafe.db` (protected by `SYSTEM` + `Administrators` NTFS ACLs via `harden_and_heal_data_dir_acls`, or `--data-dir <path>` during testing).
 
 ## SQLite Pragmas
 

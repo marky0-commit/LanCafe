@@ -8,7 +8,7 @@ aliases:
   - Home
   - LanCafe MOC
   - Index
-status: phase-2-v1.5.0
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 

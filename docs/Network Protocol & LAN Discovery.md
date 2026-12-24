@@ -9,7 +9,7 @@ aliases:
   - Networking
   - LAN Discovery
   - Wire Protocol
-status: phase-2-v1.4.1
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -108,6 +108,11 @@ Planned `ClientPolicyPayload` additions:
   - Whenever any Client reconnects (automatic or manual restart), reconcile immediately against `client_version` + `build_id` + `update_state`, clearing pending update flags cleanly to `Succeeded` / `Idle` (or surfacing `Failed + error_code` with a `[Retry]` button).
   - Enforce a **`60s` Server timeout** on `Sending` / `Restarting` so stalled pushes never hang forever.
   - Rotate locked `lancafe.exe.old.<ts>` during swap, clean up all `lancafe.exe.old*` on startup, remove the tray icon + release the mutex cleanly before exiting, and support `--wait-pid <old_pid>` fallback when `LanCafeClientSvc` is not managing the respawn.
+
+## v1.5.0+ Dedicated `LanCafeClient.exe` LAN Updates
+
+- Starting in `v1.5.0`, the Server pushes the dedicated sub-1 MB **`<InstallDir>\updates\LanCafeClient.exe`** (`0.97 MB`) instead of the monolithic `8 MB` binary — **~8× faster** over LAN.
+- `ClientUpdateReceiver` validates the canonical target filename (`LanCafeClient.exe` or legacy `lancafe.exe`, rejecting `..` traversal), PE `PE\0\0` + `x86_64` (`0x8664`) header, SHA-256 digest, and Server Ed25519 signature, staging `LanCafeClient.exe.new` and atomically rotating `LanCafeClient.exe.old*`.
 
 ## Related Notes
 

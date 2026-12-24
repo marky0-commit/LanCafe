@@ -10,7 +10,7 @@ aliases:
   - Security & Lockdown
   - Lockdown
   - NoDrives
-status: phase-2-v1.4.1
+status: phase-2-v1.5.1
 updated: 2026-12-24
 ---
 
@@ -103,7 +103,14 @@ Comprehensive code audit prior to `v1.4.1` identified **8 High/Critical release-
 | **High** | LAN updater path/PE validation & custom binary version reporting (`src/service/updater.rs`, `src/net/server.rs:880`) | Enforce canonical `lancafe.exe` filename (no traversal), verify PE `PE\0\0` + `x86_64` (`0x8664`) header, bind `build_id` SHA-256 prefix |
 | **High** | `CloseAllApps` executes synchronously on network thread with empty allowlist (`src/service/power.rs:42`) | Dispatch asynchronously via `spawn_session_end_cleanup` using active `app_allowlist_csv` |
 | **Medium** | Plaintext `admin_pass` written to temporary install spec when non-elevated (`src/ui_server/setup_wizard.rs:155`) & static Win32 teardown guards | Hash password before temp spec serialization + add null/re-entrancy guards on Client window teardown |
-| **Low (Deferred)** | Commercial Authenticode EV/OV code signing (SmartScreen) & SQLCipher DB encryption at rest | Recommended deferral to `v1.5.0` (LAN updates already Ed25519 + SHA-256 authenticated; DB protected by `SYSTEM`+`Admins` ACL) |
+| **Low (Deferred)** | Commercial Authenticode EV/OV code signing (SmartScreen) & SQLCipher DB encryption at rest | Recommended deferral to future release (LAN updates already Ed25519 + SHA-256 authenticated; DB protected by `SYSTEM`+`Admins` ACL) |
+
+## v1.5.0 / v1.5.1 Security & NTFS ACL Updates
+
+- **Protected Core Process List (`src/security/cleanup.rs`):** Explicitly protects `LanCafeServer.exe`, `LanCafeClient.exe`, `LanCafe-Setup.exe`, and legacy `lancafe.exe` during session-end cleanup.
+- **3-Step NTFS `data\` Hardening & Self-Heal (`harden_and_heal_data_dir_acls` in `src/config.rs`):**
+  - Replaced `icacls <data> /inheritance:r ...:(OI)(CI)F /T` (which emptied existing file DACLs on Windows) with: (1) `takeown /F <data> /A /R /D Y`, (2) `icacls <data> /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /Q` (folder only — no `/T`), and (3) `icacls <data>\* /reset /T /C /Q` (propagates inherited `(I)(F)` cleanly to all existing files/subfolders while blocking `BUILTIN\Users`).
+  - Runs automatically in `detect_existing_installation`, before/after `perform_windows_install`, and on `LanCafeServer.exe` DB-open retry.
 
 ## Related Notes
 
